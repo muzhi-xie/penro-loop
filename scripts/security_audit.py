@@ -60,11 +60,11 @@ def load_terms(filename):
     return terms
 
 
-def scan(line, location):
+def scan(line, location, check_email=True):
     for category, pattern in checks.items():
         if pattern.search(line):
             hits.add((category, location))
-    if any(domain.lower() not in public_domains for domain in email.findall(line)):
+    if check_email and any(domain.lower() not in public_domains for domain in email.findall(line)):
         hits.add(("identity", location))
     if any(pattern.search(line) for pattern in extra_terms):
         hits.add(("extra term", location))
@@ -197,12 +197,22 @@ def main(argv=None):
             for number, line in enumerate(path.read_bytes().decode(errors="replace").splitlines(), 1):
                 scan(line, f"{location}:{number}")
     history = git("log", "--all", "-p", "--full-history", "-m", "--no-ext-diff",
-                  "--no-textconv", "--no-color", "--format=commit %h %an %ae %cn %ce%n%B")
+                  "--no-textconv", "--no-color", "--format=%x00commit %h %an %ae %cn %ce%n%B")
+    in_diff = False
     for number, line in enumerate(history.splitlines(), 1):
         location = f"history:{number}"
+        if line.startswith("\x00commit "):
+            in_diff = False
+            # Git attribution headers carry contributors' public emails; still check denylist, paths, and secrets.
+            scan(line[1:], location, check_email=False)
+            continue
         if line.startswith("diff --git "):
+            in_diff = True
             for name in line.split()[2:]:
                 check_path(name[2:], location)
+        elif not in_diff and re.match(r"^(?:Co-authored-by|Signed-off-by):\s+", line, re.I):
+            scan(line, location, check_email=False)
+            continue
         if re.match(r"^(?:(?:new|old|deleted) (?:file )?mode 120000$|index .* 120000$)", line):
             hits.add(("symlink", location))
         if line.startswith("Binary files "):

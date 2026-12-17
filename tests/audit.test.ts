@@ -100,3 +100,46 @@ test('publication checks validate both manifests and nested registry sources', (
   for (const category of ['pi manifest', 'files', 'exports', 'registry'])
     assert.ok(result.stderr.includes('[' + category + ']'));
 });
+
+test('git commit attribution emails are allowed while code emails and denylist terms still fail', (t) => {
+  const { root, workspace } = fixture(t);
+  const contributor = 'contributor@' + 'external-mail.invalid';
+  const git = (args: string[], env: NodeJS.ProcessEnv = {}) => {
+    const res = spawnSync('git', args, {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, ...env },
+    });
+    assert.equal(res.status, 0, res.stderr);
+  };
+  const audit = (args: string[] = []) =>
+    spawnSync('python3', ['-B', '-c', `
+import sys
+from pathlib import Path
+from scripts import security_audit as audit
+audit.ROOT = Path(sys.argv[1]).resolve()
+sys.exit(audit.main(sys.argv[2:]))
+`, root, ...args], { encoding: 'utf8' });
+
+  git(['init', '-q']);
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'External contributor commit\n\nCo-authored-by: Partner <' + contributor + '>'], {
+    GIT_AUTHOR_NAME: 'External Contributor',
+    GIT_AUTHOR_EMAIL: contributor,
+    GIT_COMMITTER_NAME: 'External Contributor',
+    GIT_COMMITTER_EMAIL: contributor,
+  });
+  assert.equal(audit().status, 0);
+
+  const terms = join(workspace, 'terms');
+  writeFileSync(terms, 'literal:' + 'external-mail.invalid\n');
+  const blocked = audit(['--extra-terms', terms]);
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /history:1 \[extra term\]/);
+  assert.ok(!blocked.stderr.includes('external-mail'));
+
+  writeFileSync(join(root, 'entry.js'), '// ' + contributor + '\n');
+  const leaked = audit();
+  assert.equal(leaked.status, 1);
+  assert.match(leaked.stderr, /entry\.js:1 \[identity\]/);
+});

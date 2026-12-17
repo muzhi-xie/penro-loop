@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   verify:
@@ -41,3 +42,9 @@ jobs:
       - run: node examples/custom-agent-loop.ts
       - name: Check package files and history for sensitive data
         run: python3 scripts/security_audit.py
+      - name: Scan git history for secrets with Gitleaks
+        uses: gitleaks/gitleaks-action@v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: false
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
