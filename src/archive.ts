@@ -12,6 +12,7 @@ import {
   lstatSync,
 } from 'node:fs';
 import { estimateNodeTokens, estimateTextTokens as tokens } from './measure.ts';
+import { isBlockArray } from './content.ts';
 import { isReceiptContent } from './context-map.ts';
 import { fixed, catalog, type Entry } from './catalog.ts';
 import type { Node as Group } from './messages.ts';
@@ -46,14 +47,16 @@ export function cue(group: Group) {
   let body = message?.content ?? group.text ?? '',
     tool = '';
   try {
-    const blocks = JSON.parse(body);
-    if (Array.isArray(blocks)) {
+    const blocks: unknown = JSON.parse(body);
+    if (isBlockArray(blocks)) {
       const call = blocks.find((block) => ['toolCall', 'tool-call'].includes(block.type));
-      if (call)
-        tool = `${call.name}(${short(String(call.arguments?.path ?? call.arguments?.command ?? JSON.stringify(call.arguments ?? {}))).slice(0, 64)})`;
+      if (call) {
+        const args = call.arguments as { path?: unknown; command?: unknown } | undefined;
+        tool = `${String(call.name ?? '')}(${short(String(args?.path ?? args?.command ?? JSON.stringify(args ?? {}))).slice(0, 64)})`;
+      }
       body = blocks
         .filter((block) => block.type === 'text')
-        .map((block) => block.text)
+        .map((block) => String(block.text ?? ''))
         .join('\n');
     }
   } catch {}

@@ -5,37 +5,12 @@ import ranks from 'js-tiktoken/ranks/o200k_base';
 import type { Node } from './messages.ts';
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { visibleContent } from './content.ts';
 export type TokenEstimator = (text: string) => number;
 export const estimators = new AsyncLocalStorage<TokenEstimator | undefined>();
 let encoder: Tiktoken;
 const estimates = new Map<string, number>();
 export const estimateMethod = 'o200k_base / visible text only / estimate';
-
-function visibleContent(content: string): string {
-  try {
-    const blocks = JSON.parse(content);
-    if (Array.isArray(blocks))
-      return blocks
-        .flatMap((block) => {
-          if (block.type === 'text') return [String(block.text ?? '')];
-          if (block.type === 'toolCall' || block.type === 'tool-call')
-            return [
-              `${block.name} ${typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments)}`,
-            ];
-          if (block.type === 'tool-result')
-            return [
-              visibleContent(
-                typeof block.content === 'string' ? block.content : JSON.stringify(block.content),
-              ),
-            ];
-          return [];
-        })
-        .join('\n');
-  } catch {
-    /* Raw text and serialized tool calls are already visible content. */
-  }
-  return content;
-}
 
 export function nodeText(node: Node): string {
   return node.text !== undefined
