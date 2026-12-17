@@ -1,4 +1,5 @@
 import { estimateTextTokens as tokens } from './measure.ts';
+import type { MessageContent } from './messages.ts';
 const lex = /"(?:\\[\s\S]|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g;
 function pretty(text: string) {
   if (!/^\s*[\[{]/.test(text)) return text;
@@ -29,22 +30,24 @@ function pretty(text: string) {
   if (formatted === text) return text;
   return `@@json-layout ${JSON.stringify(gaps)}\n` + formatted;
 }
-function render(content: string) {
-  try {
-    const blocks = JSON.parse(content);
-    if (Array.isArray(blocks) && blocks.every((block) => block && typeof block.type === 'string'))
-      return blocks
-        .map((block) => {
-          if (block.type === 'text') return pretty(String(block.text ?? ''));
-          if (block.type === 'toolCall')
-            return `tool: ${block.name}\n${JSON.stringify(block.arguments, null, 2)}`;
-          return JSON.stringify(block, null, 2);
-        })
-        .join('\n');
-  } catch {}
+function render(content: MessageContent) {
+  if (Array.isArray(content))
+    return content
+      .map((block) => {
+        if (block.type === 'text') return pretty(String(block.text ?? ''));
+        if (block.type === 'tool_call') {
+          const body =
+            typeof block.arguments === 'string'
+              ? pretty(block.arguments)
+              : JSON.stringify(block.arguments, null, 2);
+          return `tool: ${block.name}\n${body}`;
+        }
+        return JSON.stringify(block, null, 2);
+      })
+      .join('\n');
   return pretty(content);
 }
-export function readable(content: string) {
+export function readable(content: MessageContent) {
   return render(content)
     .split('\n')
     .map((line) => {

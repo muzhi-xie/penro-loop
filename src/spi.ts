@@ -2,7 +2,7 @@ import { fidelityContract, policySettings, type PolicyOptions, type PresetInput 
 export { lightModel, resolvePreset, type Preset, type PresetInput, type RentCost } from './presets.ts';
 import { resolve } from 'node:path';
 import { Runtime } from './runtime.ts';
-import type { Message, Node } from './messages.ts';
+import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
 import { refreshOrganization, currentRows } from './readable.ts';
@@ -10,10 +10,10 @@ import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
-import { normalizeModelId, resolvePriceRates, type ModelCost, type PriceRates } from './policy-types.ts';
+import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
-export type { Message, Node, Replacement, ToolOutput, HistoryPoint, TokenEstimator };
+export type { ContentBlock, Message, MessageContent, Node, Replacement, ToolOutput, HistoryPoint, TokenEstimator };
 
 export interface HostOptions extends PolicyOptions {
   fidelityContract?: boolean;
@@ -50,9 +50,7 @@ function modelSettings(options: HostOptions) {
   const window = options.usableWindow ?? 112000;
   if (!Number.isSafeInteger(window) || window <= 0) throw Error('Invalid usable window');
   const rates = resolvePriceRates(options.model, options.priceRates, options.cost);
-  const pricingCliffTokens =
-    options.pricingCliffTokens ??
-    (normalizeModelId(options.model) === 'gemini-2.5-pro' ? 200000 : undefined);
+  const pricingCliffTokens = options.pricingCliffTokens ?? resolvePricingCliff(options.model);
   const cacheWriteMultiplier =
     options.cacheWriteMultiplier ??
     (options.cost?.cacheWrite && options.cost.input > 0 ? options.cost.cacheWrite / options.cost.input : 1);

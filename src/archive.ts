@@ -12,7 +12,7 @@ import {
   lstatSync,
 } from 'node:fs';
 import { estimateNodeTokens, estimateTextTokens as tokens } from './measure.ts';
-import { isBlockArray } from './content.ts';
+import { firstToolCall, textBlocks } from './content.ts';
 import { isReceiptContent } from './context-map.ts';
 import { fixed, catalog, type Entry } from './catalog.ts';
 import type { Node as Group } from './messages.ts';
@@ -44,22 +44,29 @@ function ensureGitExclude(workspace: string, entry: string) {
 const short = (text: string) => Array.from(text.trim().replace(/\s+/g, ' ')).slice(0, 100).join('');
 export function cue(group: Group) {
   const message = group.messages?.[0];
-  let body = message?.content ?? group.text ?? '',
+  const raw = message?.content ?? group.text ?? '';
+  let body = typeof raw === 'string' ? raw : textBlocks(raw),
     tool = '';
-  try {
-    const blocks: unknown = JSON.parse(body);
-    if (isBlockArray(blocks)) {
-      const call = blocks.find((block) => ['toolCall', 'tool-call'].includes(block.type));
-      if (call) {
-        const args = call.arguments as { path?: unknown; command?: unknown } | undefined;
-        tool = `${String(call.name ?? '')}(${short(String(args?.path ?? args?.command ?? JSON.stringify(args ?? {}))).slice(0, 64)})`;
-      }
-      body = blocks
-        .filter((block) => block.type === 'text')
-        .map((block) => String(block.text ?? ''))
-        .join('\n');
+  const call = firstToolCall(raw);
+  if (call) {
+    let args: unknown = call.arguments;
+    if (typeof args === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(args);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+      } catch {}
     }
-  } catch {}
+    const obj =
+      args && typeof args === 'object' && !Array.isArray(args)
+        ? (args as { path?: unknown; command?: unknown })
+        : undefined;
+    const preview = obj
+      ? String(obj.path ?? obj.command ?? JSON.stringify(obj))
+      : typeof args === 'string'
+        ? args
+        : JSON.stringify(args ?? {});
+    tool = `${call.name}(${short(preview).slice(0, 64)})`;
+  }
   if (message?.role === 'user') {
     const question = body.match(/^\s*Question\s*:\s*([\s\S]+)/im);
     if (question) body = question[1];

@@ -1,17 +1,7 @@
 import type { Node } from './messages.ts';
 import { estimateNodeTokens, estimateTextTokens } from './measure.ts';
-import { isBlockArray, parseBlockArray } from './content.ts';
-export function textBlocks(content: unknown): string {
-  if (typeof content === 'string') {
-    const blocks = parseBlockArray(content);
-    return blocks ? textBlocks(blocks) : content;
-  }
-  if (!isBlockArray(content)) return '';
-  const parts: string[] = [];
-  for (const block of content)
-    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
-  return parts.join('\n');
-}
+import { textBlocks } from './content.ts';
+export { textBlocks };
 export function isReceiptContent(content: unknown): boolean {
   return /^\s*<penro_receipt>[^<>]+<\/penro_receipt>\s*$/.test(textBlocks(content));
 }

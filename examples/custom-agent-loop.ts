@@ -8,7 +8,8 @@ const workspace = process.cwd();
 const directory = mkdtempSync(join(workspace, '.penro-demo-'));
 try {
   const loop = new PenroLoop({ session: 'demo', directory, workspace, usableWindow: 64000 });
-  const history: Message[] = [
+  type HostMessage = Message & { content: string };
+  const history: HostMessage[] = [
     { id: '1', role: 'user', content: 'Count the rows.' },
     { id: '2', role: 'assistant', content: 'Checked the header and every batch. Total: 42 rows.' },
     { id: '3', role: 'user', content: 'What was the total?' },
@@ -17,7 +18,7 @@ try {
   function request(newTurn: boolean) {
     const nodes = loop.sync(history); // Complete host history, stable IDs.
     const originals = new Map(history.map(m => [m.id, m]));
-    const messages = renderMessages<Message>(nodes, originals, node => ({
+    const messages = renderMessages<HostMessage>(nodes, originals, node => ({
       id: node.id, role: 'user', content: 'Prior summary: ' + node.text,
     }));
     const notice = loop.buildTransientNotice(newTurn);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normalizeModelId,
   resolvePriceRates,
+  resolvePricingCliff,
   SessionEstimators,
   PolicyController,
 } from '../src/policy.ts';
@@ -20,10 +21,22 @@ test('rate priority and public defaults', () => {
   assert.deepEqual(resolvePriceRates('unknown'), [10, 1, 50]);
   assert.equal(normalizeModelId('provider/DeepSeek-V4.1-Flash-1017'), 'deepseek-v4.1-flash');
   assert.equal(normalizeModelId('google/Gemini-2.5-Pro-2025-06-17'), 'gemini-2.5-pro');
+  assert.equal(normalizeModelId('google/gemini-2.5-pro-preview-05-06'), 'gemini-2.5-pro');
+  assert.equal(normalizeModelId('gemini-2.5-pro-exp-03-25'), 'gemini-2.5-pro');
   assert.equal(normalizeModelId('claude-sonnet-4-5-20250929'), 'claude-sonnet-4-5');
   assert.equal(normalizeModelId('provider/Custom-Model-0415'), 'custom-model');
+  // Non-date four-digit suffixes and unknown variants must not be stripped.
+  assert.equal(normalizeModelId('llama-3-8b-8192'), 'llama-3-8b-8192');
+  assert.equal(normalizeModelId('command-r-08-2024'), 'command-r-08-2024');
+  assert.equal(normalizeModelId('custom-model-1332'), 'custom-model-1332');
+  assert.equal(normalizeModelId('gpt-5.4-nano'), 'gpt-5.4-nano');
   assert.deepEqual(resolvePriceRates('provider/deepseek-v4.1-flash-1017'), [0.15, 0.003, 0.6]);
   assert.deepEqual(resolvePriceRates('deepseek-v4.1-flash-2025-10-17'), [0.15, 0.003, 0.6]);
+  assert.deepEqual(resolvePriceRates('google/gemini-2.5-pro-preview-05-06'), [1.25, 0.125, 10]);
+  assert.equal(resolvePricingCliff('google/gemini-2.5-pro-preview-05-06'), 200000);
+  assert.equal(resolvePricingCliff('google/gemini-2.5-pro-0617'), 200000);
+  assert.equal(resolvePricingCliff('gpt-5.4'), undefined);
+  assert.deepEqual(resolvePriceRates('gpt-5.4-nano'), [10, 1, 50]);
   assert.deepEqual(resolvePriceRates('claude-sonnet-4-5'), [3, 0.3, 15]);
 });
 test('cold start, outlier bounds, braking margin', () => {

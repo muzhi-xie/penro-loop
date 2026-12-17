@@ -1,47 +1,45 @@
-export type ContentBlock = { type: string; [key: string]: unknown };
+import type { ContentBlock, MessageContent } from './messages.ts';
 
-/** A parsed JSON array is a block list only when every item is an object with a string type. */
-export function isBlockArray(value: unknown): value is ContentBlock[] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (block) =>
-        block !== null &&
-        typeof block === 'object' &&
-        !Array.isArray(block) &&
-        typeof (block as { type?: unknown }).type === 'string',
-    )
-  );
+/** Visible plain text extracted from text blocks, or the literal string unchanged. */
+export function textBlocks(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content)
+    if (block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+      parts.push(block.text);
+  return parts.join('\n');
 }
 
-export function parseBlockArray(content: string): ContentBlock[] | undefined {
-  if (!content.trimStart().startsWith('[')) return undefined;
-  try {
-    const value: unknown = JSON.parse(content);
-    return isBlockArray(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
+export function firstToolCall(content: MessageContent): { name: string; arguments?: unknown } | undefined {
+  if (!Array.isArray(content)) return undefined;
+  const call = content.find(
+    (block): block is Extract<ContentBlock, { type: 'tool_call' }> =>
+      Boolean(block) && typeof block === 'object' && block.type === 'tool_call',
+  );
+  return call ? { name: String(call.name ?? ''), arguments: call.arguments } : undefined;
 }
 
 /** Visible text shared by token estimates and literal lookup. */
-export function visibleContent(content: string): string {
-  const blocks = parseBlockArray(content);
-  if (!blocks) return content;
-  return blocks
+export function visibleContent(content: MessageContent): string {
+  if (typeof content === 'string') return content;
+  return content
     .flatMap((block) => {
+      if (!block || typeof block !== 'object') return [];
       if (block.type === 'text') return [String(block.text ?? '')];
-      if (block.type === 'toolCall' || block.type === 'tool-call') {
+      if (block.type === 'tool_call') {
         const args = block.arguments;
         const text = typeof args === 'string' ? args : args === undefined ? '' : JSON.stringify(args);
         return [`${String(block.name ?? '')} ${text}`.trimEnd()];
       }
-      if (block.type === 'tool-result' || block.type === 'tool_result') {
+      if (block.type === 'tool_result') {
         const nested = block.content;
         return [
-          visibleContent(
-            typeof nested === 'string' ? nested : nested === undefined ? '' : JSON.stringify(nested),
-          ),
+          typeof nested === 'string' || Array.isArray(nested)
+            ? visibleContent(nested)
+            : nested === undefined
+              ? ''
+              : JSON.stringify(nested),
         ];
       }
       return [];

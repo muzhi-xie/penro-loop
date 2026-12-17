@@ -1,8 +1,9 @@
 import { resolvePreset, type Preset } from './presets.ts';
+import type { MessageContent } from './messages.ts';
 import { visibleContent } from './content.ts';
 /** Ordinary current-content lookup; no ranking, embeddings, model calls or mutations. */
 
-export function boundaries(contents: string[]): { head: string; tail: string } {
+export function boundaries(contents: MessageContent[]): { head: string; tail: string } {
   const chars = Array.from(contents.map(visibleContent).join('\n').replace(/\s+/g, ' ').trim());
   return { head: chars.slice(0, 40).join(''), tail: chars.slice(-40).join('') };
 }
@@ -13,7 +14,7 @@ type RecordRow = {
   head: string;
   tail: string;
   selectable: boolean;
-  messages?: { content: string }[];
+  messages?: { content: MessageContent }[];
   content?: string;
 };
 type Hit = Pick<RecordRow, 'id' | 'tokens' | 'head' | 'tail'>;

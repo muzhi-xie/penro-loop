@@ -2,7 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { PenroLoop, renderMessages, sessionDirectory, type HostOptions, type Message } from '../src/spi.ts';
+import {
+  PenroLoop,
+  renderMessages,
+  sessionDirectory,
+  type ContentBlock,
+  type HostOptions,
+  type Message,
+  type MessageContent,
+} from '../src/spi.ts';
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { tool } from '../src/tool.ts';
@@ -34,18 +42,16 @@ export function publicMessage(message: AgentMessage, id: string): Message {
     const content = String(message.summary ?? message.output ?? JSON.stringify(message));
     return { id, role: message.role, content };
   }
-  const content =
+  const content: MessageContent =
     typeof message.content === 'string'
       ? message.content
-      : JSON.stringify(
-          blocks(message).map((block) => {
-            if (block.type === 'toolCall')
-              return { type: block.type, name: block.name, arguments: block.arguments };
-            if (block.type === 'text') return { type: block.type, text: block.text };
-            if (block.type === 'thinking') return { type: block.type, text: block.thinking };
-            return block;
-          }),
-        );
+      : blocks(message).map((block): ContentBlock => {
+          if (block.type === 'toolCall')
+            return { type: 'tool_call', name: String(block.name ?? ''), arguments: block.arguments };
+          if (block.type === 'text') return { type: 'text', text: String(block.text ?? '') };
+          if (block.type === 'thinking') return { type: 'thinking', text: String(block.thinking ?? '') };
+          return block as ContentBlock;
+        });
   return {
     id,
     role: message.role,

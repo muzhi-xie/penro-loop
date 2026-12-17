@@ -1,8 +1,19 @@
+/** Standard content blocks accepted by the public SPI; host adapters translate provider dialects here. */
+export type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; name: string; arguments?: unknown }
+  | { type: 'tool_result'; content: MessageContent }
+  | { type: 'thinking'; text?: string }
+  | { type: string; [key: string]: unknown };
+
+/** Plain strings are always literal text; structured blocks must be passed as an array. */
+export type MessageContent = string | ContentBlock[];
+
 /** Public message facts. Provider-specific objects stay in the host. */
 export interface Message {
   id: string;
   role: string;
-  content: string;
+  content: MessageContent;
   calls?: string[];
   resultFor?: string;
   /** Failure of the result identified by resultFor, or per-call flags for batched results. */
