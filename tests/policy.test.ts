@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolvePriceRates, SessionEstimators, PolicyController } from '../src/policy.ts';
+import {
+  normalizeModelId,
+  resolvePriceRates,
+  SessionEstimators,
+  PolicyController,
+} from '../src/policy.ts';
 import { PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -13,6 +18,13 @@ test('rate priority and public defaults', () => {
   assert.deepEqual(resolvePriceRates('gemini-2.5-flash-lite'), [0.1, 0.01, 0.4]);
   assert.deepEqual(resolvePriceRates('deepseek-flash'), [0.15, 0.003, 0.6]);
   assert.deepEqual(resolvePriceRates('unknown'), [10, 1, 50]);
+  assert.equal(normalizeModelId('provider/DeepSeek-V4.1-Flash-1017'), 'deepseek-v4.1-flash');
+  assert.equal(normalizeModelId('google/Gemini-2.5-Pro-2025-06-17'), 'gemini-2.5-pro');
+  assert.equal(normalizeModelId('claude-sonnet-4-5-20250929'), 'claude-sonnet-4-5');
+  assert.equal(normalizeModelId('provider/Custom-Model-0415'), 'custom-model');
+  assert.deepEqual(resolvePriceRates('provider/deepseek-v4.1-flash-1017'), [0.15, 0.003, 0.6]);
+  assert.deepEqual(resolvePriceRates('deepseek-v4.1-flash-2025-10-17'), [0.15, 0.003, 0.6]);
+  assert.deepEqual(resolvePriceRates('claude-sonnet-4-5'), [3, 0.3, 15]);
 });
 test('cold start, outlier bounds, braking margin', () => {
   const e = new SessionEstimators();

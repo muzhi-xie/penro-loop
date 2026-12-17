@@ -55,7 +55,8 @@ export function normalizeModelId(model?: string): string {
       ?.toLowerCase()
       .split('/')
       .at(-1)
-      ?.replace(/-\d{4}-?\d{2}-?\d{2}$/, '') ?? ''
+      // Strip common release snapshots: YYYY-MM-DD, YYYYMMDD, or MMDD (e.g. -1017).
+      ?.replace(/-(?:\d{4}-?\d{2}-?\d{2}|\d{4})$/, '') ?? ''
   );
 }
 export function resolvePriceRates(model?: string, explicit?: PriceRates, cost?: ModelCost): PriceRates {
