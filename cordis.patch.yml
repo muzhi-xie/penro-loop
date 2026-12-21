@@ -1,5 +1,5 @@
 # DeepSeek Harness (dsh) bundle layer for Penro Loop.
-# Install with: dsh plugin add penro-loop (or git:github.com/muzhi-xie/penro-loop)
+# Install with: dsh plugin add penro-loop (or git+https://github.com/muzhi-xie/penro-loop.git)
 - insert:
     - id: penro-loop
-      name: penro-loop/dsh
+      name: penro-loop

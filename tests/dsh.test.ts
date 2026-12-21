@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import vm from 'node:vm';
 import { session as tmpSession } from './session.ts';
 import { createDshPlugin, observeUsage, publicMessage } from '../integrations/dsh.ts';
 import type { PenroLoop } from '../src/spi.ts';
@@ -111,6 +112,7 @@ function createFakeCordis() {
   const sections: AnyObj[] = [];
   const tools = new Map<string, AnyObj>();
   const commands = new Map<string, AnyObj>();
+  const routes = new Map<string, AnyObj>();
 
   const ctx: AnyObj = {
     on(event: string, fn: (...args: any[]) => any) {
@@ -137,6 +139,12 @@ function createFakeCordis() {
       register(def: AnyObj) {
         commands.set(def.name, def);
         return () => commands.delete(def.name);
+      },
+    },
+    webServer: {
+      register(def: AnyObj) {
+        routes.set(def.path, def);
+        return () => routes.delete(def.path);
       },
     },
   };
@@ -181,7 +189,7 @@ function createFakeCordis() {
     return next();
   }
 
-  return { ctx, sections, tools, commands, emit, emitSync, runPreStep, runPostExecute };
+  return { ctx, sections, tools, commands, routes, emit, emitSync, runPreStep, runPostExecute };
 }
 
 function userMsg(text: string): AnyObj {
@@ -561,4 +569,164 @@ test('DSH protected host bootstrap anchors stay untouched on surface replacement
     { isError: false, content: [{ type: 'text', text: hugeHostTruncated }] },
   );
   assert.equal(post.content, undefined);
+});
+
+async function callRoute(route: AnyObj, method: string, url: string, body?: unknown) {
+  const headers: Record<string, string> = {};
+  let statusCode = 200;
+  let rawBody = '';
+  const res = {
+    set statusCode(code: number) {
+      statusCode = code;
+    },
+    get statusCode() {
+      return statusCode;
+    },
+    setHeader(k: string, v: string) {
+      headers[k.toLowerCase()] = v;
+    },
+    end(data = '') {
+      rawBody = String(data);
+    },
+  };
+  const payload = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))];
+  const req = {
+    method,
+    url,
+    async *[Symbol.asyncIterator]() {
+      for (const chunk of payload) yield chunk;
+    },
+  };
+  await route.handler(req, res);
+  return { statusCode, headers, json: JSON.parse(rawBody) };
+}
+
+test('DSH Web UI routes serve status snapshots, hydrate historical usage, handle freeze/preset actions, and client bundle registers composer.dock pill', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, routes, emit, emitSync } = createFakeCordis();
+  createDshPlugin({ dshHome: directory, usableWindow: 4000 }).apply(ctx);
+
+  const statusRoute = routes.get('/api/penro-loop/status');
+  const actionRoute = routes.get('/api/penro-loop/action');
+  assert.ok(statusRoute, 'status route should register on webServer');
+  assert.ok(actionRoute, 'action route should register on webServer');
+
+  // Missing sessionId returns 400
+  const bad = await callRoute(statusRoute, 'GET', '/api/penro-loop/status');
+  assert.equal(bad.statusCode, 400);
+
+  // Ready snapshot before session starts
+  const ready = await callRoute(statusRoute, 'GET', '/api/penro-loop/status?sessionId=dsh-web-1');
+  assert.equal(ready.statusCode, 200);
+  assert.equal(ready.json.ready, true);
+  assert.equal(ready.json.preset, 'latest');
+  assert.equal(ready.json.frozen, false);
+
+  // Active session with usage updates live snapshot
+  const session = new FakeDshSession('dsh-web-1', workspace, (s, ev) => emitSync('session/event', s, ev), 128000);
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  await emit('agent/created', { agent, source: 'startup' });
+  session.append(
+    'assistant/message',
+    {
+      turn: 1,
+      step: 1,
+      message: assistantMsg([{ type: 'text', text: 'hello' }]),
+      usage: { inputTokens: 1200, cacheReadTokens: 8800, cacheWriteTokens: 0, outputTokens: 200 },
+    },
+    { surfaceOp: 'append' },
+  );
+
+  const live = await callRoute(statusRoute, 'GET', '/api/penro-loop/status?sessionId=dsh-web-1');
+  assert.equal(live.statusCode, 200);
+  assert.equal(live.json.ready, false);
+  assert.equal(live.json.status.input, 10000);
+  assert.equal(live.json.status.requests, 1);
+
+  // One-click preset switch and freeze/unfreeze via POST /api/penro-loop/action
+  const switched = await callRoute(actionRoute, 'POST', '/api/penro-loop/action', {
+    sessionId: 'dsh-web-1',
+    action: 'preset',
+    preset: 'paper-v1',
+  });
+  assert.equal(switched.statusCode, 200);
+  assert.equal(switched.json.preset, 'paper-v1');
+
+  const frozen = await callRoute(actionRoute, 'POST', '/api/penro-loop/action', {
+    sessionId: 'dsh-web-1',
+    action: 'freeze',
+  });
+  assert.equal(frozen.statusCode, 200);
+  assert.equal(frozen.json.frozen, true);
+
+  const resumed = await callRoute(actionRoute, 'POST', '/api/penro-loop/action', {
+    sessionId: 'dsh-web-1',
+    action: 'unfreeze',
+  });
+  assert.equal(resumed.statusCode, 200);
+  assert.equal(resumed.json.frozen, false);
+
+  const unsupported = await callRoute(actionRoute, 'POST', '/api/penro-loop/action', {
+    sessionId: 'dsh-web-1',
+    action: 'noop',
+  });
+  assert.equal(unsupported.statusCode, 400);
+
+  // Load integrations/dsh-client.js in a minimal browser ModuleLoader sandbox
+  const bundleSrc = readFileSync(new URL('../integrations/dsh-client.js', import.meta.url), 'utf8');
+  let registeredDef: AnyObj | undefined;
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(def: AnyObj) {
+          registeredDef = def;
+        },
+      },
+    },
+  };
+  vm.runInNewContext(bundleSrc, sandbox);
+  assert.equal(registeredDef?.id, 'penro-loop');
+  assert.equal(typeof registeredDef?.factory, 'function');
+
+  const fakeReact = {
+    createElement: (...args: unknown[]) => args,
+    useState: (v: unknown) => [v, () => {}],
+    useEffect: () => {},
+    useCallback: (fn: unknown) => fn,
+    useRef: (v: unknown) => ({ current: v }),
+  };
+  const mod = registeredDef!.factory((id: string) => {
+    if (id === 'react') return fakeReact;
+    if (id === 'react-dom') return { createPortal: (node: unknown) => node };
+    throw new Error(`Unexpected require: ${id}`);
+  });
+  assert.equal(mod.name, 'penro-loop-ui');
+  assert.deepEqual(Array.from(mod.inject), ['slots']);
+
+  const slotRegistrations: AnyObj[] = [];
+  mod.apply({
+    slots: {
+      inject(slotName: string, fn: () => unknown) {
+        assert.equal(slotName, 'conversation.composer.dock');
+        return fn();
+      },
+      register(meta: AnyObj, component: unknown) {
+        slotRegistrations.push({ meta, component });
+        return () => {};
+      },
+    },
+  });
+  assert.equal(slotRegistrations.length, 1);
+  assert.equal(slotRegistrations[0].meta.name, 'conversation.composer.dock');
+  assert.equal(slotRegistrations[0].meta.id, 'penro-loop-status');
+  assert.equal(typeof slotRegistrations[0].component, 'function');
+
+  // Re-attaching a fresh plugin instance to an existing persisted session hydrates historical usage
+  const fresh = createFakeCordis();
+  fresh.ctx.sessions = new Map([[session.id, session]]);
+  createDshPlugin({ dshHome: directory, usableWindow: 4000 }).apply(fresh.ctx);
+  const rehydrated = await callRoute(fresh.routes.get('/api/penro-loop/status')!, 'GET', '/api/penro-loop/status?sessionId=dsh-web-1');
+  assert.equal(rehydrated.statusCode, 200);
+  assert.equal(rehydrated.json.status.input, 10000);
+  assert.equal(rehydrated.json.status.requests, 1);
 });

@@ -30,6 +30,13 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
     }
   },
   "files": [
@@ -48,6 +55,7 @@
     ".": "./dist/src/index.js",
     "./pi": "./dist/integrations/pi.js",
     "./dsh": "./dist/integrations/dsh.js",
+    "./client": "./integrations/dsh-client.js",
     "./spi": "./dist/src/spi.js",
     "./policy": "./dist/src/policy.js"
   },

@@ -49,6 +49,9 @@ interface SessionState {
   directory: string;
   frozen: boolean;
   newTurn: boolean;
+  window: number;
+  noticeKind: '' | 'notice' | 'urgent';
+  lastAction: string;
   seqByMessageId: Map<string, number>;
   messageIdBySeq: Map<number, string>;
   pendingCommit?: PendingSurfaceCommit;
@@ -170,22 +173,33 @@ function recordEventIndex(state: SessionState, event: Host): void {
   }
 }
 
+function hydrateFromEvents(state: SessionState, events: Host[]): void {
+  const replayUsage = state.core.status().requests === 0;
+  for (const event of events) {
+    recordEventIndex(state, event);
+    if (replayUsage && event?.type === 'assistant/message') {
+      observeUsage(state.core, event.data?.usage);
+    }
+  }
+  state.hydrated = true;
+}
+
 function hydrateSyncFromSession(state: SessionState, session: Host): void {
   if (state.hydrated) return;
   if (typeof session?.snapshotEvents === 'function') {
     const events = session.snapshotEvents();
     if (Array.isArray(events)) {
-      for (const event of events) recordEventIndex(state, event);
-      state.hydrated = true;
+      hydrateFromEvents(state, events);
       return;
     }
   }
   if (typeof session?.eventAt === 'function' && Array.isArray(session?.surface?.nodes)) {
+    const events: Host[] = [];
     for (const seq of session.surface.nodes) {
       const event = session.eventAt(seq);
-      if (event) recordEventIndex(state, event);
+      if (event) events.push(event);
     }
-    state.hydrated = true;
+    hydrateFromEvents(state, events);
   }
 }
 
@@ -195,9 +209,10 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
     if (!state.hydrating) {
       state.hydrating = Promise.resolve(session.readEvents()).then((events: Host[]) => {
         if (Array.isArray(events)) {
-          for (const event of events) recordEventIndex(state, event);
+          hydrateFromEvents(state, events);
+        } else {
+          state.hydrated = true;
         }
-        state.hydrated = true;
       });
     }
     await state.hydrating;
@@ -301,7 +316,8 @@ function modelSettingsFor(session: Host, agent: Host | undefined, options: DshOp
   const usableWindow =
     options.usableWindow ??
     (Number.isSafeInteger(rawWindow) && rawWindow > reserve ? rawWindow - reserve : undefined);
-  return { model, cost: options.cost, usableWindow };
+  const window = Number.isSafeInteger(rawWindow) && rawWindow > 0 ? rawWindow : usableWindow ? usableWindow + reserve : 128000;
+  return { model, cost: options.cost, usableWindow, window };
 }
 
 function syncSessionMessages(session: Host, state: SessionState): Node[] {
@@ -552,6 +568,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const existing = sessions.get(sessionId);
       const settings = modelSettingsFor(session, resolvedAgent, options, selectedModel);
       if (existing) {
+        existing.window = settings.window;
         existing.core.updateModel(settings);
         return existing;
       }
@@ -569,6 +586,9 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         directory,
         frozen: readFrozenFlag(directory),
         newTurn: false,
+        window: settings.window,
+        noticeKind: '',
+        lastAction: '',
         seqByMessageId: new Map(),
         messageIdBySeq: new Map(),
         hydrated: false,
@@ -577,6 +597,51 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       sessions.set(sessionId, state);
       options.onCore?.(core, sessionId);
       return state;
+    }
+
+    async function snapshotFor(sessionId: string): Promise<Host> {
+      let state = sessions.get(sessionId);
+      const liveSession =
+        safeRead(() => ctx.sessions?.get?.(sessionId)) ?? safeRead(() => ctx.agents?.get?.(sessionId)?.session);
+      if (!state && liveSession) {
+        state = stateFor(liveSession, safeRead(() => ctx.agents?.get?.(sessionId)));
+      }
+      if (state && liveSession) {
+        await ensureHydrated(state, liveSession);
+      }
+      if (!state) {
+        let frozen = false;
+        try {
+          frozen = readFrozenFlag(sessionDirectory(resolveDshHome(options.dshHome), sessionId, options.storageRoot));
+        } catch {
+          frozen = false;
+        }
+        return {
+          sessionId,
+          ready: true,
+          preset: options.preset ?? 'latest',
+          frozen,
+          window: options.usableWindow ? options.usableWindow + (options.reserveTokens ?? 16000) : 128000,
+          noticeKind: '',
+          lastAction: '',
+          summaries: 0,
+          nodes: 0,
+          status: null,
+        };
+      }
+      const nodes = state.core.view();
+      return {
+        sessionId,
+        ready: false,
+        preset: state.core.preset,
+        frozen: state.frozen,
+        window: state.window,
+        noticeKind: state.noticeKind,
+        lastAction: state.lastAction,
+        summaries: nodes.filter((n) => n.text !== undefined).length,
+        nodes: nodes.length,
+        status: state.core.status(),
+      };
     }
 
     ctx.systemPrompt.section({
@@ -640,6 +705,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             ? { key, summary: textBlocks(msg.content), prefixIds }
             : undefined,
         );
+        state.noticeKind = '';
+        state.lastAction = 'Native compaction';
       }
     });
 
@@ -672,6 +739,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
 
       const transient = state.core.buildTransientNotice(state.newTurn);
       state.newTurn = false;
+      state.noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
       if (!transient) return decision;
 
       // Avoid stacking back-to-back identical tail notices when the prior notice is already at the tail.
@@ -718,6 +786,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           text,
         });
         if (!saved) return decision;
+        state.lastAction = `Offloaded ${saved.savedTokens < 1000 ? saved.savedTokens : Number((saved.savedTokens / 1000).toFixed(1)) + 'K'} tokens`;
         return {
           ...decision,
           kind: 'accept',
@@ -803,6 +872,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           edits: mappedEdits,
           receipt: result.receipt,
         };
+        state.noticeKind = '';
+        state.lastAction = result.receipt.replace(/\s+/g, ' ').slice(0, 48);
         return {
           status: 'replaced',
           commit: result.commit,
@@ -863,6 +934,110 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       ctx.inject(['commands'], registerCommands);
     } else {
       registerCommands(ctx);
+    }
+
+    const registerWebRoutes = (webCtx: Host) => {
+      const ws = webCtx?.webServer;
+      if (typeof ws?.register !== 'function') return;
+
+      const sendJson = (res: Host, code: number, payload: unknown) => {
+        const body = JSON.stringify(payload);
+        res.statusCode = code;
+        res.setHeader?.('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader?.('Cache-Control', 'no-store');
+        res.end(body);
+      };
+
+      ws.register({
+        kind: 'exact',
+        path: '/api/penro-loop/status',
+        async handler(req: Host, res: Host) {
+          if (req.method && req.method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed' });
+            return;
+          }
+          const parsed = new URL(req.url ?? '/', 'http://dsh.local');
+          const sessionId = parsed.searchParams.get('sessionId')?.trim() ?? '';
+          if (!sessionId) {
+            sendJson(res, 400, { error: 'Missing sessionId' });
+            return;
+          }
+          sendJson(res, 200, await snapshotFor(sessionId));
+        },
+      });
+
+      ws.register({
+        kind: 'exact',
+        path: '/api/penro-loop/action',
+        async handler(req: Host, res: Host) {
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { error: 'Method not allowed' });
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          for await (const chunk of req as AsyncIterable<Buffer | string>) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.length;
+            if (total > 8192) {
+              sendJson(res, 413, { error: 'Payload too large' });
+              return;
+            }
+            chunks.push(buf);
+          }
+          let body: Host;
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+          const action = typeof body?.action === 'string' ? body.action : '';
+          if (!sessionId) {
+            sendJson(res, 400, { error: 'Missing sessionId' });
+            return;
+          }
+          const liveSession =
+            safeRead(() => ctx.sessions?.get?.(sessionId)) ??
+            safeRead(() => ctx.agents?.get?.(sessionId)?.session);
+          let state = sessions.get(sessionId);
+          if (!state && liveSession) {
+            state = stateFor(liveSession, safeRead(() => ctx.agents?.get?.(sessionId)));
+          }
+          if (action === 'freeze' || action === 'unfreeze') {
+            const nextFrozen = action === 'freeze';
+            if (state) {
+              state.frozen = nextFrozen;
+              writeFrozenFlag(state.directory, nextFrozen);
+            } else {
+              const dir = sessionDirectory(resolveDshHome(options.dshHome), sessionId, options.storageRoot);
+              writeFrozenFlag(dir, nextFrozen);
+            }
+            sendJson(res, 200, await snapshotFor(sessionId));
+            return;
+          }
+          if (
+            action === 'preset' &&
+            (body.preset === 'latest' || body.preset === 'paper-v1' || body.preset === 'vnext' || body.preset === 'experimental')
+          ) {
+            if (state) {
+              state.core.setPreset(body.preset);
+            } else {
+              options.preset = body.preset;
+            }
+            sendJson(res, 200, await snapshotFor(sessionId));
+            return;
+          }
+          sendJson(res, 400, { error: 'Unsupported action' });
+        },
+      });
+    };
+
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['webServer'], registerWebRoutes);
+    } else if (ctx.webServer) {
+      registerWebRoutes(ctx);
     }
   };
 
