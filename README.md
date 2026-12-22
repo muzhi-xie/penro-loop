@@ -54,6 +54,8 @@ dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git
 dsh plugin add ./penro-loop
 ```
 
+In DSH Web UI (**Plugins → Discover** with *Custom plugin indexes* enabled), you can also click **Add index source** and paste `https://github.com/muzhi-xie/penro-loop` (which reads the Format-1 [index.json](index.json) at the repository root) for one-click visual install and updates.
+
 Verify the bundle layer with `dsh --dump-config`. The adapter writes summaries directly onto DSH’s append-only session surface via `surfaceOp` replacements (preserving the full human transcript), tracks disjoint `TokenUsage` (`inputTokens + cacheReadTokens + cacheWriteTokens`, normalizing omitted cache reads to `0` to match DSH’s cumulative cache meter), offloads oversized tool output via `tools/post-execute` (skipping output already spilled by `dsh-spill-policy` or truncated by `dsh-tool-bash`), and exposes `/penro status`, `/penro preset latest|paper-v1|experimental`, `/penro freeze`, and `/penro unfreeze`. In DSH Web UI, `penro-loop/client` adds a compact native footer pill alongside DSH’s own bottom stats (`conversation.composer.dock`) that opens a floating telemetry popover on click (`active/peak`, `logical/saved`, `cache %`, `compactions`, `offloads`, policy metrics, preset switcher, and one-click **Freeze / Resume**). Removing the bundle leaves committed surface summaries intact and returns new turns to DSH natively.
 
 **Pi vs. DSH differences (current `dsh 0.3.0-rc.4` host boundaries)**:

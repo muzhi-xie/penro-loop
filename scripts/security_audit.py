@@ -71,6 +71,8 @@ def scan(line, location, check_email=True):
     for value in random_text.findall(line):
         if re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", value) and '"integrity"' in line:
             continue
+        if re.fullmatch(r"[0-9a-f]{40}", value) and '"commit"' in line and location.startswith(("index.json:", "history:")):
+            continue
         entropy = -sum((n / len(value)) * log2(n / len(value)) for n in Counter(value).values())
         if entropy > 4.45 or (len(value) >= 40 and entropy > 3.55 and re.fullmatch("[a-fA-F0-9]+", value)):
             hits.add(("credential", location))

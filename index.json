@@ -1,0 +1,91 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Penro Loop Plugin Index",
+    "zh-cn": "Penro Loop 插件索引"
+  },
+  "description": {
+    "en": "Cache-economic context self-management plugin for DeepSeek Harness.",
+    "zh-cn": "面向 DeepSeek Harness 的缓存经济型上下文自管理插件。"
+  },
+  "metadata": {
+    "categories": {
+      "context": {
+        "title": {
+          "en": "Context & Memory",
+          "zh-cn": "上下文与记忆"
+        }
+      }
+    },
+    "labels": {
+      "kv-cache": {
+        "title": {
+          "en": "KV Cache",
+          "zh-cn": "KV 缓存优化"
+        }
+      },
+      "web-ui": {
+        "title": {
+          "en": "Web UI",
+          "zh-cn": "网页状态栏"
+        }
+      },
+      "zero-deps": {
+        "title": {
+          "en": "Zero Host Deps",
+          "zh-cn": "零宿主依赖"
+        }
+      }
+    },
+    "sortKeys": {}
+  },
+  "plugins": [
+    {
+      "name": "penro-loop",
+      "title": {
+        "en": "Penro Loop",
+        "zh-cn": "Penro Loop 上下文自管理"
+      },
+      "description": {
+        "en": "Cache-economic context self-management inside a finite window: folds obsolete turns onto DSH's surface, offloads huge tool output, and docks a live Web UI telemetry pill.",
+        "zh-cn": "有限窗口内的缓存经济型上下文自管理：基于 DSH 原生表面替换折叠过期工作、转存超大工具输出，并提供底部实时遥测胶囊与一键冻结控制。"
+      },
+      "icon": "https://raw.githubusercontent.com/muzhi-xie/penro-loop/main/docs/assets/penro-loop-icon.svg",
+      "author": "Xiangjin Xie",
+      "homepage": "https://github.com/muzhi-xie/penro-loop",
+      "repository": {
+        "url": "https://github.com/muzhi-xie/penro-loop"
+      },
+      "metadata": {
+        "category": "context",
+        "keywords": [
+          "context",
+          "compaction",
+          "kv-cache",
+          "memory",
+          "penro-loop",
+          "long-context"
+        ],
+        "labels": [
+          "kv-cache",
+          "web-ui",
+          "zero-deps"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.2.0",
+          "publishTimestamp": 1797968224,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/muzhi-xie/penro-loop.git",
+            "commit": "4e3db84b877814dfdff9bcc312fb5c47439d022e"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.4"
+          }
+        }
+      ]
+    }
+  ]
+}
