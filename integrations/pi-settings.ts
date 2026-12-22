@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 
 const fields = ['preset', 'input', 'peak', 'saved', 'cache', 'compact', 'native', 'offload'] as const;
 type Field = typeof fields[number];
-export type Preferences = { footer: Field[]; tight: boolean; automatic?: boolean };
+export type Preferences = { footer: Field[]; tight: boolean; automatic?: boolean; learning?: 'relearn' | 'remember' };
 export const defaults: Preferences = { footer: [...fields], tight: false, automatic: true };
 
 const MAX_SETTINGS_BYTES = 65536;
@@ -41,7 +41,8 @@ export function loadPreferences(file: string): Preferences {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       !Array.isArray(value.footer) || !value.footer.every((f: Field) => fields.includes(f)) ||
       typeof value.tight !== 'boolean' ||
-      (value.automatic !== undefined && typeof value.automatic !== 'boolean')) {
+      (value.automatic !== undefined && typeof value.automatic !== 'boolean') ||
+      (value.learning !== undefined && !['relearn', 'remember'].includes(value.learning))) {
     throw Error('Invalid Penro settings');
   }
   const unique = [...new Set<Field>(value.footer)];
@@ -49,6 +50,7 @@ export function loadPreferences(file: string): Preferences {
     footer: unique,
     tight: value.tight,
     ...(value.automatic !== undefined ? { automatic: value.automatic } : {}),
+    ...(value.learning !== undefined ? { learning: value.learning } : {}),
   };
 }
 
@@ -115,12 +117,16 @@ export async function settings(ctx: Context, file: string, core: { readonly pres
   for (;;) {
     const labels = fields.map(f => (f === 'preset' ? 'Show preset' : f) + ': ' + (prefs.footer.includes(f) ? 'on' : 'off'));
     const spacing = 'Separator: ' + (prefs.tight ? 'tight' : 'spaced');
+    const learning = 'Session learning: ' + (prefs.learning ?? 'relearn');
+    const modes = ['Relearn — start fresh', 'Remember — reuse session estimates'];
     const preset = 'Preset: ' + core.preset;
-    const choices = page === 'Footer' ? [...labels, spacing, 'Restore footer defaults', 'Back']
+    const choices = page === 'Session learning' ? [...modes, 'Back']
+      : page === 'Footer' ? [...labels, spacing, 'Restore footer defaults', 'Back']
       : page === 'Preset' ? [...presets, 'Back']
-      : [preset, 'Footer', 'Done'];
+      : [preset, 'Footer', learning, 'Done'];
     const choice = await select(ctx, page, choices, anchor);
     if (!choice || choice === 'Done') return;
+    if (choice === learning) { page = 'Session learning'; continue; }
     if (choice === 'Back') { page = 'Settings'; continue; }
     if (choice === preset) { page = 'Preset'; continue; }
     if (choice === 'Footer') { page = 'Footer'; continue; }
@@ -136,7 +142,10 @@ export async function settings(ctx: Context, file: string, core: { readonly pres
       continue;
     }
     const field = fields[labels.indexOf(choice)];
-    if (choice === 'Restore footer defaults') prefs = { footer: [...defaults.footer], tight: defaults.tight, automatic: defaults.automatic };
+    if (modes.includes(choice)) {
+      prefs = { ...prefs, learning: choice === modes[0] ? 'relearn' : 'remember' };
+      page = 'Settings';
+    } else if (choice === 'Restore footer defaults') prefs = { ...prefs, footer: [...defaults.footer], tight: defaults.tight, automatic: defaults.automatic };
     else if (choice === spacing) prefs = { ...prefs, tight: !prefs.tight, automatic: false };
     else if (field) prefs = { ...prefs, automatic: false, footer: prefs.footer.includes(field)
       ? prefs.footer.filter(f => f !== field) : [...prefs.footer, field] };

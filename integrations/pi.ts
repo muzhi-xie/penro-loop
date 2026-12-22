@@ -437,7 +437,7 @@ export function createPiExtension(options: PiOptions = {}) {
       | undefined;
     let pendingInstructionsNotice: PendingInstructionsNotice | undefined;
     let beforeProviderRequestObserved = false;
-    let active: PenroLoop | undefined,
+    let active: PiSession | undefined,
       identity = '',
       activeBaseSession = '',
       newTurn = false,
@@ -456,7 +456,7 @@ export function createPiExtension(options: PiOptions = {}) {
       };
     }
     function activateSession(sessionId: string, directory: string, workspace: string, settings: Host) {
-      active = new PiSession({ ...options, session: sessionId, directory, workspace, ...settings });
+      active = new PiSession({ ...options, session: sessionId, directory, workspace, ...settings }, display.prefs.learning);
       identity = directory;
       pendingInstructionsNotice = undefined;
       display.noticeKind = '';
@@ -930,10 +930,11 @@ export function createPiExtension(options: PiOptions = {}) {
       display.noticeKind = '';
       refresh(ctx, core, display);
     });
-    async function openSettings(ctx: Host, core: PenroLoop, anchor?: unknown) {
+    async function openSettings(ctx: Host, core: PiSession, anchor?: unknown) {
       let lastPreset = core.preset;
       try {
         const warning = await settings(ctx, file, core, next => {
+          if (display.prefs.learning !== next.learning) core.setLearning(next.learning);
           if (core.preset !== lastPreset) {
             lastPreset = core.preset;
             pendingInstructionsNotice = undefined;
