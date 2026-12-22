@@ -69,7 +69,10 @@ export function normalizeModelId(model?: string): string {
 }
 export function resolveDefaultLambda(model?: string): number {
   const key = normalizeModelId(model);
-  return Object.hasOwn(MODEL_CATALOG, key) ? (MODEL_CATALOG[key].defaultLambda ?? 1) : 1;
+  if (Object.hasOwn(MODEL_CATALOG, key) && MODEL_CATALOG[key].defaultLambda !== undefined) {
+    return MODEL_CATALOG[key].defaultLambda!;
+  }
+  return key.includes('deepseek') && key.includes('flash') ? 2 : 1;
 }
 export function resolvePricingCliff(model?: string): number | undefined {
   const key = normalizeModelId(model);

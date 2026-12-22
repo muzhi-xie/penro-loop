@@ -25,7 +25,9 @@ test('rate priority and public defaults', () => {
   assert.equal(resolveDefaultLambda('DeepSeek-V4.1-Flash-1214'), 2);
   assert.equal(resolveDefaultLambda('DeepSeek-V4.1-Flash-1214[1m]'), 2);
   assert.equal(resolveDefaultLambda('deepseek-flash'), 2);
+  assert.equal(resolveDefaultLambda('provider/DeepSeek-V5-Flash-Preview'), 2);
   assert.equal(resolveDefaultLambda('deepseek-v4-pro'), 1);
+  assert.equal(resolveDefaultLambda('gemini-2.5-flash'), 1);
   assert.equal(resolveDefaultLambda('gpt-5.4'), 1);
   assert.equal(normalizeModelId('google/Gemini-2.5-Pro-2025-06-17'), 'gemini-2.5-pro');
   assert.equal(normalizeModelId('google/gemini-2.5-pro-preview-05-06'), 'gemini-2.5-pro');
