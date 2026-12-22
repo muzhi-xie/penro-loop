@@ -77,9 +77,7 @@
           "version": "1.2.0",
           "publishTimestamp": 1797968224,
           "source": {
-            "type": "git",
-            "url": "https://github.com/muzhi-xie/penro-loop.git",
-            "commit": "4e3db84b877814dfdff9bcc312fb5c47439d022e"
+            "type": "npm"
           },
           "engines": {
             "dsh": ">=0.3.0-rc.4"
