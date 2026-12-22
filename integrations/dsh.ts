@@ -1,5 +1,6 @@
+import { atomicWritePrivate } from '../src/journal-io.ts';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -40,6 +41,7 @@ interface PendingEdit {
 
 interface PendingSurfaceCommit {
   callId: string;
+  commit: string;
   edits: PendingEdit[];
   receipt: string;
 }
@@ -51,10 +53,35 @@ interface SessionState {
   newTurn: boolean;
   seqByMessageId: Map<string, number>;
   messageIdBySeq: Map<number, string>;
-  pendingCommit?: PendingSurfaceCommit;
+  outbox?: Outbox;
+  observedEvents: Set<number>;
   lastNoticeSeq?: number;
   hydrated: boolean;
   hydrating?: Promise<void>;
+}
+
+type SurfaceOp = { message: Host; intent: Host };
+type Outbox =
+  | { phase: 'preparing'; callId: string; prior?: string }
+  | { phase: 'queued'; pending: PendingSurfaceCommit }
+  | { phase: 'sending'; callId: string; operations: SurfaceOp[] };
+const OUTBOX_FILE = 'dsh-outbox-v1.json';
+function readOutbox(directory: string): Outbox | undefined {
+  const file = join(directory, OUTBOX_FILE);
+  if (!existsSync(file)) return;
+  const data = JSON.parse(readFileSync(file,'utf8'));
+  if (data?.schema !== 1 ||
+      !(data.phase === 'preparing' && typeof data.callId === 'string' ||
+        data.phase === 'queued' && typeof data.pending?.callId === 'string' && Array.isArray(data.pending.edits) ||
+        data.phase === 'sending' && typeof data.callId === 'string' && Array.isArray(data.operations)))
+    throw Error('Invalid DSH outbox: preserve the archive and inspect it before retrying.');
+  return data;
+}
+function setOutbox(state: SessionState, value?: Outbox): void {
+  const path = join(state.directory, OUTBOX_FILE);
+  if (value) atomicWritePrivate(path, JSON.stringify({ ...value, schema: 1 }) + '\n');
+  else if (existsSync(path)) unlinkSync(path);
+  state.outbox = value;
 }
 
 const PLUGIN_SOURCE_KIND = 'penro-loop';
@@ -136,15 +163,17 @@ function readFrozenFlag(directory: string): boolean {
   const path = join(directory, FREEZE_FILE);
   if (!existsSync(path)) return false;
   try {
-    return Boolean(JSON.parse(readFileSync(path, 'utf8')).frozen);
+    const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    return !(value && typeof value === 'object' && 'frozen' in value && value.frozen === false);
   } catch {
-    return false;
+    // A damaged switch never silently resumes automatic edits. /penro unfreeze repairs it.
+    return true;
   }
 }
 
 function writeFrozenFlag(directory: string, frozen: boolean): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  writeFileSync(join(directory, FREEZE_FILE), JSON.stringify({ frozen }) + '\n', { mode: 0o600 });
+  atomicWritePrivate(join(directory, FREEZE_FILE), JSON.stringify({ frozen }) + '\n');
 }
 
 function extractMessageFromEvent(event: Host): Host | undefined {
@@ -194,11 +223,10 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
   if (typeof session?.readEvents === 'function') {
     if (!state.hydrating) {
       state.hydrating = Promise.resolve(session.readEvents()).then((events: Host[]) => {
-        if (Array.isArray(events)) {
-          for (const event of events) recordEventIndex(state, event);
-        }
+        if (!Array.isArray(events)) throw Error('Invalid DSH event snapshot; retry hydration.');
+        for (const event of events) recordEventIndex(state, event);
         state.hydrated = true;
-      });
+      }).finally(() => { state.hydrating = undefined; });
     }
     await state.hydrating;
     return;
@@ -392,9 +420,19 @@ export function flushPendingSurfaceCommit(
   state: SessionState,
   _position: { turn: number; step: number } = { turn: 0, step: 0 },
 ): boolean {
-  const pending = state.pendingCommit;
-  if (!pending) return false;
-  state.pendingCommit = undefined;
+  let outbox = state.outbox;
+  if (!outbox) return false;
+  if (outbox.phase === 'preparing') {
+    const accepted = state.core.completedHostCall(outbox.callId, outbox.prior);
+    if (!accepted) { setOutbox(state); return false; } // core commit never happened
+    const pending = pendingFromAccepted(outbox.callId, accepted, accepted.sourceNodes, session, state);
+    outbox = { phase: 'queued', pending }; setOutbox(state,outbox);
+  }
+  if (outbox.phase === 'sending') return deliverSurfaceOps(session, state, outbox.operations);
+  const pending = outbox.pending;
+  const operations: SurfaceOp[] = [];
+  function stage(message: Host, intent: Host) { operations.push({message, intent}); }
+
 
   const surfaceNodes = (): number[] => (Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : []);
   const derivedMessages = (): Host[] => (typeof session?.deriveMessages === 'function' ? session.deriveMessages() : []);
@@ -438,8 +476,7 @@ export function flushPendingSurfaceCommit(
         kind: PLUGIN_SOURCE_KIND,
         replacementId: edit.summaryNode.id,
       });
-      const committed = session.append('user/message', msg, { surfaceOp: 'append' });
-      recordEventIndex(state, committed);
+      stage(msg, { surfaceOp: 'append' });
       continue;
     }
 
@@ -497,8 +534,7 @@ export function flushPendingSurfaceCommit(
           kind: PLUGIN_SOURCE_KIND,
           replacementId: edit.summaryNode.id,
         });
-        const committed = session.append('user/message', msg, surfaceIntent);
-        recordEventIndex(state, committed);
+        stage(msg, surfaceIntent);
       } else if (isLastSeg && isSelfEnd && pending.receipt) {
         // Replace the self-consuming penro_context call+result directly with the user/message receipt.
         // Using user/message (never developer/message) keeps agent/pre-step commits 100% valid in DSH v4 logs.
@@ -508,12 +544,10 @@ export function flushPendingSurfaceCommit(
           summary: pending.receipt.slice(0, 120),
           isReceipt: true,
         });
-        const committed = session.append('user/message', receiptMsg, surfaceIntent);
-        recordEventIndex(state, committed);
+        stage(receiptMsg, surfaceIntent);
         receiptEmitted = true;
       } else {
-        const committed = session.append('user/message', makeDeletedTombstone(), surfaceIntent);
-        recordEventIndex(state, committed);
+        stage(makeDeletedTombstone(), surfaceIntent);
       }
     }
   }
@@ -525,11 +559,46 @@ export function flushPendingSurfaceCommit(
       summary: pending.receipt.slice(0, 120),
       isReceipt: true,
     });
-    const committed = session.append('user/message', receiptMsg, { surfaceOp: 'append' });
-    recordEventIndex(state, committed);
+    stage(receiptMsg, { surfaceOp: 'append' });
   }
+  // Persist every concrete host operation and its stable message ID BEFORE the first append.
+  setOutbox(state, { phase: 'sending', callId: pending.callId, operations });
+  return deliverSurfaceOps(session, state, operations);
+}
+
+function deliverSurfaceOps(session: Host, state: SessionState, operations: SurfaceOp[]): boolean {
+  for (const {message, intent} of operations) {
+    if (!message?.id || message?.source?.kind !== PLUGIN_SOURCE_KIND || message.role !== 'user')
+      throw Error('Invalid staged Penro surface message.');
+    if (state.seqByMessageId.has(String(message.id)) ||
+        session.deriveMessages().some((m: Host) => m.id === message.id)) continue;
+    if (intent.surfaceOp !== 'append') {
+      const op = intent.surfaceOp;
+      const nodes: number[] = session.surface.nodes;
+      const start = nodes.indexOf(op?.startSeq), end = nodes.indexOf(op?.endSeq);
+      if (op?.op !== 'replace' || start < 0 || end < start ||
+          JSON.stringify(nodes.slice(start, end+1)) !== JSON.stringify(intent.sourceEventSeqs))
+        throw Error('DSH surface changed since planning; pending edit retained, not reapplied.');
+    }
+    const event = session.append('user/message', message, intent);
+    recordEventIndex(state, event);
+  }
+  setOutbox(state);
   state.lastNoticeSeq = undefined;
   return true;
+}
+
+function pendingFromAccepted(callId: string, result: {commit: string; receipt: string;
+  messages: Node[]; changes: {sources: string[]; replacement: string | null; insertAfter?: boolean}[]},
+  before: Node[], session: Host, state: SessionState): PendingSurfaceCommit {
+  const afterById = new Map(result.messages.map(n => [n.id,n]));
+  const edits = result.changes.map(edit => {
+    const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
+    const span = edit.insertAfter ? {startSeq:-1, endSeq:-1, insertAfter:true} :
+      mapSurfaceSpanForSources(edit.sources, before, session, state, callId);
+    return {...span, replacement: edit.replacement, summaryNode};
+  });
+  return { callId, commit: result.commit, edits, receipt: result.receipt };
 }
 
 function alreadySpilledByHost(text: string): boolean {
@@ -568,6 +637,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         core,
         directory,
         frozen: readFrozenFlag(directory),
+        outbox: readOutbox(directory),
+        observedEvents: new Set(),
         newTurn: false,
         seqByMessageId: new Map(),
         messageIdBySeq: new Map(),
@@ -618,7 +689,9 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       recordEventIndex(state, event);
 
       if (event.type === 'assistant/message') {
-        observeUsage(state.core, event.data?.usage);
+        if (Number.isSafeInteger(event.seq) && state.observedEvents.has(event.seq)) return;
+        if (observeUsage(state.core, event.data?.usage) && Number.isSafeInteger(event.seq))
+          state.observedEvents.add(event.seq);
         return;
       }
 
@@ -628,6 +701,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       }
 
       if (event.type === 'user/message' && isDshCompactionCheckpoint(event.data)) {
+        if (Number.isSafeInteger(event.seq) && state.observedEvents.has(event.seq)) return;
         const msg = event.data;
         const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
         const prefixIds = Array.isArray(event.sourceEventSeqs)
@@ -640,6 +714,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             ? { key, summary: textBlocks(msg.content), prefixIds }
             : undefined,
         );
+        if (Number.isSafeInteger(event.seq)) state.observedEvents.add(event.seq);
       }
     });
 
@@ -758,6 +833,11 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         const state = stateFor(session, exec.agent);
         await ensureHydrated(state, session);
 
+        // A duplicate immutable tool-call ID returns the original result, even after restart.
+        if (input.action === 'replace' && typeof exec.callId === 'string') {
+          const accepted = state.core.completedHostCall(exec.callId);
+          if (accepted) return { status: 'replaced', commit: accepted.commit, text: accepted.receipt };
+        }
         // Flush any unapplied surface edit before computing the current map.
         flushPendingSurfaceCommit(session, state);
         const before = syncSessionMessages(session, state);
@@ -782,27 +862,10 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         }
 
         const callId = String(exec.callId);
+        setOutbox(state, { phase: 'preparing', callId, prior: state.core.history().at(-1) });
         const result = state.core.replace(input.changes, callId);
-        const afterById = new Map(result.messages.map((n) => [n.id, n]));
-        const mappedEdits: PendingEdit[] = result.changes.map((edit) => {
-          const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
-          if (edit.insertAfter) {
-            return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
-          }
-          const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId);
-          return {
-            startSeq: span.startSeq,
-            endSeq: span.endSeq,
-            replacement: edit.replacement,
-            summaryNode,
-          };
-        });
-
-        state.pendingCommit = {
-          callId,
-          edits: mappedEdits,
-          receipt: result.receipt,
-        };
+        const pending = pendingFromAccepted(callId, result, before, session, state);
+        setOutbox(state, { phase: 'queued', pending });
         return {
           status: 'replaced',
           commit: result.commit,
@@ -832,16 +895,16 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             };
           }
           if (verb === 'freeze') {
-            state.frozen = true;
             writeFrozenFlag(state.directory, true);
+            state.frozen = true;
             return {
               kind: 'success',
               text: 'Penro Loop frozen: existing summaries remain active and all new messages will pass through untouched.',
             };
           }
           if (verb === 'unfreeze') {
-            state.frozen = false;
             writeFrozenFlag(state.directory, false);
+            state.frozen = false;
             return { kind: 'success', text: 'Penro Loop resumed for this session.' };
           }
           if (

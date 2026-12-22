@@ -5,7 +5,6 @@ import {
   currentIds,
   groupMessages,
   messageIdentity,
-  messageSlices,
   isComplete,
   selectRange,
   sourceMessages,
@@ -14,7 +13,7 @@ import {
   type Node,
   type State,
 } from './messages.ts';
-import { Storage } from './storage.ts';
+import { CommittedProjectionError, Storage } from './storage.ts';
 import { readPoint, retainedState, type HistoryPoint } from './history.ts';
 
 export interface Change {
@@ -22,6 +21,18 @@ export interface Change {
   end_id: string;
   replacement_file?: string | null;
   replacement_markdown?: string;
+  evidence?: Node['evidence'];
+}
+
+// Separate the internal borrowing capability from the public Runtime object.
+// Public clients can mutate their view without mutating persistent state.
+const readers = new WeakMap<Runtime, () => Node[]>();
+export const borrowPolicyView = (runtime: Runtime) => readers.get(runtime)!();
+function equalFlatMessage(a: Message, b: Message): boolean {
+  if ('toJSON' in a || 'toJSON' in b) return false;
+  const keys = Object.keys(a) as (keyof Message)[], other = Object.keys(b);
+  return keys.length === other.length && keys.every((k,i) =>
+    k === other[i] && (a[k] === null || typeof a[k] !== 'object') && a[k] === b[k]);
 }
 
 export class Runtime {
@@ -36,97 +47,84 @@ export class Runtime {
     this.storage = new Storage(directory);
     this.state = this.storage.load(session);
     this.workspace = workspace;
+    readers.set(this, () => currentIds(this.state).map(id => this.state.nodes[id]));
   }
+
+  get isFork() { return this.state.origin !== undefined; }
 
   /** Host supplies its current messages, with stable message identities. */
   sync(messages: Message[]): Node[] {
-    const excluded = new Set(this.state.origin?.excludedParts ?? []);
-    const pendingExcluded = new Set<string>();
-    messages = messages.flatMap(messageSlices).filter((message) => {
-      const call = message.calls?.[0];
-      if (call) {
-        if (excluded.has(messageIdentity(message))) {
-          pendingExcluded.add(call);
-          return false;
+    const excluded = this.state.origin?.excludedParts;
+    if (excluded?.length) {
+      const ignored = new Set(excluded), pending = new Set<string>();
+      messages = messages.filter(message => {
+        const call = message.calls?.[0];
+        if (call) {
+          if (ignored.has(messageIdentity(message))) { pending.add(call); return false; }
+          pending.delete(call);
         }
-        pendingExcluded.delete(call);
-      }
-      return !(message.resultFor && pendingExcluded.delete(message.resultFor));
-    });
-    const known = new Map(
-      Object.values(this.state.nodes)
-        .filter((node) => node.messages)
-        .map((node) => [JSON.stringify(node.messages), node.id]),
-    );
-    const hidden = new Set(
-      this.view()
-        .filter((node) => node.text !== undefined)
-        .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
-    );
-    this.state.edits
-      .filter((edit) => edit.replacement === null)
-      .forEach((edit) => {
-        edit.sources.forEach((id) =>
-          sourceMessages(this.state, id).forEach((message) => hidden.add(messageIdentity(message))),
-        );
+        return !(message.resultFor && pending.delete(message.resultFor));
       });
-    const hiddenGroups = new Map(
-      Object.values(this.state.nodes)
-        .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
-        .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
-    );
+    }
+    const known = new Map<string, Node>(), older = new Map<Node, Node>(), hiddenGroups = new Map<string, string>();
+    const hidden = new Set<string>();
+    const hide = (id: string) => { for (const m of sourceMessages(this.state, id)) hidden.add(m.id); };
+    for (const id of currentIds(this.state)) if (this.state.nodes[id]?.text !== undefined) hide(id);
+    for (const edit of this.state.edits) if (edit.replacement === null) edit.sources.forEach(hide);
+    for (const node of Object.values(this.state.nodes)) {
+      if (!node.messages?.length) continue;
+      // Index identities, never duplicate whole historical payloads as resident strings.
+      const first = node.messages[0].id, prior = known.get(first);
+      if (prior) older.set(node, prior);
+      known.set(first, node);
+      if (hidden.size && node.messages.every(m => hidden.has(m.id)))
+        hiddenGroups.set(JSON.stringify(node.messages.map(m => m.id)), node.id);
+    }
+    const incomplete = this.state.base.map(id => this.state.nodes[id]).filter(n => !n.complete && n.messages);
     const base: string[] = [];
     const added: Node[] = [];
+    let nextId = this.state.nextId;
     const covered = new Set(
       messages
         .filter((m) => m.replacement)
-        .flatMap((m) => sourceMessages(this.state, m.replacement!).map(messageIdentity)),
+        .flatMap((m) => sourceMessages(this.state, m.replacement!).map(source => source.id)),
     );
     for (const group of groupMessages(
-      messages.flatMap(messageSlices).filter((m) => m.replacement || !covered.has(messageIdentity(m))),
+      covered.size ? messages.filter((m) => m.replacement || !covered.has(m.id)) : messages,
       new Set(Object.keys(this.state.receipts ?? {})),
     )) {
       if (group[0].replacement) {
         base.push(group[0].replacement);
         continue;
       }
-      const key = JSON.stringify(group);
-      let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
-      if (!id) {
-        const prefix = this.state.base
-          .map((key) => this.state.nodes[key])
-          .find(
-            (node) =>
-              node.messages &&
-              !node.complete &&
-              node.messages.length < group.length &&
-              node.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i])),
-          );
-        if (prefix) {
-          id = prefix.id;
-          this.state.nodes[id] = {
-            id,
-            messages: structuredClone(group),
-            sources: [],
-            complete: isComplete(group),
-          };
-          added.push(this.state.nodes[id]);
-        }
+      let id: string | undefined, encoded: string | undefined;
+      for (let row = known.get(group[0].id); row; row = older.get(row)) {
+        const prior = row.messages!;
+        if (group.length !== prior.length) continue;
+        // Equal enumerable primitive values in the same order imply equal durable JSON.
+        // On any uncertainty (including key order or nested values) use the original test.
+        if ((group.length === 1 && equalFlatMessage(group[0], prior[0])) ||
+            (encoded ??= JSON.stringify(group)) === JSON.stringify(prior)) { id = row.id; break; }
       }
+      id ??= hiddenGroups.size ? hiddenGroups.get(JSON.stringify(group.map(m => m.id))) : undefined;
       if (!id) {
-        id = `r${String(this.state.nextId++).padStart(6, '0')}`;
-        this.state.nodes[id] = {
-          id,
-          messages: structuredClone(group),
-          sources: [],
-          complete: isComplete(group),
-        };
-        added.push(this.state.nodes[id]);
+        const prefix = incomplete.find(n => n.messages!.length < group.length &&
+          n.messages!.every((m, i) => m.id === group[i].id));
+        id = prefix?.id ?? `r${String(nextId++).padStart(6, '0')}`;
+        added.push({ id, messages: structuredClone(group), sources: [], complete: isComplete(group) });
       }
       base.push(id);
     }
-    this.state.base = base;
-    this.storage.append(this.state, added);
+    // Stage the projection; a rejected or stale write must not alter the visible view.
+    const nodes = added.length ? { ...this.state.nodes } : this.state.nodes;
+    for (const node of added) nodes[node.id] = node;
+    const candidate = { ...this.state, base, nodes, nextId };
+    try { this.storage.append(candidate, added); }
+    catch (error) {
+      if (error instanceof CommittedProjectionError) this.state = candidate;
+      throw error;
+    }
+    this.state = candidate;
     return this.view();
   }
 
@@ -263,7 +261,7 @@ export class Runtime {
             `${input} is empty. Write a nonempty summary, or use replacement_file=null to delete.`,
           );
         }
-        return { sources, text };
+        return { sources, text, evidence: change.evidence };
       } catch (error) {
         // Only preparation failures are known to leave the active context unchanged.
         const reason = error instanceof Error ? error.message : String(error);
@@ -286,12 +284,12 @@ export class Runtime {
     const candidate = structuredClone(this.state);
     if (omittedCall) candidate.omittedCalls = [...(candidate.omittedCalls ?? []), omittedCall];
     const summaries: Node[] = [];
-    for (const { sources, text } of prepared) {
+    for (const { sources, text, evidence } of prepared) {
       const order = candidate.nextId++;
       let replacement: string | null = null;
       if (text !== null) {
         replacement = `x${String(order).padStart(6, '0')}`;
-        candidate.nodes[replacement] = { id: replacement, text, sources, complete: true, hostKey };
+        candidate.nodes[replacement] = { id: replacement, text, sources, complete: true, hostKey, ...(evidence && { evidence }) };
         summaries.push(candidate.nodes[replacement]);
       }
       candidate.edits.push({ sources, replacement, order });
@@ -317,13 +315,10 @@ export class Runtime {
 
   adopt(commit: string): void {
     const saved = this.storage.readVersion(commit);
-    // Do not expose a successful edit/receipt if publishing its projection fails.
-    // The commit object already exists; activate it only after publication succeeds.
-    try {
-      this.storage.publish(saved);
-      this.storage.activate(commit);
-    } catch (error) {
-      this.storage.publish(this.state);
+    // Publish the head and its base together; never overwrite durable state on a cache failure.
+    try { this.storage.activate(commit, saved); }
+    catch (error) {
+      if (error instanceof CommittedProjectionError) this.state = saved;
       throw error;
     }
     this.state = saved;
@@ -333,17 +328,31 @@ export class Runtime {
     return this.state.receipts ?? {};
   }
 
+  /** Reconcile an already accepted immutable host tool-call ID after losing its response. */
+  completedHostCall(callId: string, prior?: string) {
+    if (!Object.hasOwn(this.state.receipts ?? {}, callId)) return undefined;
+    const versions = this.history();
+    const start = prior === undefined ? 0 : versions.indexOf(prior) + 1;
+    if (prior !== undefined && start === 0) throw Error('Host edit parent is not in the adopted history.');
+    for (let i = start; i < versions.length; i++) {
+      if (!this.storage.hasReceiptAt(versions[i], callId) ||
+          (i && this.storage.hasReceiptAt(versions[i-1], callId))) continue;
+      const saved = this.storage.readVersion(versions[i]);
+      const changes = saved.edits.slice(i ? this.storage.editCountAt(versions[i-1]) : 0);
+      const ids = new Set(changes.flatMap(e => [...e.sources, ...(e.replacement ? [e.replacement] : [])]));
+      return { commit: versions[i], changes, receipt: saved.receipts![callId],
+        sourceNodes: [...ids].map(id => saved.nodes[id]),
+        messages: currentIds(saved).map(id => ({...saved.nodes[id], commit: versions[i]})) };
+    }
+    throw Error('Receipt present without an adopted host edit; no action replayed.');
+  }
+
   get omittedCalls(): readonly string[] {
     return this.state.omittedCalls ?? [];
   }
 
   view(): Node[] {
-    return structuredClone(
-      currentIds(this.state).map((id) => {
-        const node = this.state.nodes[id];
-        return node.text === undefined ? node : { ...node, commit: this.state.commit };
-      }),
-    );
+    return structuredClone(borrowPolicyView(this).map(n => n.text === undefined ? n : { ...n, commit: this.state.commit }));
   }
 
   historicalNode(id: string): Node | undefined {
@@ -367,15 +376,15 @@ export class Runtime {
 
   /** Map a host-selected region onto whole nodes in the effective list. */
   project(messages: Message[]): Node[] {
-    const selected = new Set(messages.flatMap(messageSlices).map(messageIdentity));
+    const selected = new Set(messages.map(m => m.id));
     messages
       .filter((m) => m.replacement)
       .forEach((m) => {
-        sourceMessages(this.state, m.replacement!).forEach((source) => selected.add(messageIdentity(source)));
+        sourceMessages(this.state, m.replacement!).forEach((source) => selected.add(source.id));
       });
     return this.view().filter((node) => {
       const sources = sourceMessages(this.state, node.id);
-      const contains = (message: Message) => selected.has(messageIdentity(message));
+      const contains = (message: Message) => selected.has(message.id);
       if (node.messages && sources.some(contains) && !sources.every(contains)) {
         throw new Error(
           'Host compaction boundary cuts a contiguous tool block; retain the entire block or select all of it.',

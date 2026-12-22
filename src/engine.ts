@@ -3,7 +3,7 @@ import { policySettings, type PresetInput } from './presets.ts';
 import type { Node } from './messages.ts';
 import type { EngineOptions, CompactionCommitEvent, SafetyValveState } from './policy-types.ts';
 import { resolvePriceRates } from './policy-types.ts';
-import { estimateNodeTokens } from './measure.ts';
+import { estimateNodeTokens, estimators } from './measure.ts';
 import { isReceiptContent } from './context-map.ts';
 import { buildNaturalContextMap, renderContextNotice } from './context-map.ts';
 import {
@@ -399,6 +399,8 @@ export class UnifiedExpectedValueEngine {
     for (const node of decision.inventory.completedNodes) this.lastPools.set(node.id, 'done');
     for (const node of decision.inventory.summaryNodes) this.lastPools.set(node.id, 'fold');
     if (decision.removableTokens > 0) this.lastDecisionRemovableTokens = decision.removableTokens;
+    // A declined advisory does not expose a context map. Keep policy and learning updates above.
+    if (!decision.shouldNotify && !estimators.getStore()) return;
     const map = buildNaturalContextMap(
       nodes,
       singleStageSplitMin,
@@ -408,8 +410,8 @@ export class UnifiedExpectedValueEngine {
       decision.protectedTailStartId,
       true,
     );
-    const foldOnly = decision.foldOnlyAuthorized;
     if (!decision.shouldNotify) return;
+    const foldOnly = decision.foldOnlyAuthorized;
     const headroom =
       this.options.unified.pricingCliffTokens !== undefined && decision.mode === 'cliff'
         ? this.options.unified.pricingCliffTokens - this.latest

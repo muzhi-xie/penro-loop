@@ -1,14 +1,14 @@
 import { fidelityContract, policySettings, type PolicyOptions, type PresetInput } from './presets.ts';
 export { lightModel, resolvePreset, type Preset, type PresetInput, type RentCost } from './presets.ts';
 import { resolve } from 'node:path';
-import { Runtime } from './runtime.ts';
+import { Runtime, borrowPolicyView } from './runtime.ts';
 import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
-import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
-import { refreshOrganization, currentRows } from './readable.ts';
-import { searchCurrent } from './lookup.ts';
+import { bindArchive, replaceRanges, localizeEvidence, type Replacement } from './archive.ts';
+import { refreshOrganization } from './readable.ts';
+import { findCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
-import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
+import { markOwnedNodes, estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
@@ -91,7 +91,7 @@ export class PenroLoop {
       ...settings,
     });
     this.engine.model = options.model;
-    this.engine.setActiveNodesProvider(() => this.view());
+    this.engine.setActiveNodesProvider(() => this.#policyView());
   }
   get preset() { return this.engine.preset; }
   setPreset(preset: PresetInput) {
@@ -117,14 +117,26 @@ export class PenroLoop {
       throw Error('Expected unique stable message IDs');
     const nodes = this.runtime.sync(messages);
     this.measured(() => refreshOrganization(this.runtime));
-    return nodes;
+    return this.localize(nodes);
   }
+  private localize(nodes: Node[]) {
+    return this.measured(() => localizeEvidence(this.runtime, this.archive, nodes));
+  }
+  // An internal read cannot bypass fork-local evidence presentation. Never
+  // expose these borrowed nodes; public view() and sync() return owned copies.
+   #policyView() { return markOwnedNodes(this.localize(borrowPolicyView(this.runtime))); }
   /** Literal lookup over complete visible groups. */
   find(queries: string[]) {
-    return this.measured(() => searchCurrent(currentRows(this.runtime), queries, this.preset));
+    return this.measured(() => findCurrent(this.#policyView(), queries, this.preset));
   }
   /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
   replace(changes: Replacement[], callId?: string) {
+    // Host IDs identify immutable operations. A lost result must not trigger a second edit.
+    if (callId) {
+      const cached = this.completedHostCall(callId);
+      if (cached) return { commit: cached.commit, receipt: cached.receipt,
+        changes: cached.changes, messages: cached.messages };
+    }
     return this.measured(() => {
       const before = this.view();
       const newSummaryTokens: number[] = [];
@@ -135,8 +147,9 @@ export class PenroLoop {
       }, this.preset);
       if (this.preset === 'experimental' && Object.hasOwn(changes[0], 'correction') && changes[0].correction) {
         refreshOrganization(this.runtime);
-        return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id };
+        return { ...result, messages: this.localize(result.messages), receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id };
       }
+      result.messages = this.localize(result.messages);
       const after = new Set(result.messages.map((n) => n.id));
       const removed = before.filter((n) => n.complete && !after.has(n.id));
       const removedSummaryCount = removed.filter((n) => n.text !== undefined).length;
@@ -243,11 +256,15 @@ export class PenroLoop {
       reportedCost: this.billed,
     };
   }
+  completedHostCall(callId: string, prior?: string) {
+    const priorResult = this.runtime.completedHostCall(callId, prior);
+    return priorResult && { ...priorResult, messages: this.localize(priorResult.messages), sourceNodes: this.localize(priorResult.sourceNodes) };
+  }
   get receipts() {
     return { ...this.runtime.receipts };
   }
   view() {
-    return this.runtime.view();
+    return this.localize(this.runtime.view());
   }
   sources(id: string) {
     return this.runtime.sources(id);
@@ -259,13 +276,14 @@ export class PenroLoop {
     return originals;
   }
   historicalNode(id: string) {
-    return this.runtime.historicalNode(id);
+    const n = this.runtime.historicalNode(id);
+    return n && this.localize([n])[0];
   }
   history() {
     return this.runtime.history();
   }
   at(point: HistoryPoint) {
-    return this.runtime.at(point);
+    return this.localize(this.runtime.at(point));
   }
   fork(options: Pick<ContextOptions, 'session' | 'directory' | 'workspace'> & { point: HistoryPoint }) {
     this.runtime.fork(options);
@@ -274,25 +292,32 @@ export class PenroLoop {
     return child;
   }
 }
+const wholeEnvelope = <T>(original: T) => original;
 /** Reassemble neighboring raw units in host order, emitting each shared envelope once. */
 export function renderMessages<T>(
   nodes: Node[],
   originals: Map<string, T>,
   summary: (node: Node) => T,
-  slice: (original: T, selected: Message[], first: boolean) => T = (original) => original,
+  slice: (original: T, selected: Message[], first: boolean) => T = wholeEnvelope,
 ): T[] {
   const output: T[] = [];
   const emitted = new Set<string>();
-  let selected = new Map<string, Message[]>();
+  const selected = new Map<string, Message[]>();
   function flush() {
-    for (const [id, original] of originals) {
+    if (!selected.size) return;
+    // No user slice callback can mutate the map on this fast path. Summary
+    // callbacks still run at their original positions between groups.
+    if (selected.size === 1 && slice === wholeEnvelope) {
+      const id = selected.keys().next().value!;
+      if (originals.has(id)) output.push(originals.get(id)!);
+    } else for (const [id, original] of originals) {
       const parts = selected.get(id);
       if (parts) {
         output.push(slice(original, parts, !emitted.has(id)));
         emitted.add(id);
       }
     }
-    selected = new Map();
+    selected.clear();
   }
   for (const node of nodes) {
     if (!node.messages) {

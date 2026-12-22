@@ -1,4 +1,4 @@
-import { estimateTextTokens as tokens } from './measure.ts';
+import { fitsTokenBudget } from './measure.ts';
 import type { MessageContent } from './messages.ts';
 const lex = /"(?:\\[\s\S]|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g;
 function pretty(text: string) {
@@ -48,28 +48,30 @@ function render(content: MessageContent) {
   return pretty(content);
 }
 export function readable(content: MessageContent) {
-  return render(content)
+  // A literal source is allowed to start with our layout header or the escape
+  // itself. Quote it once; only a header emitted by pretty() is executable here.
+  const quote = typeof content === 'string' && content.startsWith('@@json-layout ');
+  return (quote ? '@@continued literal\n' : '') + render(content)
     .split('\n')
     .map((line) => {
       if (
         Buffer.byteLength(line) < 3000 &&
-        tokens(line + '\n') <= 2048 &&
+        fitsTokenBudget(line + '\n', 2048) &&
         !/^@@ (?:r|x)\d+ revision=/.test(line) &&
         !line.startsWith('@@continued ')
       )
         return line;
       const parts: string[] = [];
-      let part = '';
+      let start = 0, end = 0, bytes = 0;
       for (const char of line) {
-        part += char;
-        if (Buffer.byteLength(part) >= 1000) {
-          parts.push(part);
-          part = '';
-        }
+        end += char.length;
+        const cp = char.codePointAt(0)!;
+        bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+        if (bytes >= 1000) { parts.push(line.slice(start, end)); start = end; bytes = 0; }
       }
-      if (part) parts.push(part);
+      if (start < end) parts.push(line.slice(start));
       for (let i = 0; i < parts.length; i++) {
-        if (tokens(JSON.stringify(parts[i]) + '\n') <= 2048) continue;
+        if (fitsTokenBudget(JSON.stringify(parts[i]) + '\n', 2048)) continue;
         const chars = Array.from(parts[i]);
         if (chars.length === 1) throw Error('Token estimator exceeds archive line budget');
         const mid = Math.floor(chars.length / 2);
@@ -83,7 +85,8 @@ export function readable(content: MessageContent) {
 export function recoverBody(view: string) {
   const input = view.split('\n'),
     lines: string[] = [];
-  for (let index = 0; index < input.length; index++) {
+  const literal = input[0] === '@@continued literal';
+  for (let index = literal ? 1 : 0; index < input.length; index++) {
     const marker = /^@@continued (\d+)$/.exec(input[index]);
     if (!marker) {
       lines.push(input[index]);
@@ -99,7 +102,7 @@ export function recoverBody(view: string) {
     index += count;
   }
   const marker = lines[0]?.match(/^@@json-layout (\[.*\])$/);
-  if (!marker) return lines.join('\n');
+  if (literal || !marker) return lines.join('\n');
   const gaps = new Map<number, string>(JSON.parse(marker[1]));
   const terms = lines.slice(1).join('\n').match(lex) ?? [];
   return terms.map((term, index) => (gaps.get(index) ?? '') + term).join('') + (gaps.get(terms.length) ?? '');

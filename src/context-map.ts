@@ -1,5 +1,5 @@
 import type { Node } from './messages.ts';
-import { estimateNodeTokens, estimateTextTokens } from './measure.ts';
+import { estimateNodeTokens, estimateTextTokens, estimators } from './measure.ts';
 import { textBlocks } from './content.ts';
 export { textBlocks };
 export function isReceiptContent(content: unknown): boolean {
@@ -101,13 +101,28 @@ function renderRows(
     return `${range}  ${label}  ${(volume(parts) / 1000).toFixed(1)}K${title ? '  ' + title : ''}`;
   };
   const budget = Math.max(400, Math.round(maxTokens));
+  // In o200k_base a newline before a row's leading r/x cannot merge into that
+  // next word. Token counts are therefore additive across these boundaries,
+  // provided the newline is counted with the *previous* row. Custom host
+  // token estimators need not be additive or monotone; keep the exact fallback.
+  const additive = !estimators.getStore();
+  const fits = (lines: string[]) => {
+    if (!additive) return estimateTextTokens(lines.join('\n')) <= budget;
+    if (lines.length > budget) return false; // at least one token per row
+    let count = 0;
+    for (let i = 0; i < lines.length; i++) {
+      count += estimateTextTokens(i === lines.length - 1 ? lines[i] : lines[i] + '\n');
+      if (count > budget) return false;
+    }
+    return true;
+  };
   const workRows = [...rows];
   let lines: string[] = [];
   for (const limit of [56, 36, 24]) {
     lines = workRows.map((row) => render(row, limit));
-    if (estimateTextTokens(lines.join('\n')) <= budget) break;
+    if (fits(lines)) break;
   }
-  while (estimateTextTokens(lines.join('\n')) > budget) {
+  while (!fits(lines)) {
     const index = workRows.findIndex((left, position) => {
       const right = workRows[position + 1];
       return (
@@ -124,9 +139,16 @@ function renderRows(
   }
   // An alternating prefix cannot be merged into a selectable homogeneous range.
   // Point to the hidden prefix without advertising it as a replaceable span, while preserving readable titles on visible rows.
-  if (estimateTextTokens(lines.join('\n')) > budget) {
+  if (!fits(lines)) {
     const index = 'Earlier groups: use penro_context find for exact boundaries.';
-    while (lines.length > 1 && estimateTextTokens([index, ...lines].join('\n')) > budget) lines.shift();
+    if (additive) {
+      let start = lines.length - 1;
+      let count = estimateTextTokens(index + '\n') + estimateTextTokens(lines[start]);
+      while (start > 0 && (count += estimateTextTokens(lines[start - 1] + '\n')) <= budget) start--;
+      lines = lines.slice(start);
+    } else {
+      while (lines.length > 1 && estimateTextTokens([index, ...lines].join('\n')) > budget) lines.shift();
+    }
     lines.unshift(index);
   }
   const mapText = lines.join('\n');
