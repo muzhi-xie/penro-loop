@@ -35,7 +35,7 @@ export function resolvePreset(value: string = process.env.PENRO_PRESET ?? 'lates
   throw Error('Unknown preset. Choose latest, vnext, experimental or paper-v1.');
 }
 
-export function policySettings(options: PolicyOptions) {
+export function policySettings(options: PolicyOptions, defaultLambda = 1) {
   const preset = resolvePreset(options.preset);
   if (preset === 'paper-v1')
     return { preset, lambda: 1, activeWorkHysteresis: DEFAULT_ACTIVE_WORK_HYSTERESIS, rentCost: undefined };
@@ -44,7 +44,7 @@ export function policySettings(options: PolicyOptions) {
     throw Error('Invalid activeWorkHysteresis: expected a positive finite number');
   if (lambda !== undefined && conservatism !== undefined && lambda !== conservatism)
     throw Error('Conflicting conservatism and lambda');
-  const multiplier = conservatism ?? lambda ?? 1;
+  const multiplier = conservatism ?? lambda ?? defaultLambda;
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw Error('Invalid conservatism');
   if (rentCost !== undefined && typeof rentCost !== 'function') throw Error('Invalid rentCost');
   return { preset, lambda: multiplier, activeWorkHysteresis, rentCost };

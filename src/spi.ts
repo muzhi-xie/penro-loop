@@ -82,6 +82,7 @@ export class PenroLoop {
     this.runtime = new Runtime(options.session, options.directory, options.workspace);
     this.archive = bindArchive(this.runtime.storage.directory, options.workspace, options.workspaceLink);
     this.engine = new UnifiedExpectedValueEngine({
+      model: options.model,
       preset: this.options.preset,
       lambda: options.lambda,
       conservatism: options.conservatism,
@@ -90,7 +91,6 @@ export class PenroLoop {
       archiveRoot: this.runtime.storage.directory,
       ...settings,
     });
-    this.engine.model = options.model;
     this.engine.setActiveNodesProvider(() => this.view());
   }
   get preset() { return this.engine.preset; }

@@ -13,6 +13,7 @@ export type CompactionCommitEvent = {
 };
 
 export type EngineOptions = PolicyOptions & {
+  model?: string;
   archiveRoot?: string;
   window: number;
   unified: {
@@ -27,6 +28,7 @@ export type SafetyValveState = { active: boolean; advisoryOnly: boolean; allowFo
 export type ModelCard = {
   rates: PriceRates;
   pricingCliffTokens?: number;
+  defaultLambda?: number;
 };
 
 /** Built-in reference cards: standard USD per million text tokens [input, cache read, output].
@@ -49,9 +51,9 @@ const MODEL_CATALOG: Record<string, ModelCard> = {
   'gemini-2.5-flash-lite': { rates: [0.1, 0.01, 0.4] },
   'gemini-2.5-flash': { rates: [0.3, 0.03, 2.5] },
   'gemini-2.5-pro': { rates: [1.25, 0.125, 10], pricingCliffTokens: 200000 },
-  'deepseek-flash': { rates: [0.15, 0.003, 0.6] },
-  'deepseek-v4-flash': { rates: [0.15, 0.003, 0.6] },
-  'deepseek-v4.1-flash': { rates: [0.15, 0.003, 0.6] },
+  'deepseek-flash': { rates: [0.15, 0.003, 0.6], defaultLambda: 2 },
+  'deepseek-v4-flash': { rates: [0.15, 0.003, 0.6], defaultLambda: 2 },
+  'deepseek-v4.1-flash': { rates: [0.15, 0.003, 0.6], defaultLambda: 2 },
   'deepseek-v4-pro': { rates: [0.66, 0.022, 1.98] },
 };
 
@@ -61,9 +63,13 @@ const SNAPSHOT_SUFFIX =
 
 export type ModelCost = { input: number; cacheRead: number; output: number; cacheWrite?: number };
 export function normalizeModelId(model?: string): string {
-  const bare = model?.toLowerCase().split('/').at(-1) ?? '';
+  const bare = (model?.toLowerCase().split('/').at(-1) ?? '').replace(/\[[0-9]+[km]\]$/, '');
   if (!bare || Object.hasOwn(MODEL_CATALOG, bare)) return bare;
   return bare.replace(SNAPSHOT_SUFFIX, '');
+}
+export function resolveDefaultLambda(model?: string): number {
+  const key = normalizeModelId(model);
+  return Object.hasOwn(MODEL_CATALOG, key) ? (MODEL_CATALOG[key].defaultLambda ?? 1) : 1;
 }
 export function resolvePricingCliff(model?: string): number | undefined {
   const key = normalizeModelId(model);

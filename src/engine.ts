@@ -2,7 +2,7 @@ import { failedCalls, readTargets } from './read-targets.ts';
 import { policySettings, type PresetInput } from './presets.ts';
 import type { Node } from './messages.ts';
 import type { EngineOptions, CompactionCommitEvent, SafetyValveState } from './policy-types.ts';
-import { resolvePriceRates } from './policy-types.ts';
+import { resolveDefaultLambda, resolvePriceRates } from './policy-types.ts';
 import { estimateNodeTokens } from './measure.ts';
 import { isReceiptContent } from './context-map.ts';
 import { buildNaturalContextMap, renderContextNotice } from './context-map.ts';
@@ -80,13 +80,14 @@ export class UnifiedExpectedValueEngine {
   band = 0;
   constructor(options: EngineOptions) {
     this.options = { ...options };
-    this.settings = policySettings(options);
+    this.model = options.model;
+    this.settings = policySettings(options, resolveDefaultLambda(this.model));
     this.activeSafetyValve = this.defaultSafetyValve();
   }
   get preset() { return this.settings.preset; }
 
   setPreset(preset: PresetInput) {
-    const next = policySettings({ ...this.options, preset });
+    const next = policySettings({ ...this.options, preset }, resolveDefaultLambda(this.model));
     if (next.preset === this.preset) return;
     this.settings = next;
     this.policy = undefined;
@@ -115,6 +116,7 @@ export class UnifiedExpectedValueEngine {
     this.model = model;
     this.options.window = settings.window;
     this.options.unified = settings.unified;
+    this.settings = policySettings({ ...this.options, preset: this.preset }, resolveDefaultLambda(model));
     this.policy?.updateConfig(this.policyConfig());
     this.policyModel = model;
   }

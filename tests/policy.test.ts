@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeModelId,
+  resolveDefaultLambda,
   resolvePriceRates,
   resolvePricingCliff,
   SessionEstimators,
@@ -20,6 +21,12 @@ test('rate priority and public defaults', () => {
   assert.deepEqual(resolvePriceRates('deepseek-flash'), [0.15, 0.003, 0.6]);
   assert.deepEqual(resolvePriceRates('unknown'), [10, 1, 50]);
   assert.equal(normalizeModelId('provider/DeepSeek-V4.1-Flash-1017'), 'deepseek-v4.1-flash');
+  assert.equal(normalizeModelId('DeepSeek-V4.1-Flash-1214[1m]'), 'deepseek-v4.1-flash');
+  assert.equal(resolveDefaultLambda('DeepSeek-V4.1-Flash-1214'), 2);
+  assert.equal(resolveDefaultLambda('DeepSeek-V4.1-Flash-1214[1m]'), 2);
+  assert.equal(resolveDefaultLambda('deepseek-flash'), 2);
+  assert.equal(resolveDefaultLambda('deepseek-v4-pro'), 1);
+  assert.equal(resolveDefaultLambda('gpt-5.4'), 1);
   assert.equal(normalizeModelId('google/Gemini-2.5-Pro-2025-06-17'), 'gemini-2.5-pro');
   assert.equal(normalizeModelId('google/gemini-2.5-pro-preview-05-06'), 'gemini-2.5-pro');
   assert.equal(normalizeModelId('gemini-2.5-pro-exp-03-25'), 'gemini-2.5-pro');
@@ -73,4 +80,23 @@ test('local estimates drive maps, only actual usage drives global length and cos
   assert.equal(loop.status().reportedCost, 0.22);
   assert.equal(loop.status().input, 63000);
   assert.throws(() => loop.recordUsage({ input: 1, cached: 2, output: 0 }));
+});
+
+test('DeepSeek Flash defaults to lambda=2 on latest/experimental while paper-v1 stays frozen at 1', (t) => {
+  const dsLatest = new PenroLoop({ ...session(t), model: 'DeepSeek-V4.1-Flash-1214[1m]' });
+  assert.equal(dsLatest.status().lambda, 2);
+
+  // Explicit lambda/conservatism still overrides the model default
+  const dsOverride = new PenroLoop({ ...session(t), model: 'DeepSeek-V4.1-Flash-1214', lambda: 1 });
+  assert.equal(dsOverride.status().lambda, 1);
+
+  // Frozen paper-v1 never changes
+  const dsPaper = new PenroLoop({ ...session(t), model: 'DeepSeek-V4.1-Flash-1214', preset: 'paper-v1' });
+  assert.equal(dsPaper.status().lambda, undefined);
+
+  // Switching models via updateModel updates the default lambda dynamically
+  dsLatest.updateModel({ model: 'gpt-5.4' });
+  assert.equal(dsLatest.status().lambda, 1);
+  dsLatest.updateModel({ model: 'deepseek-flash' });
+  assert.equal(dsLatest.status().lambda, 2);
 });
