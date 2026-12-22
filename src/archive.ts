@@ -222,7 +222,9 @@ export function replaceRanges(
       self.messages?.[0]?.calls?.length !== 1 ||
       self.messages[0].calls[0] !== callId)
   )
-    throw Error('Run replace alone.');
+    throw Error(
+      'Run replace alone: context unchanged. Wait for sibling tools in this turn to finish, then call penro_context replace by itself.',
+    );
   const latest = groups.findLast((g) =>
     g.messages?.some((m) => m.role === 'user' && !isReceiptContent(m.content)),
   );
