@@ -229,6 +229,28 @@ test('latest and experimental tune the first active-work notice and validate the
 
 const shellTargets = (command: string) => readTargets('bash', JSON.stringify({ command }));
 
+test('shell reads preserve Windows drive, relative, and UNC paths while respecting POSIX escapes and session scope', () => {
+  const root = String.raw`C:\repo\.penro\own`;
+  const file = root + String.raw`\tool-out\t01.txt`;
+  const targets = (command: string) => readTargets('bash', JSON.stringify({ command }), root);
+  for (const command of [
+    `cat ${file}`, `head -n 20 "${file}"`, `cat '${file}'`,
+    `python -c "open('${file}').read()"`,
+    String.raw`cat .penro\own\tool-out\t01.txt`,
+    String.raw`head -n 20 tool-out\t01.txt`,
+    String.raw`cat .\tool-out\t01.txt`,
+    String.raw`\cat tool-out/t01.txt`,
+  ]) assert.deepEqual(targets(command), ['tool-out/t01.txt'], command);
+  const uncRoot = String.raw`\\server\share\.penro\own`;
+  assert.deepEqual(
+    readTargets('bash', JSON.stringify({ command: `cat ${uncRoot}\\tool-out\\t01.txt` }), uncRoot),
+    ['tool-out/t01.txt'],
+  );
+  assert.deepEqual(targets(`cat "${file.replace('own', 'other')}"`), []);
+  assert.deepEqual(targets(`echo ${file} && cat other >${file}`), []);
+  assert.deepEqual(targets(`echo ok \\&\\& cat ${file}`), []);
+});
+
 test('shell reads resolve commands after leading environment assignments', () => {
   assert.deepEqual(shellTargets('LC_ALL=C grep pat .penro/history.txt'), ['history.txt']);
   assert.deepEqual(shellTargets('FOO=1 cat tool-out/t01.txt'), ['tool-out/t01.txt']);
