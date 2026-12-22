@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { session as tmpSession } from './session.ts';
 import { createDshPlugin, observeUsage, publicMessage } from '../integrations/dsh.ts';
@@ -453,7 +453,7 @@ test('DSH native compaction checkpoint and publicMessage translation', async (t)
   assert.equal((translated.content as AnyObj[])[0].type, 'thinking');
 
   // Native dsh-compaction-basic commits a surfaceOp replacement checkpoint
-  session.append(
+  const checkpoint = session.append(
     'user/message',
     {
       id: randomUUID(),
@@ -466,6 +466,7 @@ test('DSH native compaction checkpoint and publicMessage translation', async (t)
       sourceEventSeqs: [u1.seq, a1.seq],
     },
   );
+  emitSync('session/event',session,checkpoint);
   assert.equal(capturedCore!.status().native_compaction_count, 1);
 
   // observeUsage ignores malformed/negative payloads safely
@@ -561,4 +562,77 @@ test('DSH protected host bootstrap anchors stay untouched on surface replacement
     { isError: false, content: [{ type: 'text', text: hugeHostTruncated }] },
   );
   assert.equal(post.content, undefined);
+});
+
+test('restart and lost host acknowledgement reconcile a partial projection without repeating a write', async t => {
+  const o=tmpSession(t), h=createFakeCordis();
+  let core!: PenroLoop;
+  createDshPlugin({dshHome:o.directory,onCore:c=>{core=c;}}).apply(h.ctx);
+  const session=new FakeDshSession('outbox',o.workspace,(s,e)=>h.emitSync('session/event',s,e));
+  const agent={session};
+  await h.emit('agent/created',{agent});
+  session.append('user/message',userMsg('Old detail retained in archive.'),{surfaceOp:'append'});
+  session.append('assistant/message',{message:assistantMsg([{type:'text',text:'Completed stage one.'}])},{surfaceOp:'append'});
+  await h.runPreStep(agent,[userMsg('Current constraint remains visible.')],2,1);
+  const start=core.view()[0].id, callId='fold-one';
+  const input={action:'replace',changes:[{start_id:start,text:'Stage one summary.'}]};
+  session.append('assistant/message',{message:assistantMsg([{type:'tool-call', id:callId,name:'penro_context',arguments:JSON.stringify(input)}])},{surfaceOp:'append'});
+  const penro=h.tools.get('penro_context')!;
+  const accepted=await penro.execute(input,{agent,callId});
+  assert.deepEqual(await penro.execute(input,{agent,callId}),accepted);
+  const path=join(core.archive,'dsh-outbox-v1.json');
+  const untouched=session.surface.nodes;
+  await assert.rejects(h.runPreStep(agent,[],2,2),/missing tool\/result/);
+  assert.deepEqual(session.surface.nodes, untouched); // planning failed before applying any operation
+
+  // Last durable marker immediately after local acceptance but before queue publication.
+  writeFileSync(path,JSON.stringify({schema:1,phase:'preparing',callId}));
+  await h.emit('agent/disposed',{agent}); await h.emit('agent/created',{agent});
+  session.append('tool/result',{message:toolResultMsg(callId,accepted.text)},{surfaceOp:'append'});
+  const original=session.append.bind(session); let once=true;
+  session.append=(type,data,opts)=>{
+    const event=original(type,data,opts);
+    if(once && data.source?.kind==='penro-loop') { once=false; throw Error('simulated lost host acknowledgement'); }
+    return event;
+  };
+  await assert.rejects(h.runPreStep(agent,[],2,2),/lost host acknowledgement/);
+  assert.equal(JSON.parse(readFileSync(path,'utf8')).phase,'sending');
+  session.append=original;
+  await h.emit('agent/disposed',{agent}); await h.emit('agent/created',{agent});
+  await h.runPreStep(agent,[],2,2);
+  assert.equal(existsSync(path),false);
+  const msgs=session.deriveMessages();
+  assert.equal(msgs.filter(m=>m.source?.replacementId).length,1);
+  assert.equal(msgs.filter(m=>m.source?.isReceipt).length,1);
+  assert.ok(msgs.some(m=>m.content[0]?.text==='Current constraint remains visible.'));
+  assert.deepEqual(await penro.execute(input,{agent,callId}),accepted);
+  assert.equal(core.history().length,1);
+});
+
+test('transient host history outage retries; concurrent waiters use one read', async t=>{
+  const o=tmpSession(t), h=createFakeCordis();
+  createDshPlugin({dshHome:o.directory}).apply(h.ctx);
+  let attempts=0;
+  const session={id:'retry',header:{cwd:o.workspace},readEvents:async()=>{
+    attempts++;if(attempts===1) throw Error('offline');return [];
+  }};
+  const agent={session};
+  await assert.rejects(h.emit('agent/created',{agent}),/offline/);
+  await Promise.all([h.emit('agent/created',{agent}),h.emit('agent/created',{agent})]);
+  assert.equal(attempts,2);
+});
+
+test('freeze file corruption never silently enables edits; duplicate assistant event billed once per live session',async t=>{
+  const o=tmpSession(t), h=createFakeCordis();
+  let core!: PenroLoop;
+  createDshPlugin({dshHome:o.directory,onCore:c=>{core=c;}}).apply(h.ctx);
+  const session=new FakeDshSession('frozen',o.workspace,(s,e)=>h.emitSync('session/event',s,e));
+  const agent={session};await h.emit('agent/created',{agent});
+  const event=session.append('assistant/message',{message:assistantMsg([{type:'text',text:'status'}]),
+    usage:{inputTokens:12,outputTokens:3}},{surfaceOp:'append'});
+  h.emitSync('session/event',session,event);
+  assert.equal(core.status().requests,1);
+  writeFileSync(join(core.archive,'dsh-state.json'),'{"frozen":');
+  await h.emit('agent/disposed',{agent});await h.emit('agent/created',{agent});
+  assert.equal(h.sections[0].text({session}),'');
 });

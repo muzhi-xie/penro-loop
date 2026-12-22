@@ -69,6 +69,7 @@ for (const modern of [true, false])
     messages.push(message);
     if (modern) fire('message_end', { message });
     const response = await tool.execute('call', args, null, null, ctx);
+    assert.deepEqual(await tool.execute('call', args, null, null, ctx), response); // lost reply/retry
     messages.push({ role: 'toolResult', toolCallId: 'call', content: response.content });
     fire('turn_end', { message });
     assert.equal(core.status().requests, 1);

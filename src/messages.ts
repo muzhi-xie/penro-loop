@@ -1,3 +1,5 @@
+import type { EvidenceIndex } from './evidence.ts';
+
 /** Standard content blocks accepted by the public SPI; host adapters translate provider dialects here. */
 export type ContentBlock =
   | { type: 'text'; text: string }
@@ -32,6 +34,8 @@ export interface Node {
   messages?: Message[];
   text?: string;
   sources: string[];
+  /** Optional, written by the archive adapter; absent in original journals. */
+  evidence?: EvidenceIndex;
   complete: boolean;
   commit?: string;
   hostKey?: string;
@@ -165,7 +169,17 @@ export function selectRange(current: string[], start: string, end: string): stri
 
 /** Resolve source references for readers without changing the current list. */
 export function sourceMessages(state: State, id: string): Message[] {
-  const node = state.nodes[id];
-  if (!node) throw new Error(`Unknown message node: ${id}`);
-  return node.messages ?? node.sources.flatMap((source) => sourceMessages(state, source));
+  const original = state.nodes[id];
+  if (!original) throw new Error(`Unknown message node: ${id}`);
+  if (original.messages) return original.messages;
+  // The version DAG may be much deeper than the interpreter stack. Keep the
+  // original left-to-right stream (including multiplicity from distinct paths).
+  const result: Message[] = [], pending = [id];
+  while (pending.length) {
+    const key = pending.pop()!, node = state.nodes[key];
+    if (!node) throw new Error(`Unknown message node: ${key}`);
+    if (node.messages) for (const message of node.messages) result.push(message);
+    else for (let i = node.sources.length - 1; i >= 0; i--) pending.push(node.sources[i]);
+  }
+  return result;
 }

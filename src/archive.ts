@@ -7,14 +7,14 @@ import {
   symlinkSync,
   existsSync,
   realpathSync,
-  unlinkSync,
   statSync,
   lstatSync,
 } from 'node:fs';
 import { estimateNodeTokens, estimateTextTokens as tokens } from './measure.ts';
 import { firstToolCall, textBlocks } from './content.ts';
 import { isReceiptContent } from './context-map.ts';
-import { fixed, catalog, type Entry } from './catalog.ts';
+import { evidenceCodec } from './evidence.ts';
+import { catalog, type Entry } from './catalog.ts';
 import type { Node as Group } from './messages.ts';
 function ensureGitExclude(workspace: string, entry: string) {
   try {
@@ -184,13 +184,15 @@ export type Replacement = {
   correction?: boolean;
 };
 
-function inherited(group: Group, root: string, prefix: string): Entry[] {
+function legacyEntries(group: Group, root: string, prefix: string): Entry[] | undefined {
   const directory = group.text?.match(/<penro_directory>\n([\s\S]*?)\n<\/penro_directory>$/)?.[1];
-  if (!directory) return [];
+  if (!directory || group.hostKey) return;
   function parse(body: string): Entry[] {
     return body.split('\n').flatMap((line) => {
       const match = /^- (.*) \[(\d+)\] → (.+)$/.exec(line);
-      return match ? [{ cue: match[1], count: Number(match[2]), ref: match[3] }] : [];
+      if (match) return [{ cue: match[1], count: Number(match[2]), ref: match[3] }];
+      if (!line || /^## \d+: /.test(line)) return [];
+      throw Error('Invalid legacy directory row; context unchanged');
     });
   }
   return parse(directory).flatMap((entry) => {
@@ -198,6 +200,28 @@ function inherited(group: Group, root: string, prefix: string): Entry[] {
     if (![prefix, root, '.penro'].some((base) => ref === `${base.replaceAll('\\', '/')}/catalog/${group.id}.md`))
       return [entry];
     return parse(readFileSync(join(root, 'catalog', group.id + '.md'), 'utf8'));
+  });
+}
+
+/** Rebind a selected summary to this archive rather than returning its parent paths. */
+export function localizeEvidence(core: Runtime, prefix: string, groups: Group[]): Group[] {
+  const legacyBody = (g: Group) => core.isFork && !g.evidence && !g.hostKey && g.text?.endsWith('</penro_directory>')
+    ? g.text.lastIndexOf('\n<penro_directory>\n') : -1;
+  if (!groups.some(g => (g.evidence && g.evidence.prefix !== prefix) || legacyBody(g) >= 0)) return groups;
+  const root = core.storage.directory;
+  const codec = evidenceCodec(refreshOrganization(core), prefix, root);
+  return groups.map(g => {
+    const e = g.evidence;
+    if (!e) {
+      const end = legacyBody(g);
+      return end < 0 ? g : { ...g, text: g.text!.slice(0, end) + '\n[Legacy directory not portable; use recover(id) for the selected source messages.]' };
+    }
+    if (e.prefix === prefix) return g;
+    if (typeof g.text !== 'string' || !Number.isSafeInteger(e.bodyEnd) || e.bodyEnd < 0 || e.bodyEnd > g.text.length)
+      throw Error('Unresolvable summary body boundary');
+    const body = g.text.slice(0, e.bodyEnd);
+    const local = catalog(root, g.id + '.local', codec.render(e), prefix).text;
+    return { ...g, text: body + (local ? '\n' + local : ''), evidence: { ...e, prefix } };
   });
 }
 
@@ -266,7 +290,9 @@ export function replaceRanges(
   if (preset === 'paper-v1') {
     for (const { chosen, text } of validated) measure(chosen, text);
   }
-  const records = new Map(refreshOrganization(core).map((r) => [r.id, r]));
+  const readableRecords = refreshOrganization(core);
+  const records = new Map(readableRecords.map((r) => [r.id, r]));
+  const codec = evidenceCodec(readableRecords, prefix, root);
   const lines = readFileSync(join(root, 'history.txt'), 'utf8').split('\n');
   function spans(chosen: Group[]) {
     const items: Entry[] = [];
@@ -294,8 +320,19 @@ export function replaceRanges(
     for (const group of chosen) {
       if (group.text !== undefined) {
         flush();
-        items.push(...inherited(group, root, prefix));
-        continue;
+        if (!group.evidence && !group.hostKey && core.isFork && group.text.endsWith('</penro_directory>'))
+          throw Error('Re-fold the legacy summary in its original session before forking; context unchanged');
+        const entries = group.evidence ? codec.render(group.evidence) : legacyEntries(group, root, prefix);
+        if (entries) { items.push(...entries); continue; }
+        if (group.sources.length) {
+          items.push(...spans(group.sources.map(id => {
+            const source = core.historicalNode(id);
+            if (!source) throw Error('Unavailable summary source: ' + id);
+            return source;
+          })));
+          continue;
+        }
+        // A correction with no raw ancestors is itself evidence.
       }
       const rec = records.get(group.id);
       if (!rec) throw Error('Missing readable range ' + group.id);
@@ -326,39 +363,30 @@ export function replaceRanges(
     flush();
     return items;
   }
-  const created: string[] = [];
   const primary = validated.findIndex((v) => v.text !== null);
   const deleted = primary < 0 ? [] : validated.flatMap((v) => (v.text === null ? spans(v.chosen) : []));
-  try {
-    const edits: Change[] = validated.map(({ chosen, text, base, override }, index) => {
-      if (text === null) {
-        if (preset !== 'paper-v1') measure(chosen, null);
-        return { ...base, replacement_file: null };
-      }
-      const entries = spans(chosen);
-      if (index === primary) entries.push(...deleted);
-      const directory = catalog(root, core.nextSummaryId(index), entries, prefix, (path, body) => {
-        const exists = existsSync(path);
-        fixed(path, body);
-        if (!exists) created.push(path);
-      }).text;
-      const markdown = text + (directory ? '\n' + directory : '');
-      // Measure the retained directory too, before publishing the edit.
-      if (preset !== 'paper-v1') measure(chosen, markdown);
-      // A non-adjacent fold can transfer text and index entries from deleted spans.
-      const transferred = index === primary && preset === 'experimental'
-        ? validated.filter(v => v.text === null).flatMap(v => v.chosen)
-            .reduce((sum, group) => sum + estimateNodeTokens(group), 0)
-        : 0;
-      if (preset === 'experimental' && chosen.length === 1 && chosen[0].text !== undefined && !override &&
-          tokens(markdown) >= tokens(chosen[0].text) + transferred)
-        throw Error('No summary reduction. Append with correction: true or explicitly rewrite with override: true.');
-      return { ...base, replacement_markdown: markdown };
-    });
-    if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
-    return core.replace(edits, undefined, callId, '', false, false);
-  } catch (error) {
-    for (const path of created) unlinkSync(path);
-    throw error;
-  }
+  const edits: Change[] = validated.map(({ chosen, text, base, override }, index) => {
+    if (text === null) {
+      if (preset !== 'paper-v1') measure(chosen, null);
+      return { ...base, replacement_file: null };
+    }
+    const entries = spans(chosen);
+    if (index === primary) entries.push(...deleted);
+    const evidence = { version: 1 as const, prefix, bodyEnd: text.length, spans: codec.capture(entries) };
+    const directory = catalog(root, core.nextSummaryId(index), entries, prefix).text;
+    const markdown = text + (directory ? '\n' + directory : '');
+    // Measure the retained directory too, before publishing the edit.
+    if (preset !== 'paper-v1') measure(chosen, markdown);
+    // A non-adjacent fold can transfer text and index entries from deleted spans.
+    const transferred = index === primary && preset === 'experimental'
+      ? validated.filter(v => v.text === null).flatMap(v => v.chosen)
+          .reduce((sum, group) => sum + estimateNodeTokens(group), 0)
+      : 0;
+    if (preset === 'experimental' && chosen.length === 1 && chosen[0].text !== undefined && !override &&
+        tokens(markdown) >= tokens(chosen[0].text) + transferred)
+      throw Error('No summary reduction. Append with correction: true or explicitly rewrite with override: true.');
+    return { ...base, replacement_markdown: markdown, evidence };
+  });
+  if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
+  return core.replace(edits, undefined, callId, '', false, false);
 }

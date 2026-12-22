@@ -78,16 +78,18 @@ export function retainedState(state: State): State {
     edits.push(edit);
   }
   const keep = new Set<string>();
-  function include(id: string): void {
-    if (keep.has(id)) return;
-    keep.add(id);
-    state.nodes[id].sources.forEach(include);
+  function include(first: string) {
+    const pending = [first];
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (keep.has(id)) continue;
+      keep.add(id);
+      const sources = state.nodes[id].sources;
+      for (let i = sources.length - 1; i >= 0; i--) pending.push(sources[i]);
+    }
   }
   state.base.forEach(include);
-  edits.forEach((edit) => {
-    edit.sources.forEach(include);
-    if (edit.replacement) include(edit.replacement);
-  });
+  for (const edit of edits) { edit.sources.forEach(include); if (edit.replacement) include(edit.replacement); }
   const nodes = Object.fromEntries([...keep].map((id) => [id, state.nodes[id]]));
   const calls = new Set(
     Object.values(nodes).flatMap((node) => node.messages?.flatMap((message) => message.calls ?? []) ?? []),
