@@ -56,6 +56,7 @@
     "./pi": "./dist/integrations/pi.js",
     "./dsh": "./dist/integrations/dsh.js",
     "./client": "./integrations/dsh-client.js",
+    "./package.json": "./package.json",
     "./spi": "./dist/src/spi.js",
     "./policy": "./dist/src/policy.js"
   },

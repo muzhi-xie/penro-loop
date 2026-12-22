@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -11,6 +11,7 @@ import {
   type MessageContent,
   type Node,
 } from '../src/spi.ts';
+import type { Preset } from '../src/presets.ts';
 import { summaryMessage, receiptMessage } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { tool } from '../src/tool.ts';
@@ -44,27 +45,83 @@ interface PendingSurfaceCommit {
   receipt: string;
 }
 
+interface PersistedTelemetry {
+  localCompactions: number;
+  nativeCompactions: number;
+  appendCount: number;
+  foldCount: number;
+  deleteCount: number;
+  savedTokens: number;
+  offloadCount: number;
+  offloadSavedTokens: number;
+}
+
+interface PersistedDshState {
+  frozen: boolean;
+  preset?: Preset;
+  pendingCommit?: PendingSurfaceCommit;
+  telemetry?: PersistedTelemetry;
+}
+
 interface SessionState {
   core: PenroLoop;
   directory: string;
   frozen: boolean;
+  preset?: Preset;
   newTurn: boolean;
   window: number;
+  usableWindow?: number;
+  model?: string;
   noticeKind: '' | 'notice' | 'urgent';
+  lastNoticeTurn: number;
   lastAction: string;
+  nodeCount: number;
+  summaryCount: number;
+  persistedTelemetry: PersistedTelemetry;
   seqByMessageId: Map<string, number>;
   messageIdBySeq: Map<number, string>;
   pendingCommit?: PendingSurfaceCommit;
   lastNoticeSeq?: number;
+  lastObservedUsageSeq: number;
   hydrated: boolean;
   hydrating?: Promise<void>;
 }
 
 const PLUGIN_SOURCE_KIND = 'penro-loop';
-const FREEZE_FILE = 'dsh-state.json';
+const STATE_FILE = 'dsh-state.json';
+
+function emptyTelemetry(): PersistedTelemetry {
+  return {
+    localCompactions: 0,
+    nativeCompactions: 0,
+    appendCount: 0,
+    foldCount: 0,
+    deleteCount: 0,
+    savedTokens: 0,
+    offloadCount: 0,
+    offloadSavedTokens: 0,
+  };
+}
+
+function normalizePreset(value: unknown): Preset | undefined {
+  if (value === 'latest' || value === 'vnext') return 'latest';
+  if (value === 'paper-v1' || value === 'experimental') return value;
+  return undefined;
+}
 
 function resolveDshHome(override?: string): string {
-  return override ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
+  const fromOverride = typeof override === 'string' ? override.trim() : '';
+  if (fromOverride) return fromOverride;
+  const fromEnv = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : '';
+  if (fromEnv) return fromEnv;
+  return join(homedir(), '.dsh');
+}
+
+function isSafeSessionId(sessionId: string): boolean {
+  if (!sessionId || sessionId.length > 200) return false;
+  if (sessionId === '.' || sessionId === '..') return false;
+  if (/[\\/\0:]/.test(sessionId)) return false;
+  return true;
 }
 
 function safeParseJson(raw: unknown): unknown {
@@ -93,6 +150,10 @@ function isPenroDeleted(message: Host): boolean {
   return message?.source?.kind === PLUGIN_SOURCE_KIND && message?.source?.isDeleted === true;
 }
 
+function isUrgentNoticeText(text: string): boolean {
+  return /\bContext space is low\b|\burgent\b/i.test(text);
+}
+
 const PROTECTED_HOST_SOURCE_KINDS = new Set([
   'agent-instructions',
   'runtime-context',
@@ -100,12 +161,19 @@ const PROTECTED_HOST_SOURCE_KINDS = new Set([
 ]);
 const PROTECTED_HOST_FORMS = new Set(['instructions', 'catalog', 'snapshot']);
 
-/** Host-managed durable context messages (AGENTS.md, runtime-context, skill catalog) that DSH re-injects if shadowed. */
+/**
+ * Host-managed durable context messages (system/developer updates, AGENTS.md,
+ * runtime-context, skill catalog) that must stay out of replaceable spans.
+ */
 function isProtectedHostContext(message: Host): boolean {
-  if (message?.role !== 'user') return false;
+  if (!message || typeof message !== 'object') return false;
+  if (message.role === 'system' || message.role === 'developer') return true;
+  if (message.role !== 'user') return false;
   const kind = message?.source?.kind;
   const form = message?.source?.form;
-  if (kind === PLUGIN_SOURCE_KIND || kind === 'user' || kind === 'compaction') return false;
+  if (kind === PLUGIN_SOURCE_KIND || kind === 'user' || kind === 'compaction' || kind === 'compact-checkpoint') {
+    return false;
+  }
   return PROTECTED_HOST_SOURCE_KINDS.has(kind) || PROTECTED_HOST_FORMS.has(form);
 }
 
@@ -114,7 +182,8 @@ function isPenroSummary(message: Host): boolean {
 }
 
 function isDshCompactionCheckpoint(message: Host): boolean {
-  return message?.role === 'user' && message?.source?.kind === 'compaction';
+  const kind = message?.source?.kind;
+  return message?.role === 'user' && (kind === 'compact-checkpoint' || kind === 'compaction');
 }
 
 function makeUserMessage(text: string, source: Host): Host {
@@ -135,19 +204,78 @@ function makeDeletedTombstone(): Host {
   });
 }
 
-function readFrozenFlag(directory: string): boolean {
-  const path = join(directory, FREEZE_FILE);
-  if (!existsSync(path)) return false;
+function readPersistedState(directory: string): PersistedDshState {
+  const path = join(directory, STATE_FILE);
+  if (!existsSync(path)) return { frozen: false };
   try {
-    return Boolean(JSON.parse(readFileSync(path, 'utf8')).frozen);
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Host;
+    const rawTelemetry = parsed?.telemetry;
+    const telemetry: PersistedTelemetry | undefined =
+      rawTelemetry && typeof rawTelemetry === 'object'
+        ? {
+            localCompactions: Number.isFinite(rawTelemetry.localCompactions) ? Math.max(0, rawTelemetry.localCompactions) : 0,
+            nativeCompactions: Number.isFinite(rawTelemetry.nativeCompactions) ? Math.max(0, rawTelemetry.nativeCompactions) : 0,
+            appendCount: Number.isFinite(rawTelemetry.appendCount) ? Math.max(0, rawTelemetry.appendCount) : 0,
+            foldCount: Number.isFinite(rawTelemetry.foldCount) ? Math.max(0, rawTelemetry.foldCount) : 0,
+            deleteCount: Number.isFinite(rawTelemetry.deleteCount) ? Math.max(0, rawTelemetry.deleteCount) : 0,
+            savedTokens: Number.isFinite(rawTelemetry.savedTokens) ? Math.max(0, rawTelemetry.savedTokens) : 0,
+            offloadCount: Number.isFinite(rawTelemetry.offloadCount) ? Math.max(0, rawTelemetry.offloadCount) : 0,
+            offloadSavedTokens: Number.isFinite(rawTelemetry.offloadSavedTokens) ? Math.max(0, rawTelemetry.offloadSavedTokens) : 0,
+          }
+        : undefined;
+    const pendingCommit: PendingSurfaceCommit | undefined =
+      parsed?.pendingCommit &&
+      typeof parsed.pendingCommit === 'object' &&
+      typeof parsed.pendingCommit.callId === 'string' &&
+      Array.isArray(parsed.pendingCommit.edits)
+        ? parsed.pendingCommit
+        : undefined;
+    return {
+      frozen: Boolean(parsed?.frozen),
+      preset: normalizePreset(parsed?.preset),
+      pendingCommit,
+      telemetry,
+    };
   } catch {
-    return false;
+    return { frozen: false };
   }
 }
 
-function writeFrozenFlag(directory: string, frozen: boolean): void {
+function writePersistedState(directory: string, data: PersistedDshState): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  writeFileSync(join(directory, FREEZE_FILE), JSON.stringify({ frozen }) + '\n', { mode: 0o600 });
+  const target = join(directory, STATE_FILE);
+  const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data) + '\n', { mode: 0o600 });
+  renameSync(tmp, target);
+}
+
+function buildPersistedPayload(state: SessionState): PersistedDshState {
+  const live = state.core.status();
+  const base = state.persistedTelemetry;
+  const telemetry: PersistedTelemetry = {
+    localCompactions: base.localCompactions + live.local_compaction_count,
+    nativeCompactions: base.nativeCompactions + live.native_compaction_count,
+    appendCount: base.appendCount + live.append_count,
+    foldCount: base.foldCount + live.fold_count,
+    deleteCount: base.deleteCount + live.delete_count,
+    savedTokens: base.savedTokens + live.savedTokens,
+    offloadCount: base.offloadCount + live.bash_ingress_offload_count,
+    offloadSavedTokens: base.offloadSavedTokens + live.bash_ingress_saved_tokens,
+  };
+  return {
+    frozen: state.frozen,
+    ...(state.preset ? { preset: state.preset } : {}),
+    ...(state.pendingCommit ? { pendingCommit: state.pendingCommit } : {}),
+    telemetry,
+  };
+}
+
+function persistStateBestEffort(state: SessionState): void {
+  try {
+    writePersistedState(state.directory, buildPersistedPayload(state));
+  } catch {
+    // Best-effort telemetry persistence must never crash an active agent turn.
+  }
 }
 
 function extractMessageFromEvent(event: Host): Host | undefined {
@@ -173,15 +301,23 @@ function recordEventIndex(state: SessionState, event: Host): void {
   }
 }
 
-function hydrateFromEvents(state: SessionState, events: Host[]): void {
-  const replayUsage = state.core.status().requests === 0;
+function inheritedEventCutoff(session: Host | undefined): number {
+  const n = session?.inheritedEventCount;
+  return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
+
+function hydrateFromEvents(state: SessionState, events: Host[], session?: Host, complete = true): void {
+  const inheritedCutoff = inheritedEventCutoff(session);
   for (const event of events) {
     recordEventIndex(state, event);
-    if (replayUsage && event?.type === 'assistant/message') {
-      observeUsage(state.core, event.data?.usage);
+    const seq = Number.isSafeInteger(event?.seq) ? (event.seq as number) : -1;
+    if (event?.type === 'assistant/message' && seq >= inheritedCutoff && seq > state.lastObservedUsageSeq) {
+      if (observeUsage(state.core, event.data?.usage)) {
+        state.lastObservedUsageSeq = seq;
+      }
     }
   }
-  state.hydrated = true;
+  if (complete) state.hydrated = true;
 }
 
 function hydrateSyncFromSession(state: SessionState, session: Host): void {
@@ -189,7 +325,7 @@ function hydrateSyncFromSession(state: SessionState, session: Host): void {
   if (typeof session?.snapshotEvents === 'function') {
     const events = session.snapshotEvents();
     if (Array.isArray(events)) {
-      hydrateFromEvents(state, events);
+      hydrateFromEvents(state, events, session, true);
       return;
     }
   }
@@ -199,7 +335,8 @@ function hydrateSyncFromSession(state: SessionState, session: Host): void {
       const event = session.eventAt(seq);
       if (event) events.push(event);
     }
-    hydrateFromEvents(state, events);
+    // Surface-only fallback cannot see compacted-away assistant events; leave hydrated=false if readEvents exists.
+    hydrateFromEvents(state, events, session, typeof session?.readEvents !== 'function');
   }
 }
 
@@ -207,13 +344,18 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
   if (state.hydrated) return;
   if (typeof session?.readEvents === 'function') {
     if (!state.hydrating) {
-      state.hydrating = Promise.resolve(session.readEvents()).then((events: Host[]) => {
-        if (Array.isArray(events)) {
-          hydrateFromEvents(state, events);
-        } else {
-          state.hydrated = true;
-        }
-      });
+      state.hydrating = Promise.resolve(session.readEvents())
+        .then((events: Host[]) => {
+          if (Array.isArray(events)) {
+            hydrateFromEvents(state, events, session, true);
+          } else {
+            state.hydrated = true;
+          }
+        })
+        .catch((err) => {
+          state.hydrating = undefined;
+          throw err;
+        });
     }
     await state.hydrating;
     return;
@@ -262,15 +404,39 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
 
   let replacement: string | undefined;
   if (isPenroSummary(message)) {
-    replacement = String(message.source.replacementId);
+    const candidate = String(message.source.replacementId);
+    // Guard forked/inherited summaries whose parent archive does not belong to this session.
+    if (core.historicalNode(candidate)) {
+      replacement = candidate;
+    }
   } else if (isDshCompactionCheckpoint(message)) {
     const key = message.source?.compactionId !== undefined ? String(message.source.compactionId) : id;
-    replacement = core.replacementFor(key);
+    const candidate = core.replacementFor(key);
+    if (candidate && core.historicalNode(candidate)) {
+      replacement = candidate;
+    }
   }
+
+  // Only genuine human prompts (or unlabelled user messages) keep role='user' so host reminders
+  // like repeat-tool-reminder can never steal latest-user protection from the actual human request.
+  const sourceKind = message?.source?.kind;
+  const isHostInjectedUserNotice =
+    message.role === 'user' &&
+    !replacement &&
+    !isPenroSummary(message) &&
+    !isDshCompactionCheckpoint(message) &&
+    typeof sourceKind === 'string' &&
+    sourceKind !== 'user';
+  const role =
+    message.role === 'tool'
+      ? 'toolResult'
+      : isHostInjectedUserNotice
+        ? 'hostNotice'
+        : String(message.role);
 
   return {
     id,
-    role: message.role === 'tool' ? 'toolResult' : String(message.role),
+    role,
     content,
     calls,
     bodyContent,
@@ -284,16 +450,17 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
 /**
  * Report DSH TokenUsage to PenroLoop.
  * In DSH v0.3, `inputTokens`, `cacheReadTokens`, and `cacheWriteTokens` are disjoint;
- * PenroLoop expects total `input` including cached tokens.
+ * PenroLoop expects total `input` including cached tokens. Missing `cacheReadTokens`
+ * normalizes to 0 to match DSH's own cumulative cache-hit denominator.
  */
 export function observeUsage(core: PenroLoop, usage: Host | undefined): boolean {
   if (!usage || typeof usage !== 'object') return false;
   const uncached = usage.inputTokens;
   const output = usage.outputTokens;
   if (!Number.isSafeInteger(uncached) || uncached < 0 || !Number.isSafeInteger(output) || output < 0) return false;
-  const cacheRead = Number.isSafeInteger(usage.cacheReadTokens) && usage.cacheReadTokens >= 0 ? usage.cacheReadTokens : undefined;
+  const cacheRead = Number.isSafeInteger(usage.cacheReadTokens) && usage.cacheReadTokens >= 0 ? usage.cacheReadTokens : 0;
   const cacheWrite = Number.isSafeInteger(usage.cacheWriteTokens) && usage.cacheWriteTokens >= 0 ? usage.cacheWriteTokens : 0;
-  const input = uncached + (cacheRead ?? 0) + cacheWrite;
+  const input = uncached + cacheRead + cacheWrite;
   core.recordUsage({ input, output, cached: cacheRead });
   return true;
 }
@@ -311,13 +478,31 @@ function modelSettingsFor(session: Host, agent: Host | undefined, options: DshOp
   const reqCtx = safeRead(() => session?.requestContext?.());
   const header = safeRead(() => session?.requestHeader?.());
   const model = selectedModel ?? reqCtx?.model ?? header?.config?.model ?? agent?.options?.model ?? options.model;
-  const rawWindow = reqCtx?.contextWindow;
-  const reserve = options.reserveTokens ?? (rawWindow ? Math.min(16000, Math.floor(rawWindow / 2)) : 16000);
-  const usableWindow =
-    options.usableWindow ??
-    (Number.isSafeInteger(rawWindow) && rawWindow > reserve ? rawWindow - reserve : undefined);
-  const window = Number.isSafeInteger(rawWindow) && rawWindow > 0 ? rawWindow : usableWindow ? usableWindow + reserve : 128000;
+  const rawWindow = Number.isSafeInteger(reqCtx?.contextWindow) && reqCtx.contextWindow > 0 ? (reqCtx.contextWindow as number) : undefined;
+  const requestedReserve =
+    Number.isSafeInteger(options.reserveTokens) && options.reserveTokens! >= 0
+      ? options.reserveTokens!
+      : rawWindow
+        ? Math.min(16000, Math.floor(rawWindow / 2))
+        : 16000;
+  const reserve = rawWindow ? Math.min(requestedReserve, Math.max(0, rawWindow - 1)) : requestedReserve;
+  let usableWindow: number | undefined;
+  if (Number.isSafeInteger(options.usableWindow) && options.usableWindow! > 0) {
+    usableWindow = rawWindow ? Math.min(options.usableWindow!, rawWindow) : options.usableWindow!;
+  } else if (rawWindow) {
+    usableWindow = Math.max(1, rawWindow - reserve);
+  }
+  const window = rawWindow ?? (usableWindow ? usableWindow + reserve : 128000);
   return { model, cost: options.cost, usableWindow, window };
+}
+
+function updateNodeCounts(state: SessionState, nodes: readonly Node[]): void {
+  state.nodeCount = nodes.length;
+  let summaries = 0;
+  for (const n of nodes) {
+    if (n.text !== undefined) summaries += 1;
+  }
+  state.summaryCount = summaries;
 }
 
 function syncSessionMessages(session: Host, state: SessionState): Node[] {
@@ -325,26 +510,105 @@ function syncSessionMessages(session: Host, state: SessionState): Node[] {
   const derived: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
   const records: Message[] = [];
   for (const msg of derived) {
-    if (msg.role === 'system' && !records.length) continue;
     if (isPenroNotice(msg) || isPenroDeleted(msg) || isProtectedHostContext(msg)) continue;
     records.push(publicMessage(msg, state.core));
   }
-  return state.core.sync(records);
+  const nodes = state.core.sync(records);
+  updateNodeCounts(state, nodes);
+  return nodes;
 }
 
-function nodeSeqSpan(node: Node, state: SessionState): { startSeq: number; endSeq: number } | undefined {
+interface SurfaceIndex {
+  order: number[];
+  posBySeq: Map<number, number>;
+  msgs: Host[];
+  msgBySeq: Map<number, Host>;
+  summarySeqByReplacement: Map<string, number>;
+}
+
+function buildSurfaceIndex(session: Host, state: SessionState): SurfaceIndex {
+  const order: number[] = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : [];
+  const posBySeq = new Map<number, number>();
+  for (let i = 0; i < order.length; i++) posBySeq.set(order[i], i);
+
+  const msgs: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
+  const msgBySeq = new Map<number, Host>();
+  const summarySeqByReplacement = new Map<string, number>();
+  for (const msg of msgs) {
+    const seq = state.seqByMessageId.get(String(msg.id));
+    if (!Number.isSafeInteger(seq)) continue;
+    msgBySeq.set(seq!, msg);
+    if (isPenroSummary(msg)) {
+      summarySeqByReplacement.set(String(msg.source.replacementId), seq!);
+    } else if (isDshCompactionCheckpoint(msg)) {
+      const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
+      const repl = state.core.replacementFor(key);
+      if (repl) summarySeqByReplacement.set(repl, seq!);
+    }
+  }
+  return { order, posBySeq, msgs, msgBySeq, summarySeqByReplacement };
+}
+
+function nodeSurfacePositions(node: Node, state: SessionState, index: SurfaceIndex): number[] {
+  if (node.text !== undefined) {
+    const seq = index.summarySeqByReplacement.get(node.id);
+    if (seq === undefined) return [];
+    const pos = index.posBySeq.get(seq);
+    return pos === undefined ? [] : [pos];
+  }
   if (node.messages?.length) {
-    const seqs = node.messages
-      .map((m) => state.seqByMessageId.get(m.id))
-      .filter((s): s is number => Number.isSafeInteger(s));
-    if (!seqs.length) return undefined;
-    return { startSeq: Math.min(...seqs), endSeq: Math.max(...seqs) };
+    const positions: number[] = [];
+    for (const m of node.messages) {
+      const seq = state.seqByMessageId.get(m.id);
+      if (!Number.isSafeInteger(seq)) return [];
+      const pos = index.posBySeq.get(seq!);
+      if (pos === undefined) return [];
+      positions.push(pos);
+    }
+    return positions;
   }
-  for (const [msgId, seq] of state.seqByMessageId.entries()) {
-    // Summary nodes written by Penro or host compaction match via replacementId on surface messages.
-    if (msgId === node.id || msgId === node.hostKey) return { startSeq: seq, endSeq: seq };
+  const directSeq =
+    state.seqByMessageId.get(node.id) ?? (node.hostKey ? state.seqByMessageId.get(node.hostKey) : undefined);
+  if (directSeq === undefined) return [];
+  const pos = index.posBySeq.get(directSeq);
+  return pos === undefined ? [] : [pos];
+}
+
+function validateToolClosure(
+  index: SurfaceIndex,
+  minPos: number,
+  maxPos: number,
+  activeCallId?: string,
+): void {
+  const callsInside = new Set<string>();
+  const resultsInside = new Set<string>();
+  for (let p = minPos; p <= maxPos; p++) {
+    const msg = index.msgBySeq.get(index.order[p]);
+    if (!msg) continue;
+    if (msg.role === 'assistant') {
+      for (const b of dshBlocks(msg)) {
+        if (b.type === 'tool-call' && b.id !== undefined) callsInside.add(String(b.id));
+      }
+    } else if (msg.role === 'tool' && msg.toolCallId !== undefined) {
+      resultsInside.add(String(msg.toolCallId));
+    }
   }
-  return undefined;
+  // Ensure no tool/result inside the span loses its owning assistant call outside, and no call inside strands a result outside.
+  for (const callId of resultsInside) {
+    if (!callsInside.has(callId)) {
+      throw Error(`Cannot replace partial tool pair: result ${callId} has its call outside the selected span.`);
+    }
+  }
+  for (let p = 0; p < index.order.length; p++) {
+    if (p >= minPos && p <= maxPos) continue;
+    const msg = index.msgBySeq.get(index.order[p]);
+    if (msg?.role === 'tool' && msg.toolCallId !== undefined) {
+      const cid = String(msg.toolCallId);
+      if (callsInside.has(cid) && cid !== activeCallId) {
+        throw Error(`Cannot replace partial tool pair: call ${cid} has a surviving result outside the selected span.`);
+      }
+    }
+  }
 }
 
 function mapSurfaceSpanForSources(
@@ -353,53 +617,61 @@ function mapSurfaceSpanForSources(
   session: Host,
   state: SessionState,
   activeCallId?: string,
+  precomputedIndex?: SurfaceIndex,
 ): { startSeq: number; endSeq: number } {
   const byId = new Map(beforeNodes.map((n) => [n.id, n]));
-  const surfaceMsgs: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
-  const summarySeqByReplacement = new Map<string, number>();
-  for (const msg of surfaceMsgs) {
-    const seq = state.seqByMessageId.get(String(msg.id));
-    if (!Number.isSafeInteger(seq)) continue;
-    if (isPenroSummary(msg)) summarySeqByReplacement.set(String(msg.source.replacementId), seq!);
-    else if (isDshCompactionCheckpoint(msg)) {
-      const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
-      const repl = state.core.replacementFor(key);
-      if (repl) summarySeqByReplacement.set(repl, seq!);
-    }
-  }
+  const index = precomputedIndex ?? buildSurfaceIndex(session, state);
 
-  const surfaceOrder: number[] = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : [];
-  const positions: number[] = [];
+  let minPos = Infinity;
+  let maxPos = -1;
   for (const sourceId of sources) {
     const node = byId.get(sourceId);
     if (!node) throw Error(`Cannot map Penro node ${sourceId} onto DSH session surface.`);
-    const span =
-      node.text !== undefined
-        ? (() => {
-            const seq = summarySeqByReplacement.get(node.id);
-            return seq !== undefined ? { startSeq: seq, endSeq: seq } : undefined;
-          })()
-        : nodeSeqSpan(node, state);
-    if (!span) throw Error(`Missing DSH sequence mapping for Penro node ${sourceId}.`);
-    const sIdx = surfaceOrder.indexOf(span.startSeq);
-    const eIdx = surfaceOrder.indexOf(span.endSeq);
-    if (sIdx < 0 || eIdx < 0) throw Error(`Penro node ${sourceId} is no longer on the live DSH surface.`);
-    positions.push(sIdx, eIdx);
-  }
-  if (!positions.length) throw Error('Selected replacement range resolved to an empty DSH surface span.');
-  const minIdx = Math.min(...positions);
-  let maxIdx = Math.max(...positions);
-  // If the range includes the executing penro_context call, its tool/result will land immediately after.
-  if (activeCallId) {
-    const tailSeq = surfaceOrder[maxIdx];
-    const tailMsgId = state.messageIdBySeq.get(tailSeq);
-    const tailMsg = surfaceMsgs.find((m) => String(m.id) === tailMsgId);
-    const callsSelf = dshBlocks(tailMsg).some((b) => b.type === 'tool-call' && String(b.id) === activeCallId);
-    if (callsSelf) {
-      return { startSeq: surfaceOrder[minIdx], endSeq: -1 };
+    const positions = nodeSurfacePositions(node, state, index);
+    if (!positions.length) throw Error(`Missing DSH sequence mapping for Penro node ${sourceId}.`);
+    for (const pos of positions) {
+      if (pos < minPos) minPos = pos;
+      if (pos > maxPos) maxPos = pos;
     }
   }
-  return { startSeq: surfaceOrder[minIdx], endSeq: surfaceOrder[maxIdx] };
+  if (maxPos < minPos || !Number.isFinite(minPos)) {
+    throw Error('Selected replacement range resolved to an empty DSH surface span.');
+  }
+
+  validateToolClosure(index, minPos, maxPos, activeCallId);
+
+  // If the range includes the executing penro_context call, its tool/result will land immediately after.
+  if (activeCallId) {
+    const tailMsg = index.msgBySeq.get(index.order[maxPos]);
+    const callsSelf = dshBlocks(tailMsg).some((b) => b.type === 'tool-call' && String(b.id) === activeCallId);
+    if (callsSelf) {
+      return { startSeq: index.order[minPos], endSeq: -1 };
+    }
+  }
+  return { startSeq: index.order[minPos], endSeq: index.order[maxPos] };
+}
+
+function preflightRequestedChanges(
+  changes: unknown,
+  beforeNodes: readonly Node[],
+  session: Host,
+  state: SessionState,
+  activeCallId: string,
+): void {
+  if (!Array.isArray(changes)) return;
+  const ids = beforeNodes.map((n) => n.id);
+  const index = buildSurfaceIndex(session, state);
+  for (const change of changes) {
+    if (!change || typeof change !== 'object') continue;
+    const startId = (change as Host).start_id;
+    const endId = (change as Host).end_id ?? startId;
+    if (typeof startId !== 'string' || typeof endId !== 'string') continue;
+    const sIdx = ids.indexOf(startId);
+    const eIdx = ids.indexOf(endId);
+    if (sIdx < 0 || eIdx < sIdx) continue; // Let core.replace report its canonical range error.
+    const sources = ids.slice(sIdx, eIdx + 1);
+    mapSurfaceSpanForSources(sources, beforeNodes, session, state, activeCallId, index);
+  }
 }
 
 /** Flush queued DSH surfaceOp replacements safely at agent/pre-step (after tool/result settles). */
@@ -410,43 +682,25 @@ export function flushPendingSurfaceCommit(
 ): boolean {
   const pending = state.pendingCommit;
   if (!pending) return false;
-  state.pendingCommit = undefined;
 
-  const surfaceNodes = (): number[] => (Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : []);
-  const derivedMessages = (): Host[] => (typeof session?.deriveMessages === 'function' ? session.deriveMessages() : []);
-  const findToolResultSeq = (): number | undefined => {
-    const match = derivedMessages().findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
-    return match ? state.seqByMessageId.get(String(match.id)) : undefined;
-  };
-  const noticeSeqSet = (): Set<number> => {
-    const seqs = new Set<number>();
-    for (const msg of derivedMessages()) {
-      if (!isPenroNotice(msg)) continue;
-      const seq = state.seqByMessageId.get(String(msg.id));
-      if (Number.isSafeInteger(seq)) seqs.add(seq!);
-    }
-    return seqs;
-  };
+  const initialIndex = buildSurfaceIndex(session, state);
+  const resultMsg = initialIndex.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
+  const resultSeq = resultMsg ? state.seqByMessageId.get(String(resultMsg.id)) : undefined;
 
-  const protectedSeqSet = (): Set<number> => {
-    const seqs = new Set<number>();
-    for (const msg of derivedMessages()) {
-      if (!isProtectedHostContext(msg)) continue;
-      const seq = state.seqByMessageId.get(String(msg.id));
-      if (Number.isSafeInteger(seq)) seqs.add(seq!);
+  // Preflight every edit BEFORE mutating DSH surface or clearing pendingCommit so a stale/partial plan cannot corrupt state.
+  for (const edit of pending.edits) {
+    if (edit.insertAfter && edit.summaryNode) continue;
+    const endSeq = edit.endSeq === -1 ? resultSeq : edit.endSeq;
+    if (!Number.isSafeInteger(endSeq)) {
+      throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
     }
-    return seqs;
-  };
-  const messageCharsBySeq = (): Map<number, number> => {
-    const sizes = new Map<number, number>();
-    for (const msg of derivedMessages()) {
-      const seq = state.seqByMessageId.get(String(msg.id));
-      if (Number.isSafeInteger(seq)) sizes.set(seq!, textBlocks(msg.content).length);
+    const sIdx = initialIndex.posBySeq.get(edit.startSeq);
+    const eIdx = initialIndex.posBySeq.get(endSeq!);
+    if (sIdx === undefined || eIdx === undefined || eIdx < sIdx) {
+      throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
     }
-    return sizes;
-  };
+  }
 
-  const resultSeq = findToolResultSeq();
   let receiptEmitted = false;
   for (const edit of pending.edits) {
     if (edit.insertAfter && edit.summaryNode) {
@@ -459,31 +713,35 @@ export function flushPendingSurfaceCommit(
       continue;
     }
 
+    const index = buildSurfaceIndex(session, state);
     const isSelfEnd = edit.endSeq === -1;
     const endSeq = isSelfEnd ? resultSeq : edit.endSeq;
-    if (!Number.isSafeInteger(endSeq)) {
-      throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
-    }
-    const nodes = surfaceNodes();
-    let startIdx = nodes.indexOf(edit.startSeq);
-    const endIdx = nodes.indexOf(endSeq!);
+    let startIdx = index.posBySeq.get(edit.startSeq) ?? -1;
+    const endIdx = index.posBySeq.get(endSeq!) ?? -1;
     if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
       throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
     }
-    // Absorb any immediately preceding stale Penro compaction notices into the self-consuming edit.
+
+    // Absorb immediately preceding stale Penro notices or tombstones into the self-consuming edit.
     if (isSelfEnd) {
-      const notices = noticeSeqSet();
-      while (startIdx > 0 && notices.has(nodes[startIdx - 1])) startIdx -= 1;
+      while (startIdx > 0) {
+        const prevMsg = index.msgBySeq.get(index.order[startIdx - 1]);
+        if (prevMsg && (isPenroNotice(prevMsg) || isPenroDeleted(prevMsg))) {
+          startIdx -= 1;
+        } else {
+          break;
+        }
+      }
     }
 
-    // Partition around protected host-managed context anchors (AGENTS.md, runtime-context, skill-catalog)
-    // so DSH never re-injects them at the tail or loses their cached prefix.
-    const protectedSeqs = protectedSeqSet();
-    const spanNodes = nodes.slice(startIdx, endIdx + 1);
+    // Partition around protected host-managed anchors (system/developer updates, AGENTS.md,
+    // runtime-context, skill-catalog) so DSH never re-injects them or loses their cached prefix.
+    const spanNodes = index.order.slice(startIdx, endIdx + 1);
     const segments: number[][] = [];
     let currentSeg: number[] = [];
     for (const seq of spanNodes) {
-      if (protectedSeqs.has(seq)) {
+      const msg = index.msgBySeq.get(seq);
+      if (msg && isProtectedHostContext(msg)) {
         if (currentSeg.length) {
           segments.push(currentSeg);
           currentSeg = [];
@@ -495,14 +753,15 @@ export function flushPendingSurfaceCommit(
     if (currentSeg.length) segments.push(currentSeg);
     if (!segments.length) continue;
 
-    const sizes = segments.length > 1 ? messageCharsBySeq() : undefined;
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       const isLastSeg = i === segments.length - 1;
       // Preserve a tiny single-message prompt sitting ahead of protected bootstrap anchors
       // so the entire downstream bootstrap KV prefix stays warm (PenroLoop still treats it as covered).
-      if (!isLastSeg && seg.length === 1 && (sizes?.get(seg[0]) ?? 0) <= 2000) {
-        continue;
+      if (!isLastSeg && seg.length === 1) {
+        const msg = index.msgBySeq.get(seg[0]);
+        const len = msg ? textBlocks(msg.content).length : 0;
+        if (len <= 2000) continue;
       }
       const surfaceIntent = {
         surfaceOp: { op: 'replace' as const, startSeq: seg[0], endSeq: seg.at(-1)! },
@@ -544,38 +803,61 @@ export function flushPendingSurfaceCommit(
     const committed = session.append('user/message', receiptMsg, { surfaceOp: 'append' });
     recordEventIndex(state, committed);
   }
+  state.pendingCommit = undefined;
   state.lastNoticeSeq = undefined;
+  state.lastNoticeTurn = -1;
+  persistStateBestEffort(state);
   return true;
 }
 
 function alreadySpilledByHost(text: string): boolean {
-  return /\[.*omitted.*spill|Full output saved to:|read this file directly for omitted lines\.|^\s*<path>[^<]+<\/path>/i.test(
-    text,
+  return (
+    /Full formatted result stored at:/i.test(text) ||
+    /\[(?:output truncated|some output was dropped from memory); full output:/i.test(text) ||
+    /\[.*omitted.*spill|Full output saved to:|read this file directly for omitted lines\./i.test(text)
   );
 }
 
 /** Create a DeepSeek Harness (v0.3+) Cordis plugin for Penro Loop. */
 export function createDshPlugin(defaults: DshOptions = {}) {
   const apply = (ctx: Host, runtimeConfig: DshOptions = {}) => {
-    const options: DshOptions = { ...defaults, ...runtimeConfig };
+    const baseOptions: DshOptions = Object.freeze({ ...defaults, ...runtimeConfig });
     const sessions = new Map<string, SessionState>();
     const agentBySession = new Map<string, Host>();
+
+    function resolveDirForSession(sessionId: string): string {
+      if (!isSafeSessionId(sessionId)) {
+        throw Error('Invalid sessionId');
+      }
+      return sessionDirectory(resolveDshHome(baseOptions.dshHome), sessionId, baseOptions.storageRoot);
+    }
 
     function stateFor(session: Host, agent?: Host, selectedModel?: string): SessionState {
       const sessionId = String(session.id);
       if (agent) agentBySession.set(sessionId, agent);
       const resolvedAgent = agent ?? agentBySession.get(sessionId);
       const existing = sessions.get(sessionId);
-      const settings = modelSettingsFor(session, resolvedAgent, options, selectedModel);
+      const settings = modelSettingsFor(session, resolvedAgent, baseOptions, selectedModel);
       if (existing) {
-        existing.window = settings.window;
-        existing.core.updateModel(settings);
+        if (
+          existing.model !== settings.model ||
+          existing.window !== settings.window ||
+          existing.usableWindow !== settings.usableWindow
+        ) {
+          existing.model = settings.model;
+          existing.window = settings.window;
+          existing.usableWindow = settings.usableWindow;
+          existing.core.updateModel(settings);
+        }
         return existing;
       }
       const workspace = session?.header?.cwd ?? process.cwd();
-      const directory = sessionDirectory(resolveDshHome(options.dshHome), sessionId, options.storageRoot);
+      const directory = resolveDirForSession(sessionId);
+      const persisted = readPersistedState(directory);
+      const effectivePreset = persisted.preset ?? baseOptions.preset;
       const core = new PenroLoop({
-        ...options,
+        ...baseOptions,
+        ...(effectivePreset ? { preset: effectivePreset } : {}),
         ...settings,
         session: sessionId,
         directory,
@@ -584,19 +866,53 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const state: SessionState = {
         core,
         directory,
-        frozen: readFrozenFlag(directory),
+        frozen: persisted.frozen,
+        preset: persisted.preset,
         newTurn: false,
         window: settings.window,
+        usableWindow: settings.usableWindow,
+        model: settings.model,
         noticeKind: '',
+        lastNoticeTurn: -1,
         lastAction: '',
+        nodeCount: 0,
+        summaryCount: 0,
+        persistedTelemetry: persisted.telemetry ?? emptyTelemetry(),
         seqByMessageId: new Map(),
         messageIdBySeq: new Map(),
+        pendingCommit: persisted.pendingCommit,
+        lastObservedUsageSeq: -1,
         hydrated: false,
       };
       hydrateSyncFromSession(state, session);
+      // Initialize cached node/summary counts once on attach without calling view() on every poll.
+      updateNodeCounts(state, core.view());
       sessions.set(sessionId, state);
-      options.onCore?.(core, sessionId);
+      baseOptions.onCore?.(core, sessionId);
       return state;
+    }
+
+    function mergedStatusFor(state: SessionState): Host {
+      const live = state.core.status();
+      const base = state.persistedTelemetry;
+      const localCompactions = base.localCompactions + live.local_compaction_count;
+      const nativeCompactions = base.nativeCompactions + live.native_compaction_count;
+      const savedTokens = base.savedTokens + live.savedTokens;
+      const offloadCount = base.offloadCount + live.bash_ingress_offload_count;
+      const offloadSavedTokens = base.offloadSavedTokens + live.bash_ingress_saved_tokens;
+      return {
+        ...live,
+        local_compaction_count: localCompactions,
+        native_compaction_count: nativeCompactions,
+        compaction_count: localCompactions + nativeCompactions,
+        append_count: base.appendCount + live.append_count,
+        fold_count: base.foldCount + live.fold_count,
+        delete_count: base.deleteCount + live.delete_count,
+        savedTokens,
+        logicalInput: live.input !== undefined ? live.input + savedTokens : live.logicalInput,
+        bash_ingress_offload_count: offloadCount,
+        bash_ingress_saved_tokens: offloadSavedTokens,
+      };
     }
 
     async function snapshotFor(sessionId: string): Promise<Host> {
@@ -610,18 +926,14 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         await ensureHydrated(state, liveSession);
       }
       if (!state) {
-        let frozen = false;
-        try {
-          frozen = readFrozenFlag(sessionDirectory(resolveDshHome(options.dshHome), sessionId, options.storageRoot));
-        } catch {
-          frozen = false;
-        }
+        const dir = resolveDirForSession(sessionId);
+        const persisted = readPersistedState(dir);
         return {
           sessionId,
           ready: true,
-          preset: options.preset ?? 'latest',
-          frozen,
-          window: options.usableWindow ? options.usableWindow + (options.reserveTokens ?? 16000) : 128000,
+          preset: persisted.preset ?? baseOptions.preset ?? 'latest',
+          frozen: persisted.frozen,
+          window: baseOptions.usableWindow ? baseOptions.usableWindow + (baseOptions.reserveTokens ?? 16000) : 128000,
           noticeKind: '',
           lastAction: '',
           summaries: 0,
@@ -629,7 +941,6 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           status: null,
         };
       }
-      const nodes = state.core.view();
       return {
         sessionId,
         ready: false,
@@ -638,15 +949,15 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         window: state.window,
         noticeKind: state.noticeKind,
         lastAction: state.lastAction,
-        summaries: nodes.filter((n) => n.text !== undefined).length,
-        nodes: nodes.length,
-        status: state.core.status(),
+        summaries: state.summaryCount,
+        nodes: state.nodeCount,
+        status: mergedStatusFor(state),
       };
     }
 
     ctx.systemPrompt.section({
       name: 'penro-loop',
-      order: options.promptOrder ?? 200,
+      order: baseOptions.promptOrder ?? 200,
       text: (assembleCtx?: Host) => {
         const session = assembleCtx?.session;
         if (!session) {
@@ -668,13 +979,19 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       await ensureHydrated(state, agent.session);
     });
 
+    const evictSession = (id: unknown) => {
+      if (id === undefined || id === null) return;
+      const key = String(id);
+      sessions.delete(key);
+      agentBySession.delete(key);
+    };
+
     ctx.on?.('agent/disposed', (payload: Host) => {
-      const id = payload?.agent?.session?.id;
-      if (id !== undefined) {
-        const key = String(id);
-        sessions.delete(key);
-        agentBySession.delete(key);
-      }
+      evictSession(payload?.agent?.session?.id);
+    });
+
+    ctx.on?.('session/disposed', (payload: Host) => {
+      evictSession(payload?.session?.id ?? payload?.id);
     });
 
     ctx.on?.('session/event', (session: Host, event: Host) => {
@@ -683,7 +1000,12 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       recordEventIndex(state, event);
 
       if (event.type === 'assistant/message') {
-        observeUsage(state.core, event.data?.usage);
+        const seq = Number.isSafeInteger(event.seq) ? (event.seq as number) : -1;
+        if (seq < 0 || seq > state.lastObservedUsageSeq) {
+          if (observeUsage(state.core, event.data?.usage) && seq >= 0) {
+            state.lastObservedUsageSeq = seq;
+          }
+        }
         return;
       }
 
@@ -706,7 +1028,9 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             : undefined,
         );
         state.noticeKind = '';
+        state.lastNoticeTurn = -1;
         state.lastAction = 'Native compaction';
+        persistStateBestEffort(state);
       }
     });
 
@@ -717,12 +1041,19 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const state = stateFor(session, agent, payload?.modelSelection?.model);
       await ensureHydrated(state, session);
 
-      const position = {
-        turn: Number.isSafeInteger(payload?.turn) ? payload.turn : 0,
-        step: Number.isSafeInteger(payload?.step) ? payload.step : 0,
-      };
+      const turn = Number.isSafeInteger(payload?.turn) ? (payload.turn as number) : 0;
+      const step = Number.isSafeInteger(payload?.step) ? (payload.step as number) : 0;
+
       // Flush any surface replacement committed during the immediately preceding penro_context call.
-      const flushed = flushPendingSurfaceCommit(session, state, position);
+      let flushed = false;
+      if (state.pendingCommit) {
+        try {
+          flushed = flushPendingSurfaceCommit(session, state, { turn, step });
+        } catch {
+          // Preserve pendingCommit if the surface was concurrently modified instead of crashing the turn.
+          flushed = false;
+        }
+      }
 
       const decision = await next();
       if (!decision || decision.kind !== 'enter') return decision;
@@ -731,28 +1062,40 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const hasUserPrompt = incoming.some((m) => m?.role === 'user' && m?.source?.kind === 'user');
       if (hasUserPrompt) state.newTurn = true;
 
+      // Short-circuit frozen sessions before running full sync/archive I/O.
+      if (state.frozen) {
+        return decision;
+      }
+
       syncSessionMessages(session, state);
-      if (state.frozen || flushed) {
-        if (hasUserPrompt) state.newTurn = false;
+      if (flushed) {
+        // Keep state.newTurn intact if a user prompt arrived on the same step as a flush.
         return decision;
       }
 
       const transient = state.core.buildTransientNotice(state.newTurn);
       state.newTurn = false;
-      state.noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
+      const nextKind: '' | 'notice' | 'urgent' = !transient ? '' : isUrgentNoticeText(transient) ? 'urgent' : 'notice';
+      const prevKind = state.noticeKind;
+      state.noticeKind = nextKind;
       if (!transient) return decision;
 
-      // Avoid stacking back-to-back identical tail notices when the prior notice is already at the tail.
+      // DSH persists pre-step messages durably onto the surface. Throttle non-escalating notices to at most
+      // once per turn (or on notice -> urgent escalation) so repeated tool steps never stack durable notices.
+      const escalated = nextKind === 'urgent' && prevKind !== 'urgent';
+      if (state.lastNoticeTurn === turn && !hasUserPrompt && !escalated) {
+        return decision;
+      }
       const tailSeq = Array.isArray(session?.surface?.nodes) ? session.surface.nodes.at(-1) : undefined;
-      if (state.lastNoticeSeq !== undefined && tailSeq === state.lastNoticeSeq && !hasUserPrompt) {
+      if (state.lastNoticeSeq !== undefined && tailSeq === state.lastNoticeSeq && !hasUserPrompt && !escalated) {
         return decision;
       }
 
-      const isUrgent = /\burgent\b/i.test(transient);
+      state.lastNoticeTurn = turn;
       const noticeMsg = makeUserMessage(transient, {
         kind: PLUGIN_SOURCE_KIND,
         form: 'notice',
-        summary: isUrgent ? 'Penro Loop urgent context notice' : 'Penro Loop compaction notice',
+        summary: nextKind === 'urgent' ? 'Penro Loop urgent context notice' : 'Penro Loop compaction notice',
       });
       return {
         ...decision,
@@ -760,7 +1103,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       };
     });
 
-    if (options.offload !== false) {
+    if (baseOptions.offload !== false) {
       ctx.on?.('tools/post-execute', async (exec: Host, result: Host, next: () => Promise<Host>) => {
         const decision = await next();
         if (!decision || decision.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision;
@@ -778,15 +1121,22 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         if (!text || alreadySpilledByHost(text)) return decision;
 
         const args = (exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {}) as Host;
+        const filePath =
+          typeof args.file_path === 'string'
+            ? args.file_path
+            : typeof args.path === 'string'
+              ? args.path
+              : undefined;
         const saved = state.core.maybeOffloadToolOutput({
           toolName: String(exec.name ?? ''),
-          path: typeof args.path === 'string' ? args.path : undefined,
+          path: filePath,
           command: typeof args.command === 'string' ? args.command : undefined,
           isError: Boolean(result?.isError),
           text,
         });
         if (!saved) return decision;
         state.lastAction = `Offloaded ${saved.savedTokens < 1000 ? saved.savedTokens : Number((saved.savedTokens / 1000).toFixed(1)) + 'K'} tokens`;
+        persistStateBestEffort(state);
         return {
           ...decision,
           kind: 'accept',
@@ -832,7 +1182,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         const before = syncSessionMessages(session, state);
 
         if (input.action === 'find' && !('changes' in input)) {
-          const self = state.core.view().find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
+          const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(input.queries)) || 'No matching current groups.'}`;
           return {
             status: 'context_lookup',
@@ -851,14 +1201,19 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         }
 
         const callId = String(exec.callId);
+        // Preflight DSH surface spans & tool-pair closure BEFORE committing to Penro disk storage.
+        preflightRequestedChanges(input.changes, before, session, state, callId);
+
         const result = state.core.replace(input.changes, callId);
+        updateNodeCounts(state, result.messages);
         const afterById = new Map(result.messages.map((n) => [n.id, n]));
+        const surfaceIndex = buildSurfaceIndex(session, state);
         const mappedEdits: PendingEdit[] = result.changes.map((edit) => {
           const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
           if (edit.insertAfter) {
             return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
           }
-          const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId);
+          const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
           return {
             startSeq: span.startSeq,
             endSeq: span.endSeq,
@@ -874,6 +1229,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         };
         state.noticeKind = '';
         state.lastAction = result.receipt.replace(/\s+/g, ' ').slice(0, 48);
+        persistStateBestEffort(state);
         return {
           status: 'replaced',
           commit: result.commit,
@@ -881,6 +1237,19 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         };
       },
     });
+
+    const setFrozenAtomic = (state: SessionState, nextFrozen: boolean) => {
+      const nextPayload = { ...buildPersistedPayload(state), frozen: nextFrozen };
+      writePersistedState(state.directory, nextPayload);
+      state.frozen = nextFrozen;
+    };
+
+    const setPresetAtomic = (state: SessionState, nextPreset: Preset) => {
+      const nextPayload = { ...buildPersistedPayload(state), preset: nextPreset };
+      writePersistedState(state.directory, nextPayload);
+      state.preset = nextPreset;
+      state.core.setPreset(nextPreset);
+    };
 
     const registerCommands = (targetCtx: Host) => {
       targetCtx.commands?.register?.({
@@ -899,27 +1268,35 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           if (!cmd || verb === 'status') {
             return {
               kind: 'success',
-              text: `Penro Loop (${state.frozen ? 'frozen' : 'active'}) ${JSON.stringify(state.core.status())}`,
+              text: `Penro Loop (${state.frozen ? 'frozen' : 'active'}) ${JSON.stringify(mergedStatusFor(state))}`,
             };
           }
           if (verb === 'freeze') {
-            state.frozen = true;
-            writeFrozenFlag(state.directory, true);
+            try {
+              setFrozenAtomic(state, true);
+            } catch (err) {
+              return { kind: 'error', text: `Failed to persist freeze state: ${(err as Error).message}` };
+            }
             return {
               kind: 'success',
               text: 'Penro Loop frozen: existing summaries remain active and all new messages will pass through untouched.',
             };
           }
           if (verb === 'unfreeze') {
-            state.frozen = false;
-            writeFrozenFlag(state.directory, false);
+            try {
+              setFrozenAtomic(state, false);
+            } catch (err) {
+              return { kind: 'error', text: `Failed to persist unfreeze state: ${(err as Error).message}` };
+            }
             return { kind: 'success', text: 'Penro Loop resumed for this session.' };
           }
-          if (
-            verb === 'preset' &&
-            (value === 'latest' || value === 'paper-v1' || value === 'vnext' || value === 'experimental')
-          ) {
-            state.core.setPreset(value);
+          const normalized = normalizePreset(value);
+          if (verb === 'preset' && normalized) {
+            try {
+              setPresetAtomic(state, normalized);
+            } catch (err) {
+              return { kind: 'error', text: `Failed to persist preset: ${(err as Error).message}` };
+            }
             return { kind: 'success', text: `Penro Loop preset ${state.core.preset} active.` };
           }
           return {
@@ -940,50 +1317,83 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const ws = webCtx?.webServer;
       if (typeof ws?.register !== 'function') return;
 
-      const sendJson = (res: Host, code: number, payload: unknown) => {
+      const sendJson = (res: Host, code: number, payload: unknown, extraHeaders?: Record<string, string>) => {
         const body = JSON.stringify(payload);
         res.statusCode = code;
         res.setHeader?.('Content-Type', 'application/json; charset=utf-8');
         res.setHeader?.('Cache-Control', 'no-store');
+        if (extraHeaders) {
+          for (const [k, v] of Object.entries(extraHeaders)) res.setHeader?.(k, v);
+        }
         res.end(body);
       };
 
-      ws.register({
+      const isOwnerPeer = (peer: Host | undefined): boolean => {
+        if (!peer || !peer.principal) return true;
+        return peer.principal.kind === 'owner';
+      };
+
+      const registerManaged = (def: Host) => {
+        if (typeof webCtx.effect === 'function') {
+          webCtx.effect(() => ws.register(def));
+        } else {
+          ws.register(def);
+        }
+      };
+
+      registerManaged({
         kind: 'exact',
         path: '/api/penro-loop/status',
-        async handler(req: Host, res: Host) {
-          if (req.method && req.method !== 'GET') {
-            sendJson(res, 405, { error: 'Method not allowed' });
+        async handler(req: Host, res: Host, peer?: Host) {
+          if (!isOwnerPeer(peer)) {
+            sendJson(res, 403, { error: 'Forbidden' });
+            return;
+          }
+          if (req.method !== 'GET') {
+            sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
             return;
           }
           const parsed = new URL(req.url ?? '/', 'http://dsh.local');
           const sessionId = parsed.searchParams.get('sessionId')?.trim() ?? '';
-          if (!sessionId) {
-            sendJson(res, 400, { error: 'Missing sessionId' });
+          if (!sessionId || !isSafeSessionId(sessionId)) {
+            sendJson(res, 400, { error: 'Invalid or missing sessionId' });
             return;
           }
-          sendJson(res, 200, await snapshotFor(sessionId));
+          try {
+            sendJson(res, 200, await snapshotFor(sessionId));
+          } catch (err) {
+            sendJson(res, 500, { error: (err as Error).message || 'Failed to read status' });
+          }
         },
       });
 
-      ws.register({
+      registerManaged({
         kind: 'exact',
         path: '/api/penro-loop/action',
-        async handler(req: Host, res: Host) {
+        async handler(req: Host, res: Host, peer?: Host) {
+          if (!isOwnerPeer(peer)) {
+            sendJson(res, 403, { error: 'Forbidden' });
+            return;
+          }
           if (req.method !== 'POST') {
-            sendJson(res, 405, { error: 'Method not allowed' });
+            sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
             return;
           }
           const chunks: Buffer[] = [];
           let total = 0;
-          for await (const chunk of req as AsyncIterable<Buffer | string>) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            total += buf.length;
-            if (total > 8192) {
-              sendJson(res, 413, { error: 'Payload too large' });
-              return;
+          try {
+            for await (const chunk of req as AsyncIterable<Buffer | string>) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              total += buf.length;
+              if (total > 8192) {
+                sendJson(res, 413, { error: 'Payload too large' });
+                return;
+              }
+              chunks.push(buf);
             }
-            chunks.push(buf);
+          } catch {
+            sendJson(res, 400, { error: 'Failed to read request body' });
+            return;
           }
           let body: Host;
           try {
@@ -994,8 +1404,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           }
           const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
           const action = typeof body?.action === 'string' ? body.action : '';
-          if (!sessionId) {
-            sendJson(res, 400, { error: 'Missing sessionId' });
+          if (!sessionId || !isSafeSessionId(sessionId)) {
+            sendJson(res, 400, { error: 'Invalid or missing sessionId' });
             return;
           }
           const liveSession =
@@ -1005,30 +1415,51 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           if (!state && liveSession) {
             state = stateFor(liveSession, safeRead(() => ctx.agents?.get?.(sessionId)));
           }
+          let dir: string;
+          try {
+            dir = state ? state.directory : resolveDirForSession(sessionId);
+          } catch {
+            sendJson(res, 400, { error: 'Invalid sessionId' });
+            return;
+          }
+          // Do not create brand-new directories on disk for arbitrary unknown sessionIds.
+          if (!state && !liveSession && !existsSync(dir)) {
+            sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+
           if (action === 'freeze' || action === 'unfreeze') {
             const nextFrozen = action === 'freeze';
-            if (state) {
-              state.frozen = nextFrozen;
-              writeFrozenFlag(state.directory, nextFrozen);
-            } else {
-              const dir = sessionDirectory(resolveDshHome(options.dshHome), sessionId, options.storageRoot);
-              writeFrozenFlag(dir, nextFrozen);
+            try {
+              if (state) {
+                setFrozenAtomic(state, nextFrozen);
+              } else {
+                const existing = readPersistedState(dir);
+                writePersistedState(dir, { ...existing, frozen: nextFrozen });
+              }
+              sendJson(res, 200, await snapshotFor(sessionId));
+            } catch (err) {
+              sendJson(res, 500, { error: (err as Error).message || 'Failed to update freeze state' });
             }
-            sendJson(res, 200, await snapshotFor(sessionId));
             return;
           }
-          if (
-            action === 'preset' &&
-            (body.preset === 'latest' || body.preset === 'paper-v1' || body.preset === 'vnext' || body.preset === 'experimental')
-          ) {
-            if (state) {
-              state.core.setPreset(body.preset);
-            } else {
-              options.preset = body.preset;
+
+          const nextPreset = normalizePreset(body?.preset);
+          if (action === 'preset' && nextPreset) {
+            try {
+              if (state) {
+                setPresetAtomic(state, nextPreset);
+              } else {
+                const existing = readPersistedState(dir);
+                writePersistedState(dir, { ...existing, preset: nextPreset });
+              }
+              sendJson(res, 200, await snapshotFor(sessionId));
+            } catch (err) {
+              sendJson(res, 500, { error: (err as Error).message || 'Failed to update preset' });
             }
-            sendJson(res, 200, await snapshotFor(sessionId));
             return;
           }
+
           sendJson(res, 400, { error: 'Unsupported action' });
         },
       });

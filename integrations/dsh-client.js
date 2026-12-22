@@ -18,6 +18,7 @@ window.__ModuleLoader__.load({
 
     const h = React.createElement;
     const { useState, useEffect, useCallback, useRef } = React;
+    const memo = typeof React.memo === 'function' ? React.memo : (c) => c;
 
     function fmtTokens(n) {
       if (typeof n !== 'number' || !Number.isFinite(n)) return '0';
@@ -47,37 +48,83 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function PenroStatusPill(props) {
+    const PenroStatusPill = memo(function PenroStatusPill(props) {
       const sessionId = props && props.sessionId;
       const isRunning = Boolean(
         typeof props?.useSession === 'function' ? props.useSession((s) => Boolean(s && s.running)) : false,
       );
       const projectedUsage =
         typeof props?.useProjection === 'function' ? props.useProjection('tokenUsage') : undefined;
-      const usageKey = projectedUsage
-        ? `${projectedUsage.inputTokens || 0}:${projectedUsage.outputTokens || 0}:${projectedUsage.cacheReadTokens || 0}:${projectedUsage.cacheWriteTokens || 0}`
-        : '';
+      const projectedPressure =
+        typeof props?.useProjection === 'function' ? props.useProjection('contextPressure') : undefined;
+      // Match DSH TokenUsageProjection fields (uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens).
+      const usageKey =
+        (projectedUsage
+          ? `${projectedUsage.uncachedInputTokens ?? projectedUsage.inputTokens ?? 0}:${projectedUsage.outputTokens || 0}:${projectedUsage.cacheReadTokens || 0}:${projectedUsage.cacheWriteTokens || 0}`
+          : '') +
+        '|' +
+        (projectedPressure && projectedPressure.projectedTokens !== undefined
+          ? String(projectedPressure.projectedTokens)
+          : '');
 
       const [data, setData] = useState(null);
       const [open, setOpen] = useState(false);
       const [hovered, setHovered] = useState(false);
       const [busy, setBusy] = useState(false);
+      const [actionError, setActionError] = useState('');
       const [pos, setPos] = useState(null);
 
       const triggerRef = useRef(null);
       const panelRef = useRef(null);
+      const sessionRef = useRef(sessionId);
+      const reqGenRef = useRef(0);
+      const pollAbortRef = useRef(null);
+      const inFlightPollRef = useRef(false);
+
+      // Reset UI state and cancel in-flight requests whenever sessionId changes.
+      useEffect(() => {
+        sessionRef.current = sessionId;
+        reqGenRef.current += 1;
+        if (pollAbortRef.current) {
+          pollAbortRef.current.abort();
+          pollAbortRef.current = null;
+        }
+        inFlightPollRef.current = false;
+        setData(null);
+        setOpen(false);
+        setActionError('');
+      }, [sessionId]);
 
       const load = useCallback(async () => {
         if (!sessionId) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (inFlightPollRef.current) return;
+
+        const targetSession = sessionId;
+        const gen = ++reqGenRef.current;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        pollAbortRef.current = controller;
+        inFlightPollRef.current = true;
         try {
           const resp = await fetch(
-            '/api/penro-loop/status?sessionId=' + encodeURIComponent(String(sessionId)),
-            { credentials: 'same-origin' },
+            '/api/penro-loop/status?sessionId=' + encodeURIComponent(String(targetSession)),
+            {
+              credentials: 'same-origin',
+              ...(controller ? { signal: controller.signal } : {}),
+            },
           );
           if (!resp.ok) return;
-          setData(await resp.json());
+          const json = await resp.json();
+          if (sessionRef.current === targetSession && reqGenRef.current === gen) {
+            setData(json);
+          }
         } catch {
-          // Non-fatal: keep previous snapshot if the local host is restarting.
+          // Non-fatal: aborted or host restarting.
+        } finally {
+          if (pollAbortRef.current === controller) {
+            pollAbortRef.current = null;
+            inFlightPollRef.current = false;
+          }
         }
       }, [sessionId]);
 
@@ -88,7 +135,23 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!sessionId) return;
         const interval = setInterval(load, isRunning ? 2000 : 8000);
-        return () => clearInterval(interval);
+        const onVisibility = () => {
+          if (typeof document !== 'undefined' && !document.hidden) load();
+        };
+        if (typeof document !== 'undefined') {
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+        return () => {
+          clearInterval(interval);
+          if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', onVisibility);
+          }
+          if (pollAbortRef.current) {
+            pollAbortRef.current.abort();
+            pollAbortRef.current = null;
+          }
+          inFlightPollRef.current = false;
+        };
       }, [sessionId, isRunning, load]);
 
       const updatePosition = useCallback(() => {
@@ -96,15 +159,20 @@ window.__ModuleLoader__.load({
         if (!el || typeof window === 'undefined') return;
         const rect = el.getBoundingClientRect();
         const panelWidth = Math.min(360, window.innerWidth - 24);
-        const left = Math.max(12, Math.min(rect.left + rect.width / 2 - panelWidth / 2, window.innerWidth - panelWidth - 12));
+        const left = Math.max(
+          12,
+          Math.min(rect.left + rect.width / 2 - panelWidth / 2, window.innerWidth - panelWidth - 12),
+        );
+        const spaceAbove = rect.top - 20;
         const bottom = Math.max(12, window.innerHeight - rect.top + 8);
-        setPos({ left, bottom, width: panelWidth });
+        const maxHeight = Math.max(160, Math.min(spaceAbove, window.innerHeight - 32));
+        setPos({ left, bottom, width: panelWidth, maxHeight });
       }, []);
 
       useEffect(() => {
         if (!open) return;
         updatePosition();
-        const onPointerDown = (ev) => {
+        const onOutside = (ev) => {
           const target = ev.target;
           if (triggerRef.current && triggerRef.current.contains(target)) return;
           if (panelRef.current && panelRef.current.contains(target)) return;
@@ -113,32 +181,59 @@ window.__ModuleLoader__.load({
         const onKeyDown = (ev) => {
           if (ev.key === 'Escape') setOpen(false);
         };
-        window.addEventListener('pointerdown', onPointerDown, true);
+        window.addEventListener('pointerdown', onOutside, true);
+        window.addEventListener('click', onOutside, true);
         window.addEventListener('keydown', onKeyDown);
         window.addEventListener('resize', updatePosition);
+        window.addEventListener('scroll', updatePosition, true);
+        let ro = null;
+        if (typeof ResizeObserver === 'function' && triggerRef.current) {
+          ro = new ResizeObserver(updatePosition);
+          ro.observe(triggerRef.current);
+        }
         return () => {
-          window.removeEventListener('pointerdown', onPointerDown, true);
+          window.removeEventListener('pointerdown', onOutside, true);
+          window.removeEventListener('click', onOutside, true);
           window.removeEventListener('keydown', onKeyDown);
           window.removeEventListener('resize', updatePosition);
+          window.removeEventListener('scroll', updatePosition, true);
+          if (ro) ro.disconnect();
         };
       }, [open, updatePosition]);
 
       const sendAction = useCallback(
         async (payload) => {
           if (!sessionId || busy) return;
+          const targetSession = sessionId;
+          // Invalidate and cancel any in-flight GET poll so an older snapshot can never undo this action.
+          const gen = ++reqGenRef.current;
+          if (pollAbortRef.current) {
+            pollAbortRef.current.abort();
+            pollAbortRef.current = null;
+            inFlightPollRef.current = false;
+          }
           setBusy(true);
+          setActionError('');
           try {
             const resp = await fetch('/api/penro-loop/action', {
               method: 'POST',
               credentials: 'same-origin',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sessionId: String(sessionId), ...payload }),
+              body: JSON.stringify({ sessionId: String(targetSession), ...payload }),
             });
-            if (resp.ok) setData(await resp.json());
+            const json = await resp.json().catch(() => null);
+            if (sessionRef.current !== targetSession) return;
+            if (resp.ok && json) {
+              if (reqGenRef.current === gen) setData(json);
+            } else {
+              setActionError((json && json.error) || 'Action failed (' + resp.status + ')');
+            }
           } catch {
-            // Ignore transient network errors during HMR reloads.
+            if (sessionRef.current === targetSession) {
+              setActionError('Network error while updating Penro Loop');
+            }
           } finally {
-            setBusy(false);
+            if (sessionRef.current === targetSession) setBusy(false);
           }
         },
         [sessionId, busy],
@@ -160,6 +255,8 @@ window.__ModuleLoader__.load({
       const pillParts = ['Penro'];
       if (frozen) {
         pillParts.push('frozen');
+      } else if (data.noticeKind === 'urgent') {
+        pillParts.push('urgent');
       } else if (savedTokens > 0 || compactCount > 0 || offloadCount > 0) {
         if (savedTokens > 0) pillParts.push('-' + fmtTokens(savedTokens));
         if (compactCount > 0) pillParts.push(compactCount + 'c');
@@ -271,6 +368,8 @@ window.__ModuleLoader__.load({
                   left: pos.left + 'px',
                   bottom: pos.bottom + 'px',
                   width: pos.width + 'px',
+                  maxHeight: pos.maxHeight + 'px',
+                  overflowY: 'auto',
                   boxSizing: 'border-box',
                   padding: '14px 16px',
                   borderRadius: 'var(--dsw-radius-lg, 12px)',
@@ -351,6 +450,19 @@ window.__ModuleLoader__.load({
                     { style: { color: 'var(--dsw-alias-label-tertiary, #a1a1aa)' } },
                     'Waiting for first model request in this session…',
                   ),
+              actionError &&
+                h(
+                  'div',
+                  {
+                    role: 'alert',
+                    style: {
+                      marginTop: '8px',
+                      color: 'var(--dsw-alias-state-warning-primary, #f59e0b)',
+                      fontSize: '11px',
+                    },
+                  },
+                  actionError,
+                ),
               h('div', {
                 'aria-hidden': 'true',
                 style: {
@@ -417,9 +529,7 @@ window.__ModuleLoader__.load({
                       padding: '2px 9px',
                       borderRadius: '6px',
                       border: '1px solid var(--dsw-alias-border-l1, rgba(160,160,160,0.32))',
-                      background: frozen
-                        ? 'rgba(217,119,6,0.14)'
-                        : 'transparent',
+                      background: frozen ? 'rgba(217,119,6,0.14)' : 'transparent',
                       color: frozen
                         ? 'var(--dsw-alias-state-warning-primary, #f59e0b)'
                         : 'var(--dsw-alias-label-secondary, #e4e4e7)',
@@ -460,7 +570,7 @@ window.__ModuleLoader__.load({
         ),
         panelNode && createPortal && typeof document !== 'undefined' ? createPortal(panelNode, document.body) : panelNode,
       );
-    }
+    });
 
     function apply(ctx) {
       ctx.slots.inject('conversation.composer.dock', () =>
