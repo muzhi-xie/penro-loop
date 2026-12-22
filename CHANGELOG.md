@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- Added native DeepSeek Harness (`@deepseek-ai/dsh >=0.3.0-rc.4`) Cordis bundle adapter (`cordis.patch.yml`, `penro-loop`, `penro-loop/dsh`) with `surfaceOp` replacement commits, protected host bootstrap/system/developer anchors, `compact-checkpoint` native compaction sync, `/penro` commands, and persisted per-session `freeze`/`preset` state.
+- Added a zero-dependency DSH Web UI footer pill and floating telemetry popover (`penro-loop/client`) docked alongside DSH's native bottom stats (`conversation.composer.dock`), backed by authenticated owner-only `/api/penro-loop/status` and `/api/penro-loop/action` routes with zero-copy cached node counts.
+- Normalized omitted DSH `cacheReadTokens` to `0` at the DSH adapter boundary so mixed-provider sessions match DSH's cumulative cache-hit denominator, and documented Pi vs. DSH behavior differences (ephemeral vs. surface-persisted notices until DSH adds a non-persistent request-context hook).
+- Removed the redundant bundled Pi skill (`skills/penro-loop/SKILL.md`) and `pi.skills` entry now that live controls and telemetry live in the extension panels and README.
+
 ## [1.1.0]
 
 - Split presets into three tiers: `paper-v1` (strictly frozen paper baseline), `latest` (conservative default with verified bug/accounting/UX fixes and neutral opt-in knobs; alias `vnext`), and `experimental` (opt-in preset for unvalidated behavioral changes: tail `correction`/`override` rewrite guard, decaying archive-miss feedback with quiet-turn `tau` recovery, and compaction-interval offload carry with 256-entry live-session tracking).

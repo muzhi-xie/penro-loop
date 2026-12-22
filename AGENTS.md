@@ -21,7 +21,7 @@ Run `npm install` to build the ESM exports. During iteration run `node --test te
 | [Security](SECURITY.md) | Trust boundaries and reporting | Storage or reporting change | Superseded versions in Git |
 | [Changelog](CHANGELOG.md) | Public release history | Version change | Retain version entries in place |
 | [Host contract](src/spi.ts) | Session operations, usage, and archive ownership | Public API change | Superseded versions in Git |
-| [Message vocabulary](src/messages.ts) and [Pi skill](skills/penro-loop/SKILL.md) | Group IDs, edits, and visible tool names | Schema or command change | Superseded versions in Git |
+| [Message vocabulary](src/messages.ts) | Group IDs, edits, and visible tool names | Schema or command change | Superseded versions in Git |
 | [Presets](src/presets.ts), [policy](src/context-policy.ts) and [estimators](src/policy-estimators.ts) | Expected costs, decisions, and priors | Approved preset revision | Preserve released rules in Git |
 | [Replay data](scripts/fixtures/) | Numeric observations for the [offline checks](scripts/verify_paper_v1_invariants.ts) | New independent trace | Preserve original observations in place |
 

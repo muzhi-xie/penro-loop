@@ -30,7 +30,7 @@ pi install git:github.com/muzhi-xie/penro-loop
 
 Restart Pi or run `/reload`. In Pi TUI and Pi Web, the live footer shows the preset, active input against the model window (`peak`), reclaimed tokens (`saved`), cache hit rate (`cache %`), Penro compactions (`compact`), host native compactions (`native`), and inbound offloads (`offload`). Use `/penro panel on` for a three-line dashboard with logical context and online policy details, and `/penro panel off` to hide it. `/penro widget on|off` is an alias.
 
-Use `/penro status` to inspect the active preset, usage and compactions. When a notice appears, the agent can find completed groups and replace them with a summary using `penro_context`. Follow a summary’s directory to check original evidence. See the [Pi skill](skills/penro-loop/SKILL.md) for examples.
+Use `/penro status` to inspect the active preset, usage and compactions. When a notice appears, the agent can find completed groups and replace them with a summary using `penro_context`. Follow a summary’s directory to check original evidence.
 
 | Behavior | `latest` (default) | `paper-v1` (frozen) | `experimental` (opt-in) |
 | --- | --- | --- | --- |
@@ -54,7 +54,11 @@ dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git
 dsh plugin add ./penro-loop
 ```
 
-Verify the bundle layer with `dsh --dump-config`. The adapter writes summaries directly onto DSH’s append-only session surface via `surfaceOp` replacements (preserving the full human transcript), tracks disjoint `TokenUsage` (`inputTokens + cacheReadTokens + cacheWriteTokens`), offloads oversized tool output via `tools/post-execute` (skipping output already spilled by `dsh-spill-policy`), and exposes `/penro status`, `/penro preset latest|paper-v1|experimental`, `/penro freeze`, and `/penro unfreeze`. In DSH Web UI, `penro-loop/client` adds a compact native footer pill alongside DSH’s own bottom stats (`conversation.composer.dock`) that opens a floating telemetry popover on click (`active/peak`, `logical/saved`, `cache %`, `compactions`, `offloads`, policy metrics, preset switcher, and one-click **Freeze / Resume**). Removing the bundle leaves committed surface summaries intact and returns new turns to DSH natively.
+Verify the bundle layer with `dsh --dump-config`. The adapter writes summaries directly onto DSH’s append-only session surface via `surfaceOp` replacements (preserving the full human transcript), tracks disjoint `TokenUsage` (`inputTokens + cacheReadTokens + cacheWriteTokens`, normalizing omitted cache reads to `0` to match DSH’s cumulative cache meter), offloads oversized tool output via `tools/post-execute` (skipping output already spilled by `dsh-spill-policy` or truncated by `dsh-tool-bash`), and exposes `/penro status`, `/penro preset latest|paper-v1|experimental`, `/penro freeze`, and `/penro unfreeze`. In DSH Web UI, `penro-loop/client` adds a compact native footer pill alongside DSH’s own bottom stats (`conversation.composer.dock`) that opens a floating telemetry popover on click (`active/peak`, `logical/saved`, `cache %`, `compactions`, `offloads`, policy metrics, preset switcher, and one-click **Freeze / Resume**). Removing the bundle leaves committed surface summaries intact and returns new turns to DSH natively.
+
+**Pi vs. DSH differences (current `dsh 0.3.0-rc.4` host boundaries)**:
+- **Compaction notices**: Pi attaches notices transiently to the outgoing request only; DSH `0.3.0-rc.4` deep-freezes `llm/stream` requests and persists `agent/pre-step` messages onto the surface, so notices remain on the surface until absorbed by a compaction replacement (core rent-reset cooldown still governs frequency).
+- **Explicit deletions**: DSH’s `surfaceOp: replace` replaces `N` events with `1` event, so explicit deletions leave a tiny `<penro_deleted/>` marker until absorbed by a surrounding compaction.
 
 ## Integrate a custom agent
 
@@ -130,7 +134,7 @@ Changes without direct live LLM validation are kept out of the default `latest` 
 - **Promoting `experimental` behaviors to `latest`**: tail summary corrections (`correction`/`override`), decaying archive-miss feedback with quiet-turn `tau` recovery, and compaction-interval offload carry with 256-entry live-session tracking are available opt-in under `preset: "experimental"` pending paired live evaluation.
 - **Fractional confidence weighting for inferred script reads**: deferred until labeled real-session shell/script traces quantify actual recall vs. noise.
 - **Paired live `latest` vs. `experimental` vs. `paper-v1` benchmark report**: planned on representative long-horizon coding and data-analysis sessions (including `lightModel` presets).
-- **Additional harness adapters, Tier 2 proxy & freeze exit**: mid-session freeze mode on Pi, live end-to-end validation of the DeepSeek Harness (`dsh`) adapter, native Tier 1 adapters for additional open-hook harnesses (such as OpenCode), and a Tier 2 local API proxy + MCP integration with freeze pass-through exit for custom-`base_url` hosts, each promoted only after end-to-end validation against the target harness.
+- **Additional harness adapters, Tier 2 proxy & freeze exit**: mid-session freeze mode on Pi, migrating DSH notices to an ephemeral request-context hook once upstream `dsh` provides one, native Tier 1 adapters for additional open-hook harnesses (such as OpenCode), and a Tier 2 local API proxy + MCP integration with freeze pass-through exit for custom-`base_url` hosts, each promoted only after end-to-end validation against the target harness.
 
 ## Citation
 

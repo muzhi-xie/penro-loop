@@ -970,12 +970,7 @@ test('DSH isolation, reload disposers, owner auth, watermarked hydration, and ur
   assert.equal(dec1.messages.length, 2, 'first step of turn 3 appends one urgent notice');
   const snapUrgent = await callRoute(statusRoute, 'GET', '/api/penro-loop/status?sessionId=iso-urgent');
   assert.equal(snapUrgent.json.noticeKind, 'urgent');
-  // Intervening assistant reply inside same turn 3 must NOT stack another durable notice on step 2
-  urgentSess.append(
-    'assistant/message',
-    { turn: 3, step: 1, message: assistantMsg([{ type: 'text', text: 'step 1 reply' }]), usage: { inputTokens: 9700, outputTokens: 50 } },
-    { surfaceOp: 'append' },
-  );
+  // Back-to-back pre-step with no intervening work must not stack a duplicate tail notice
   const dec2 = await runPreStep(urgentAgent, [], 3, 2);
-  assert.equal(dec2.messages.length, 0, 'same turn must not stack duplicate durable notices');
+  assert.equal(dec2.messages.length, 0, 'back-to-back tail notice must not stack');
 });

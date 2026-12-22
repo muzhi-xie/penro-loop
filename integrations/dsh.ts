@@ -73,7 +73,6 @@ interface SessionState {
   usableWindow?: number;
   model?: string;
   noticeKind: '' | 'notice' | 'urgent';
-  lastNoticeTurn: number;
   lastAction: string;
   nodeCount: number;
   summaryCount: number;
@@ -805,7 +804,6 @@ export function flushPendingSurfaceCommit(
   }
   state.pendingCommit = undefined;
   state.lastNoticeSeq = undefined;
-  state.lastNoticeTurn = -1;
   persistStateBestEffort(state);
   return true;
 }
@@ -873,7 +871,6 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         usableWindow: settings.usableWindow,
         model: settings.model,
         noticeKind: '',
-        lastNoticeTurn: -1,
         lastAction: '',
         nodeCount: 0,
         summaryCount: 0,
@@ -1028,7 +1025,6 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             : undefined,
         );
         state.noticeKind = '';
-        state.lastNoticeTurn = -1;
         state.lastAction = 'Native compaction';
         persistStateBestEffort(state);
       }
@@ -1080,18 +1076,14 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       state.noticeKind = nextKind;
       if (!transient) return decision;
 
-      // DSH persists pre-step messages durably onto the surface. Throttle non-escalating notices to at most
-      // once per turn (or on notice -> urgent escalation) so repeated tool steps never stack durable notices.
+      // Trust Penro Loop's core rent-reset and headroom-step cooldown (never block emergency braking);
+      // only guard against stacking an identical notice directly at the tail with no intervening work.
       const escalated = nextKind === 'urgent' && prevKind !== 'urgent';
-      if (state.lastNoticeTurn === turn && !hasUserPrompt && !escalated) {
-        return decision;
-      }
       const tailSeq = Array.isArray(session?.surface?.nodes) ? session.surface.nodes.at(-1) : undefined;
       if (state.lastNoticeSeq !== undefined && tailSeq === state.lastNoticeSeq && !hasUserPrompt && !escalated) {
         return decision;
       }
 
-      state.lastNoticeTurn = turn;
       const noticeMsg = makeUserMessage(transient, {
         kind: PLUGIN_SOURCE_KIND,
         form: 'notice',

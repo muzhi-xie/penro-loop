@@ -146,10 +146,17 @@ def check_package():
                 continue
             check_dependencies(data, name)
             pi = data.get("pi")
-            if not isinstance(pi, dict) or any(
-                not isinstance(pi.get(key), list) or not pi[key]
-                or not all(valid_target(item) for item in pi[key])
-                for key in ("extensions", "skills")
+            exts = pi.get("extensions") if isinstance(pi, dict) else None
+            skills = pi.get("skills") if isinstance(pi, dict) else None
+            if (
+                not isinstance(pi, dict)
+                or not isinstance(exts, list)
+                or not exts
+                or not all(valid_target(item) for item in exts)
+                or (
+                    skills is not None
+                    and (not isinstance(skills, list) or not skills or not all(valid_target(item) for item in skills))
+                )
             ):
                 hits.add(("pi manifest", name))
             files = data.get("files")

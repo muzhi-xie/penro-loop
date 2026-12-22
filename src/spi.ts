@@ -176,6 +176,9 @@ export class PenroLoop {
       throw Error('Invalid provider usage');
     this.billed += cost;
     this.peakInput = Math.max(this.peakInput, input);
+    // Only requests with a reported `cached` field enter the cache-hit denominator.
+    // Hosts whose providers omit cache-read fields on misses (e.g. DSH) should normalize
+    // missing cache reads to 0 before calling recordUsage() to match host cumulative cache rates.
     if (usage.cached !== undefined) {
       this.cachedInputTotal += input;
       this.cachedHitTotal += cached;

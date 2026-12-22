@@ -22,9 +22,6 @@
   "pi": {
     "extensions": [
       "./integrations/pi.ts"
-    ],
-    "skills": [
-      "./skills"
     ]
   },
   "dsh": {
@@ -42,7 +39,6 @@
   "files": [
     "src",
     "integrations",
-    "skills",
     "cordis.patch.yml",
     "dist/src",
     "dist/integrations",
