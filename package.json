@@ -1,6 +1,6 @@
 {
   "name": "penro-loop",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Penro Loop: The Endless Ascent Inside a Finite Context Window — cache-economic context self-management for LLM agents",
   "type": "module",
   "license": "Apache-2.0",
