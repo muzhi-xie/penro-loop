@@ -314,6 +314,12 @@ test('latest learns only from input paths, leaving mentioned offloads pending wi
   for (const tool of ['read', 'read_file', 'view', 'view_file', 'grep', 'rg', 'search', 'unknown', 'read_lines', 'inspect_file', 'fetch_text'])
     check(tool, { path: catalog }, ++misses, 1);
   check('penro_context', { action: 'read' }, ++misses, 1);
+  const ranged = loop.maybeOffloadToolOutput({ toolName: 'bash', text: 'z'.repeat(50000) })!;
+  check('read', { path: ranged.file + ':raw:10+2' }, misses, 2);
+  check('read', { path: history + ':68-122:raw' }, ++misses, 2);
+  check('grep', { path: history + ':3-50', pattern: 'needle' }, ++misses, 2);
+  check('read', { path: history + '.bak:1' }, misses, 2);
+  check('bash', { command: 'cat ' + history + ':68-122:raw' }, misses, 2);
 });
 
 for (const preset of ['latest', 'paper-v1'] as const)

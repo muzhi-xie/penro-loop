@@ -247,6 +247,8 @@ export function readTargets(tool: string, raw: string, root?: string) {
       const token = toPosix(rawToken);
       if (!token.includes('.penro/') && !token.includes('tool-out/') && (!normRoot || !token.includes(normRoot))) continue;
       let full = posix.normalize(token.replace(/^@/, ''));
+      // OMP carries line ranges and :raw in the path itself, not in separate read arguments.
+      if (tool === 'read' || tool === 'grep') full = full.replace(/(?::(?:raw|-\d+|\d+(?:-\d*|\+\d+)?))+$/, '');
       if (normRoot && full.startsWith(normRoot + '/')) full = '.penro/' + full.slice(normRoot.length + 1);
       let offload: RegExpMatchArray | null = null;
       if (normRoot) {
