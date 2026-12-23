@@ -49,10 +49,15 @@ function host(t: TestContext) {
     return JSON.parse(text.slice(text.indexOf('{')));
   };
   fire('session_start');
-  async function replace(parallel = false) {
-    const hits = await tool.execute('lookup', { action: 'find', queries: ['facts'] }, null, null, ctx);
-    const start_id = hits.content[0].text.split('\n')[1].split(' | ')[0];
-    const args: Record<string, unknown> = { action: 'replace', changes: [{ start_id, text: 'condensed facts' }] };
+  async function lookup(extra = {}) {
+    const hits = await tool.execute('lookup', { action: 'find', queries: ['facts'], ...extra }, null, null, ctx);
+    return hits.content[0].text.split('\n')[1].split(' | ')[0];
+  }
+  async function replace(parallel = false, flags = {}, extra = {}) {
+    const start_id = await lookup();
+    const args: Record<string, unknown> = {
+      action: 'replace', changes: [{ start_id, text: 'condensed facts', ...flags }], ...extra,
+    };
     const content = [{ type: 'toolCall', id: 'edit', name: tool.name, arguments: args }];
     if (parallel) content.push({ type: 'toolCall', id: 'other', name: 'bash', arguments: { command: 'pwd' } });
     const usage = { input: 200, cacheRead: 50, cacheWrite: 10, output: 3000, cost: { total: 0.01 } };
@@ -64,7 +69,7 @@ function host(t: TestContext) {
     branch.push({ type: 'message', id: 'result', message: receipt });
     fire('turn_end', { message, toolResults: [receipt] });
   }
-  return { branch, fire, view, status, replace };
+  return { branch, fire, view, status, lookup, replace };
 }
 
 test('OMP rejects a replacement alongside another pending call without editing context', async t => {
@@ -85,6 +90,24 @@ test('OMP applies a solo replacement and counts the assistant usage once across 
   assert.equal(after.reportedCost, 0.01);
   assert.ok(after.ewma_compact_out > before.ewma_compact_out);
   assert.match(view()[1].content, /<penro_summary[^>]*>.*condensed facts/s);
+});
+
+test('OMP dispatches only the selected Codex action when both arrays are populated', async t => {
+  const { lookup, replace, view } = host(t);
+  const before = view();
+  const id = await lookup();
+  const flags = { correction: false, override: false };
+  assert.equal(await lookup({ changes: [{ start_id: id, end_id: id, text: null, ...flags }] }), id);
+  assert.deepEqual(view(), before);
+  await replace(false, flags, { queries: ['facts'] });
+  assert.match(view()[1].content, /<penro_summary[^>]*>.*condensed facts/s);
+});
+
+test('OMP still rejects enabled experimental flags on latest', async t => {
+  const { replace, view } = host(t);
+  const before = view();
+  await assert.rejects(replace(false, { correction: true, override: false }), /Invalid range/);
+  assert.deepEqual(view(), before);
 });
 
 test('OMP native compaction preserves provider replay data and the identical retained row', async t => {

@@ -10,6 +10,7 @@ import {
   type HostOptions,
   type Message,
   type MessageContent,
+  type Replacement,
 } from '../src/spi.ts';
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
@@ -294,6 +295,13 @@ export function resolvePiReserveTokens(
   return Math.min(configured, maxReserve);
 }
 
+function ompChange(change: Replacement): Replacement {
+  if (change.correction !== false && change.override !== false) return change;
+  const result = { ...change };
+  if (result.correction === false) delete result.correction;
+  if (result.override === false) delete result.override;
+  return result;
+}
 export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 'pi') {
   return (pi: Host) => {
     const omp = host === 'omp';
@@ -575,15 +583,16 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
       label: 'Penro Loop',
       description: tool.description,
       ...(omp
-        ? { parameters: pi.typebox.Type.Unsafe(tool.schema), loadMode: 'essential', approval: 'write', strict: false }
+        ? { parameters: pi.typebox.Type.Unsafe(tool.schema), loadMode: 'essential', approval: 'write', strict: true }
         : { parameters: tool.schema, executionMode: 'sequential' }),
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
         if (!args || Object.keys(args).some((key) => !['action', 'queries', 'changes'].includes(key)))
           throw Error('Invalid penro_context arguments');
         const core = coreFor(ctx);
         syncSession(ctx, core, callId);
+        // Codex can populate both arrays and disabled flags even for optional fields. Only action selects the operation.
         if (args.action === 'find') {
-          if (args.changes !== undefined)
+          if (!omp && args.changes !== undefined)
             throw Error('Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).');
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
@@ -593,11 +602,12 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
           };
         }
         if (args.action !== 'replace') throw Error('Invalid penro_context action: expected "find" or "replace".');
-        if (args.queries !== undefined)
+        if (!omp && args.queries !== undefined)
           throw Error('Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).');
-        const result = core.replace(args.changes, callId);
+        const changes = omp && Array.isArray(args.changes) ? args.changes.map(ompChange) : args.changes;
+        const result = core.replace(changes, callId);
         noticeKind = '';
-        const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
+        const isCorrection = core.preset === 'experimental' && Object.hasOwn(changes[0], 'correction') && changes[0].correction;
         action = isCorrection ? 'Correction' : result.receipt.replace(/\s+/g, ' ').slice(0, 40);
         refresh(ctx, core);
         return {
