@@ -340,7 +340,8 @@ function recordEventIndex(state: SessionState, event: Host): void {
 
 function resolveCurrentSeq(state: SessionState, seq: number, surfacePosBySeq: Map<number, number>): number | undefined {
   const id = state.messageIdBySeq.get(seq);
-  for (let hops = 0; hops <= 64; hops++) {
+  const maxHops = state.replacedBySeq.size;
+  for (let hops = 0; hops <= maxHops; hops++) {
     if (surfacePosBySeq.has(seq)) return seq;
     const replacement = state.replacedBySeq.get(seq);
     // A different message ID denotes a structural replacement, not a content rewrite.
@@ -816,9 +817,9 @@ function callsTool(message: Host, callId: string): boolean {
 
 function pendingApplied(pending: PendingSurfaceCommit, index: SurfaceIndex): boolean {
   const receipt = index.msgs.some((msg) => msg.source?.kind === PLUGIN_SOURCE_KIND &&
-    msg.source?.isReceipt === true && (msg.source.callId === pending.callId || (pending.txId
+    msg.source?.isReceipt === true && (pending.txId
       ? msg.source.txId === pending.txId
-      : textBlocks(msg.content) === receiptMessage(pending.receipt))));
+      : msg.source.callId === pending.callId || textBlocks(msg.content) === receiptMessage(pending.receipt)));
   if (receipt && pending.txId) return true;
   // Legacy receipts lack transaction IDs; require the consuming call to be gone
   // and every required summary to be present before accepting a replay.

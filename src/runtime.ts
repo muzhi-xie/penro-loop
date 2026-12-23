@@ -69,18 +69,31 @@ export class Runtime {
         .filter((node) => node.messages)
         .map((node) => [JSON.stringify(node.messages), node.id]),
     );
-    const hidden = new Set(
-      this.view()
-        .filter((node) => node.text !== undefined)
-        .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
-    );
-    this.state.edits
-      .filter((edit) => !edit.insertAfter)
-      .forEach((edit) => {
-        edit.sources.forEach((id) =>
-          sourceMessages(this.state, id).forEach((message) => hidden.add(messageIdentity(message))),
-        );
-      });
+    const hidden = new Set<string>();
+    const visitedHidden = new Set<string>();
+    const markHidden = (id: string) => {
+      const stack = [id];
+      while (stack.length) {
+        const cur = stack.pop()!;
+        if (visitedHidden.has(cur)) continue;
+        visitedHidden.add(cur);
+        const node = this.state.nodes[cur];
+        if (!node) continue;
+        if (node.messages) {
+          for (const message of node.messages) hidden.add(messageIdentity(message));
+        } else if (node.sources) {
+          for (const sourceId of node.sources) stack.push(sourceId);
+        }
+      }
+    };
+    for (const node of this.view()) {
+      if (node.text !== undefined) markHidden(node.id);
+    }
+    for (const edit of this.state.edits) {
+      if (!edit.insertAfter) {
+        for (const id of edit.sources) markHidden(id);
+      }
+    }
     const hiddenGroups = new Map(
       Object.values(this.state.nodes)
         .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
