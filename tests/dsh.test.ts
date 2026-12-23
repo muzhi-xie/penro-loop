@@ -981,3 +981,20 @@ test('DSH client script resets busy and guards stale actions across session swit
   assert.match(source, /actionGenRef\.current \+= 1;[\s\S]*setBusy\(false\);/);
   assert.match(source, /sessionRef\.current === targetSession && actionGenRef\.current === actionGen\) setBusy\(false\)/);
 });
+
+test('DSH penro_context reports actionable errors when queries and changes are mixed', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, emitSync } = createFakeCordis();
+  createDshPlugin({ dshHome: directory }).apply(ctx);
+  const penroTool = tools.get('penro_context')!;
+  const session = new FakeDshSession('dsh-arg-check', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  await assert.rejects(
+    penroTool.execute({ action: 'replace', queries: ['old'], changes: [] }, { callId: 'c1', agent }),
+    /omit "queries" when action is "replace"/,
+  );
+  await assert.rejects(
+    penroTool.execute({ action: 'find', queries: ['old'], changes: [] }, { callId: 'c2', agent }),
+    /omit "changes" when action is "find"/,
+  );
+});

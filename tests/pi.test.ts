@@ -44,13 +44,13 @@ for (const modern of [true, false])
     assert.deepEqual(tool.parameters.properties.changes.items.properties.text, {
       anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }],
     });
-    for (const invalid of [
-      { action: 'find' },
-      { action: 'find', queries: ['x'], extra: true },
-      { action: 'replace' },
-      { action: 'find', queries: ['x'], changes: [] },
-      { action: 'replace', queries: ['x'], changes: [] },
-    ]) await assert.rejects(tool.execute('bad', invalid, null, null, ctx));
+    for (const [invalid, pattern] of [
+      [{ action: 'find' }, /Supply 1–8 nonempty literal search phrases/],
+      [{ action: 'find', queries: ['x'], extra: true }, /Invalid penro_context arguments/],
+      [{ action: 'replace' }, /No selected changes/],
+      [{ action: 'find', queries: ['x'], changes: [] }, /omit "changes" when action is "find"/],
+      [{ action: 'replace', queries: ['x'], changes: [] }, /omit "queries" when action is "replace"/],
+    ] as const) await assert.rejects(tool.execute('bad', invalid, null, null, ctx), pattern);
     messages.push(
       { role: 'system', content: 'prefix' },
       { role: 'user', content: 'old' },
@@ -517,12 +517,17 @@ test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOv
     join(cwd, '.pi', 'settings.json'),
     JSON.stringify({
       compaction: {
-        modelOverrides: { 'deepseek/v4': { reserveTokens: 55000 } },
+        modelOverrides: {
+          'deepseek/v4': { keepRecentTokens: 50000 },
+          'deepseek/v5': { reserveTokens: 55000 },
+        },
       },
     }),
   );
   assert.equal(resolvePiReserveTokens(400000, {}, {}, { cwd }, agentDir, { provider: 'openai', id: 'other' }), 36768);
-  assert.equal(resolvePiReserveTokens(400000, {}, {}, { cwd }, agentDir, { provider: 'deepseek', id: 'v4' }), 55000);
+  // Project override changing only keepRecentTokens must preserve global reserveTokens for the same model
+  assert.equal(resolvePiReserveTokens(400000, {}, {}, { cwd }, agentDir, { provider: 'deepseek', id: 'v4' }), 42000);
+  assert.equal(resolvePiReserveTokens(400000, {}, {}, { cwd }, agentDir, { provider: 'deepseek', id: 'v5' }), 55000);
 
   // Malformed JSON falls back safely without throwing
   writeFileSync(join(agentDir, 'settings.json'), '{bad json');

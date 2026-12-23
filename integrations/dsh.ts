@@ -1173,7 +1173,12 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         flushPendingSurfaceCommit(session, state);
         const before = syncSessionMessages(session, state);
 
-        if (input.action === 'find' && !('changes' in input)) {
+        if (input.action === 'find') {
+          if (input.changes !== undefined) {
+            throw Error(
+              'Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).',
+            );
+          }
           const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(input.queries)) || 'No matching current groups.'}`;
           return {
@@ -1183,8 +1188,13 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           };
         }
 
-        if (input.action !== 'replace' || 'queries' in input) {
-          throw Error('Invalid penro_context action');
+        if (input.action !== 'replace') {
+          throw Error('Invalid penro_context action: expected "find" or "replace".');
+        }
+        if (input.queries !== undefined) {
+          throw Error(
+            'Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).',
+          );
         }
         if (state.frozen) {
           throw Error(

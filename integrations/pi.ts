@@ -245,17 +245,19 @@ export function resolvePiReserveTokens(
     const globalCompaction = globalSettings?.compaction;
     const projectCompaction = projectSettings?.compaction;
     if (globalCompaction || projectCompaction) {
+      const mergedOverrides: Record<string, any> = {};
+      for (const source of [globalCompaction?.modelOverrides, projectCompaction?.modelOverrides]) {
+        if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+        for (const [key, entry] of Object.entries(source)) {
+          if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            mergedOverrides[key] = { ...(mergedOverrides[key] ?? {}), ...entry };
+          }
+        }
+      }
       compaction = {
         ...(globalCompaction && typeof globalCompaction === 'object' ? globalCompaction : {}),
         ...(projectCompaction && typeof projectCompaction === 'object' ? projectCompaction : {}),
-        modelOverrides: {
-          ...(globalCompaction?.modelOverrides && typeof globalCompaction.modelOverrides === 'object'
-            ? globalCompaction.modelOverrides
-            : {}),
-          ...(projectCompaction?.modelOverrides && typeof projectCompaction.modelOverrides === 'object'
-            ? projectCompaction.modelOverrides
-            : {}),
-        },
+        modelOverrides: mergedOverrides,
       };
     }
   }
@@ -535,7 +537,9 @@ export function createPiExtension(options: PiOptions = {}) {
         const core = coreFor(ctx),
           messages = projection(ctx);
         if (messages) exchange(messages, core, ctx);
-        if (args.action === 'find' && !('changes' in args)) {
+        if (args.action === 'find') {
+          if (args.changes !== undefined)
+            throw Error('Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).');
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
           return {
@@ -543,7 +547,9 @@ export function createPiExtension(options: PiOptions = {}) {
             details: { status: 'context_lookup', self_id: self?.id },
           };
         }
-        if (args.action !== 'replace' || 'queries' in args) throw Error('Invalid penro_context action');
+        if (args.action !== 'replace') throw Error('Invalid penro_context action: expected "find" or "replace".');
+        if (args.queries !== undefined)
+          throw Error('Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).');
         const result = core.replace(args.changes, callId);
         noticeKind = '';
         const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
