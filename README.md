@@ -116,22 +116,21 @@ Across five matched 145Q cross-window pairs (including model calls, tool executi
 
 ![Penro Loop cross-window sweetspot and wall-clock speedup](docs/assets/penro-loop-sweetspot-speedup.svg)
 
-## Release tracks (`main` vs. `ai-preview`)
-
-- **`main` (Human-reviewed stable)**: Every release on `main` (`v1.x.y` tags and npm `latest`) is reviewed by the maintainer before merging. Use `main` for production and reproducible benchmarks.
-- **`ai-preview` (AI-reviewed rapid preview)**: Community bug fixes and low-risk improvements land here faster after passing dual-AI review and the full offline verification suite (`npm run verify:all`), and can be reverted cleanly if needed. Changes on `ai-preview` are periodically audited as a batch by the maintainer before promotion to `main`.
-  - Try `ai-preview` on Pi: `pi install npm:penro-loop@ai-preview` (or `pi install git:github.com/muzhi-xie/penro-loop@ai-preview`)
-  - Try `ai-preview` on DSH: `dsh plugin add penro-loop@ai-preview` (or `dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git#ai-preview`)
-
 ## Offline verification
 
 After installation, run from the repository root with Python 3.10+ available.
 
 ```sh
-npm run verify:all
+npm run build
+npm run typecheck
+npm test
+npm run verify:paper
+npm run verify:latest
+node examples/custom-agent-loop.ts
+python3 scripts/security_audit.py
 ```
 
-This runs the complete offline verification pipeline: TypeScript build & typecheck, unit and offline mock host scenario suites (`npm test`, including prompt/tool surface token-budget checks), frozen paper invariants (`npm run verify:paper`), Tier 1 real-trace replays (`npm run verify:latest` across conversation, coding, and mixed traces plus six stress scenarios), the standalone custom-agent loop example, and the publication security audit (`python3 scripts/security_audit.py`). Neither check runs paid LLM calls.
+The paper check runs invariants and numerical replays. The Tier 1 comparison (`verify:latest`) replays conversation, coding and mixed traces across `paper-v1`, `latest`, and `experimental`, checks for zero native compactions and runs six stress scenarios. Costs are offline estimates. Neither check runs paid benchmarks.
 
 ## Roadmap (deferred pending live validation)
 

@@ -67,8 +67,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "verify:paper": "node scripts/verify_paper_v1_invariants.ts",
-    "verify:latest": "node scripts/verify_latest_vs_paper.ts",
-    "verify:all": "npm run build && npm run typecheck && npm test && npm run verify:paper && npm run verify:latest && node examples/custom-agent-loop.ts && python3 scripts/security_audit.py"
+    "verify:latest": "node scripts/verify_latest_vs_paper.ts"
   },
   "dependencies": {
     "js-tiktoken": "^1.0.21"

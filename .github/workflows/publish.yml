@@ -4,15 +4,6 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      dist_tag:
-        description: 'npm dist-tag (latest = human-reviewed main only; ai-preview = prerelease preview)'
-        required: true
-        default: 'ai-preview'
-        type: choice
-        options:
-          - ai-preview
-          - latest
 
 permissions:
   contents: read
@@ -38,44 +29,13 @@ jobs:
           python-version: '3.13'
       - name: Install locked dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Run full offline verification and security audit
-        run: npm run verify:all
-      - name: Determine npm dist-tag and version
-        id: meta
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          IS_PRERELEASE: ${{ github.event.release.prerelease }}
-          INPUT_TAG: ${{ inputs.dist_tag }}
-          REF_NAME: ${{ github.ref_name }}
-          SHORT_SHA: ${{ github.sha }}
-        run: |
-          TAG="latest"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          elif [ "$IS_PRERELEASE" = "true" ]; then
-            TAG="ai-preview"
-          fi
-
-          PKG_VER=$(node -p "require('./package.json').version")
-
-          if [ "$TAG" = "latest" ]; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF_NAME" != "main" ]; then
-              echo "Refusing to publish dist-tag 'latest' from non-main ref '$REF_NAME'." >&2
-              exit 1
-            fi
-            if [[ "$PKG_VER" == *-* ]]; then
-              echo "Refusing to publish prerelease version '$PKG_VER' to dist-tag 'latest'." >&2
-              exit 1
-            fi
-          else
-            if [[ "$PKG_VER" != *-* ]]; then
-              BASE="${PKG_VER%%-*}"
-              STAMP=$(date -u +%Y%m%d%H%M)
-              PRE_VER="${BASE}-ai.${STAMP}.${SHORT_SHA:0:7}"
-              npm version "$PRE_VER" --no-git-tag-version
-              echo "Stamped ai-preview prerelease version: $PRE_VER"
-            fi
-          fi
-          echo "dist_tag=$TAG" >> "$GITHUB_OUTPUT"
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run verify:paper
+      - run: npm run verify:latest
+      - run: node examples/custom-agent-loop.ts
+      - name: Check package files and history for sensitive data
+        run: python3 scripts/security_audit.py
       - name: Publish package via npm Trusted Publishing
-        run: npm publish --tag "${{ steps.meta.outputs.dist_tag }}" --provenance --access public
+        run: npm publish --provenance --access public
