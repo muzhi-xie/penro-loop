@@ -16,6 +16,7 @@ import { summaryMessage, receiptMessage } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { textBlocks } from '../src/content.ts';
+import { hostRuntimes } from '../src/runtime.ts';
 
 // Only the host-owned Cordis/DSH event boundary is dynamic. Zero runtime imports of DSH packages.
 type Host = Record<string, any>;
@@ -37,12 +38,27 @@ interface PendingEdit {
   replacement: string | null;
   insertAfter?: boolean;
   summaryNode?: Node;
+  expectedMessageIds?: string[];
+}
+
+interface PendingTelemetryDelta {
+  localCompactions: number;
+  appendCount: number;
+  foldCount: number;
+  deleteCount: number;
+  savedTokens: number;
 }
 
 interface PendingSurfaceCommit {
   callId: string;
   edits: PendingEdit[];
   receipt: string;
+  txId?: string;
+  commit?: string;
+  replaceGeneration?: number;
+  contentGeneration?: number;
+  flushFailures?: number;
+  telemetryDelta?: PendingTelemetryDelta;
 }
 
 interface PersistedTelemetry {
@@ -61,6 +77,7 @@ interface PersistedDshState {
   preset?: Preset;
   pendingCommit?: PendingSurfaceCommit;
   telemetry?: PersistedTelemetry;
+  lastNativeCheckpointSeq?: number;
 }
 
 interface SessionState {
@@ -79,12 +96,20 @@ interface SessionState {
   persistedTelemetry: PersistedTelemetry;
   seqByMessageId: Map<string, number>;
   messageIdBySeq: Map<number, string>;
+  replacedBySeq: Map<number, number>;
+  resultSeqByCall: Map<string, number>;
   pendingCommit?: PendingSurfaceCommit;
   lastNoticeSeq?: number;
   lastObservedUsageSeq: number;
+  lastHydratedCheckpointSeq: number;
+  legacyNativeCount: number;
+  unhydratedCheckpoints: Set<number>;
+  liveCountedCheckpoints: Set<number>;
   hydrated: boolean;
   hydrating?: Promise<void>;
 }
+
+class PendingResultError extends Error {}
 
 const PLUGIN_SOURCE_KIND = 'penro-loop';
 const STATE_FILE = 'dsh-state.json';
@@ -234,6 +259,8 @@ function readPersistedState(directory: string): PersistedDshState {
       preset: normalizePreset(parsed?.preset),
       pendingCommit,
       telemetry,
+      lastNativeCheckpointSeq: Number.isSafeInteger(parsed?.lastNativeCheckpointSeq)
+        ? parsed.lastNativeCheckpointSeq : undefined,
     };
   } catch {
     return { frozen: false };
@@ -252,20 +279,22 @@ function buildPersistedPayload(state: SessionState): PersistedDshState {
   const live = state.core.status();
   const base = state.persistedTelemetry;
   const telemetry: PersistedTelemetry = {
-    localCompactions: base.localCompactions + live.local_compaction_count,
-    nativeCompactions: base.nativeCompactions + live.native_compaction_count,
-    appendCount: base.appendCount + live.append_count,
-    foldCount: base.foldCount + live.fold_count,
-    deleteCount: base.deleteCount + live.delete_count,
-    savedTokens: base.savedTokens + live.savedTokens,
-    offloadCount: base.offloadCount + live.bash_ingress_offload_count,
-    offloadSavedTokens: base.offloadSavedTokens + live.bash_ingress_saved_tokens,
+    localCompactions: Math.max(0, base.localCompactions + live.local_compaction_count),
+    nativeCompactions: Math.max(0, base.nativeCompactions + live.native_compaction_count),
+    appendCount: Math.max(0, base.appendCount + live.append_count),
+    foldCount: Math.max(0, base.foldCount + live.fold_count),
+    deleteCount: Math.max(0, base.deleteCount + live.delete_count),
+    savedTokens: Math.max(0, base.savedTokens + live.savedTokens),
+    offloadCount: Math.max(0, base.offloadCount + live.bash_ingress_offload_count),
+    offloadSavedTokens: Math.max(0, base.offloadSavedTokens + live.bash_ingress_saved_tokens),
   };
   return {
     frozen: state.frozen,
     ...(state.preset ? { preset: state.preset } : {}),
     ...(state.pendingCommit ? { pendingCommit: state.pendingCommit } : {}),
     telemetry,
+    ...(state.hydrated || state.lastHydratedCheckpointSeq >= 0 || !state.legacyNativeCount
+      ? { lastNativeCheckpointSeq: state.lastHydratedCheckpointSeq } : {}),
   };
 }
 
@@ -292,12 +321,33 @@ function extractMessageFromEvent(event: Host): Host | undefined {
 }
 
 function recordEventIndex(state: SessionState, event: Host): void {
+  if (event.surfaceOp?.op === 'replace' && Array.isArray(event.sourceEventSeqs) &&
+      event.sourceEventSeqs.length === 1 && Number.isSafeInteger(event.sourceEventSeqs[0]) &&
+      Number.isSafeInteger(event.seq)) {
+    state.replacedBySeq.set(event.sourceEventSeqs[0], event.seq);
+  }
   const msg = extractMessageFromEvent(event);
   if (msg?.id !== undefined && Number.isSafeInteger(event.seq)) {
     const id = String(msg.id);
-    state.seqByMessageId.set(id, event.seq);
+    if (event.seq >= (state.seqByMessageId.get(id) ?? -1)) state.seqByMessageId.set(id, event.seq);
     state.messageIdBySeq.set(event.seq, id);
+    if (msg.role === 'tool' && msg.toolCallId !== undefined) {
+      const call = String(msg.toolCallId);
+      if (event.seq > (state.resultSeqByCall.get(call) ?? -1)) state.resultSeqByCall.set(call, event.seq);
+    }
   }
+}
+
+function resolveCurrentSeq(state: SessionState, seq: number, surfacePosBySeq: Map<number, number>): number | undefined {
+  const id = state.messageIdBySeq.get(seq);
+  for (let hops = 0; hops <= 64; hops++) {
+    if (surfacePosBySeq.has(seq)) return seq;
+    const replacement = state.replacedBySeq.get(seq);
+    // A different message ID denotes a structural replacement, not a content rewrite.
+    if (replacement === undefined || replacement <= seq || !id || state.messageIdBySeq.get(replacement) !== id) return undefined;
+    seq = replacement;
+  }
+  return undefined;
 }
 
 function inheritedEventCutoff(session: Host | undefined): number {
@@ -315,8 +365,28 @@ function hydrateFromEvents(state: SessionState, events: Host[], session?: Host, 
         state.lastObservedUsageSeq = seq;
       }
     }
+    if (event.type === 'user/message' && isDshCompactionCheckpoint(event.data) && seq >= inheritedCutoff) {
+      state.unhydratedCheckpoints.add(seq);
+    }
   }
-  if (complete) state.hydrated = true;
+  if (complete) {
+    for (const seq of [...state.unhydratedCheckpoints].sort((a, b) => a - b)) {
+      if (seq <= state.lastHydratedCheckpointSeq) continue;
+      if (state.liveCountedCheckpoints.has(seq)) {
+        state.lastHydratedCheckpointSeq = seq;
+        continue;
+      }
+      if (state.legacyNativeCount > 0) state.legacyNativeCount--;
+      // Historical checkpoints contribute telemetry without resetting the live
+      // policy baseline reconstructed from assistant usage during hydration.
+      else state.persistedTelemetry.nativeCompactions++;
+      state.lastHydratedCheckpointSeq = seq;
+    }
+    state.unhydratedCheckpoints.clear();
+    state.liveCountedCheckpoints.clear();
+    state.hydrated = true;
+    persistStateBestEffort(state);
+  }
 }
 
 function hydrateSyncFromSession(state: SessionState, session: Host): void {
@@ -345,11 +415,7 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
     if (!state.hydrating) {
       state.hydrating = Promise.resolve(session.readEvents())
         .then((events: Host[]) => {
-          if (Array.isArray(events)) {
-            hydrateFromEvents(state, events, session, true);
-          } else {
-            state.hydrated = true;
-          }
+          hydrateFromEvents(state, Array.isArray(events) ? events : [], session, true);
         })
         .catch((err) => {
           state.hydrating = undefined;
@@ -417,13 +483,12 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
   }
 
   // Only genuine human prompts (or unlabelled user messages) keep role='user' so host reminders
-  // like repeat-tool-reminder can never steal latest-user protection from the actual human request.
+  // and unmapped compaction checkpoints can never steal latest-user protection from the actual human request.
   const sourceKind = message?.source?.kind;
   const isHostInjectedUserNotice =
     message.role === 'user' &&
     !replacement &&
     !isPenroSummary(message) &&
-    !isDshCompactionCheckpoint(message) &&
     typeof sourceKind === 'string' &&
     sourceKind !== 'user';
   const role =
@@ -438,11 +503,11 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
     role,
     content,
     calls,
-    bodyContent,
-    callContents,
-    replacement,
+    ...(bodyContent !== undefined ? { bodyContent } : {}),
+    ...(callContents !== undefined ? { callContents } : {}),
+    ...(replacement !== undefined ? { replacement } : {}),
     ...(message.role === 'tool' && message.isError === true ? { isError: true } : {}),
-    resultFor: message.role === 'tool' ? String(message.toolCallId) : undefined,
+    ...(message.role === 'tool' ? { resultFor: String(message.toolCallId) } : {}),
   };
 }
 
@@ -528,14 +593,25 @@ interface SurfaceIndex {
 function buildSurfaceIndex(session: Host, state: SessionState): SurfaceIndex {
   const order: number[] = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : [];
   const posBySeq = new Map<number, number>();
+  const msgBySeq = new Map<number, Host>();
   for (let i = 0; i < order.length; i++) posBySeq.set(order[i], i);
+  // The live surface is authoritative even when a host rewrite was missed during attach.
+  if (typeof session.eventAt === 'function') {
+    for (const seq of order) {
+      const event = session.eventAt(seq);
+      if (event) {
+        recordEventIndex(state, event);
+        const msg = extractMessageFromEvent(event);
+        if (msg) msgBySeq.set(seq, msg);
+      }
+    }
+  }
 
   const msgs: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
-  const msgBySeq = new Map<number, Host>();
   const summarySeqByReplacement = new Map<string, number>();
   for (const msg of msgs) {
     const seq = state.seqByMessageId.get(String(msg.id));
-    if (!Number.isSafeInteger(seq)) continue;
+    if (seq === undefined || !posBySeq.has(seq)) continue;
     msgBySeq.set(seq!, msg);
     if (isPenroSummary(msg)) {
       summarySeqByReplacement.set(String(msg.source.replacementId), seq!);
@@ -598,6 +674,11 @@ function validateToolClosure(
       throw Error(`Cannot replace partial tool pair: result ${callId} has its call outside the selected span.`);
     }
   }
+  for (const callId of callsInside) {
+    if (callId !== activeCallId && !resultsInside.has(callId)) {
+      throw Error(`Cannot replace partial tool pair: call ${callId} has no result inside the selected span.`);
+    }
+  }
   for (let p = 0; p < index.order.length; p++) {
     if (p >= minPos && p <= maxPos) continue;
     const msg = index.msgBySeq.get(index.order[p]);
@@ -617,7 +698,7 @@ function mapSurfaceSpanForSources(
   state: SessionState,
   activeCallId?: string,
   precomputedIndex?: SurfaceIndex,
-): { startSeq: number; endSeq: number } {
+): { startSeq: number; endSeq: number; expectedMessageIds: string[] } {
   const byId = new Map(beforeNodes.map((n) => [n.id, n]));
   const index = precomputedIndex ?? buildSurfaceIndex(session, state);
 
@@ -638,16 +719,24 @@ function mapSurfaceSpanForSources(
   }
 
   validateToolClosure(index, minPos, maxPos, activeCallId);
+  const expectedMessageIds = spanMessageIds(index, minPos, maxPos);
 
   // If the range includes the executing penro_context call, its tool/result will land immediately after.
   if (activeCallId) {
     const tailMsg = index.msgBySeq.get(index.order[maxPos]);
     const callsSelf = dshBlocks(tailMsg).some((b) => b.type === 'tool-call' && String(b.id) === activeCallId);
     if (callsSelf) {
-      return { startSeq: index.order[minPos], endSeq: -1 };
+      return { startSeq: index.order[minPos], endSeq: -1, expectedMessageIds };
     }
   }
-  return { startSeq: index.order[minPos], endSeq: index.order[maxPos] };
+  return { startSeq: index.order[minPos], endSeq: index.order[maxPos], expectedMessageIds };
+}
+
+function spanMessageIds(index: SurfaceIndex, start: number, end: number): string[] {
+  return index.order.slice(start, end + 1).flatMap((seq) => {
+    const msg = index.msgBySeq.get(seq);
+    return msg && !isProtectedHostContext(msg) ? [String(msg.id)] : [];
+  });
 }
 
 function preflightRequestedChanges(
@@ -673,6 +762,73 @@ function preflightRequestedChanges(
   }
 }
 
+type SurfaceOp = [type: string, data: Host, opts: Host];
+
+function appendSurfaceBatch(session: Host, state: SessionState, ops: SurfaceOp[]): Host[] {
+  if (!ops.length) return [];
+  // Generation-bearing DSH 0.3 surfaces support atomic array append. Legacy
+  // hosts can explicitly advertise their capability, or use single appends.
+  const surface = session.surface ?? {};
+  const batch = typeof session.append === 'function' && (session.supportsBatchAppend === true ||
+    (session.supportsBatchAppend !== false && 'replaceGeneration' in surface && 'contentGeneration' in surface));
+  if (ops.length > 1 && batch) {
+    const events: Host[] = session.append(ops);
+    for (const event of events) recordEventIndex(state, event);
+    return events;
+  }
+  return ops.map(([type, data, opts]) => {
+    const event = session.append(type, data, opts);
+    recordEventIndex(state, event);
+    return event;
+  });
+}
+
+function clearPending(state: SessionState): void {
+  state.pendingCommit = undefined;
+  state.lastNoticeSeq = undefined;
+  persistStateBestEffort(state);
+}
+
+function reconcileStaleCommit(session: Host, state: SessionState, sync = true): false {
+  const pending = state.pendingCommit;
+  if (pending) {
+    hostRuntimes.get(state.core)?.discardPending(pending.callId, pending.commit);
+    const delta = pending.telemetryDelta;
+    if (delta) {
+      state.persistedTelemetry.localCompactions -= delta.localCompactions;
+      state.persistedTelemetry.appendCount -= delta.appendCount;
+      state.persistedTelemetry.foldCount -= delta.foldCount;
+      state.persistedTelemetry.deleteCount -= delta.deleteCount;
+      state.persistedTelemetry.savedTokens -= delta.savedTokens;
+    }
+  }
+  state.noticeKind = '';
+  state.lastAction = 'Reconciled stale surface commit';
+  clearPending(state);
+  if (sync) syncSessionMessages(session, state);
+  return false;
+}
+
+function callsTool(message: Host, callId: string): boolean {
+  return message.role === 'assistant' && dshBlocks(message).some((b) =>
+    b.type === 'tool-call' && String(b.id) === callId);
+}
+
+function pendingApplied(pending: PendingSurfaceCommit, index: SurfaceIndex): boolean {
+  const receipt = index.msgs.some((msg) => msg.source?.kind === PLUGIN_SOURCE_KIND &&
+    msg.source?.isReceipt === true && (msg.source.callId === pending.callId || (pending.txId
+      ? msg.source.txId === pending.txId
+      : textBlocks(msg.content) === receiptMessage(pending.receipt))));
+  if (receipt && pending.txId) return true;
+  // Legacy receipts lack transaction IDs; require the consuming call to be gone
+  // and every required summary to be present before accepting a replay.
+  const summaries = pending.edits.flatMap((edit) => edit.replacement ? [edit.replacement] : []);
+  return !index.msgs.some((msg) => callsTool(msg, pending.callId) ||
+    (msg.role === 'tool' && String(msg.toolCallId) === pending.callId)) &&
+    summaries.every((id) => index.summarySeqByReplacement.has(id)) &&
+    (receipt || summaries.length > 0);
+}
+
 /** Flush queued DSH surfaceOp replacements safely at agent/pre-step (after tool/result settles). */
 export function flushPendingSurfaceCommit(
   session: Host,
@@ -682,24 +838,69 @@ export function flushPendingSurfaceCommit(
   const pending = state.pendingCommit;
   if (!pending) return false;
 
-  const initialIndex = buildSurfaceIndex(session, state);
-  const resultMsg = initialIndex.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
+  // Replay missed replacements if the host generation advanced while detached.
+  // A content-only generation change is permitted as long as identities agree.
+  if (pending.replaceGeneration !== undefined && pending.replaceGeneration !== session.surface?.replaceGeneration &&
+      typeof session.snapshotEvents === 'function') {
+    const events = session.snapshotEvents();
+    if (Array.isArray(events)) for (const event of events) recordEventIndex(state, event);
+  }
+  const index = buildSurfaceIndex(session, state);
+  if (pendingApplied(pending, index)) {
+    clearPending(state);
+    return true;
+  }
+  const resultMsg = index.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
   const resultSeq = resultMsg ? state.seqByMessageId.get(String(resultMsg.id)) : undefined;
-
-  // Preflight every edit BEFORE mutating DSH surface or clearing pendingCommit so a stale/partial plan cannot corrupt state.
-  for (const edit of pending.edits) {
-    if (edit.insertAfter && edit.summaryNode) continue;
-    const endSeq = edit.endSeq === -1 ? resultSeq : edit.endSeq;
-    if (!Number.isSafeInteger(endSeq)) {
-      throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
+  if (pending.edits.some((edit) => !edit.insertAfter && edit.endSeq === -1) && resultSeq === undefined) {
+    const call = index.msgs.findLast((msg) => callsTool(msg, pending.callId));
+    const callSeq = call ? state.seqByMessageId.get(String(call.id)) : undefined;
+    if (call && (state.resultSeqByCall.get(pending.callId) ?? -1) < (callSeq ?? Infinity)) {
+      throw new PendingResultError(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
     }
-    const sIdx = initialIndex.posBySeq.get(edit.startSeq);
-    const eIdx = initialIndex.posBySeq.get(endSeq!);
-    if (sIdx === undefined || eIdx === undefined || eIdx < sIdx) {
-      throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
-    }
+    return reconcileStaleCommit(session, state);
   }
 
+  // Resolve every original span against one live surface before constructing any
+  // appends. Seq order is surface order; pruned results may have newer log seqs.
+  const spans = new Map<PendingEdit, { start: number; end: number }>();
+  const claimed = new Set<number>();
+  for (const edit of pending.edits) {
+    if (edit.insertAfter && edit.summaryNode) continue;
+    const startSeq = resolveCurrentSeq(state, edit.startSeq, index.posBySeq);
+    const endSeq = edit.endSeq === -1 ? resultSeq : resolveCurrentSeq(state, edit.endSeq, index.posBySeq);
+    const start = startSeq === undefined ? undefined : index.posBySeq.get(startSeq);
+    const end = endSeq === undefined ? undefined : index.posBySeq.get(endSeq);
+    if (start === undefined || end === undefined || end < start) return reconcileStaleCommit(session, state);
+    const expected = edit.expectedMessageIds;
+    if (expected?.length) {
+      const ids = spanMessageIds(index, start, end);
+      const wanted = edit.endSeq === -1 ? [...expected, String(resultMsg?.id)] : expected;
+      if (ids.length !== wanted.length || ids.some((id, i) => id !== wanted[i])) {
+        return reconcileStaleCommit(session, state);
+      }
+    }
+    try {
+      validateToolClosure(index, start, end);
+    } catch {
+      return reconcileStaleCommit(session, state);
+    }
+    for (const seq of index.order.slice(start, end + 1)) {
+      if (claimed.has(seq)) return reconcileStaleCommit(session, state);
+      claimed.add(seq);
+    }
+    spans.set(edit, { start, end });
+  }
+
+  const batchOps: SurfaceOp[] = [];
+  const receiptMsg = () => makeUserMessage(receiptMessage(pending.receipt), {
+    kind: PLUGIN_SOURCE_KIND,
+    form: 'notice',
+    summary: pending.receipt.slice(0, 120),
+    isReceipt: true,
+    callId: pending.callId,
+    ...(pending.txId ? { txId: pending.txId } : {}),
+  });
   let receiptEmitted = false;
   for (const edit of pending.edits) {
     if (edit.insertAfter && edit.summaryNode) {
@@ -707,104 +908,79 @@ export function flushPendingSurfaceCommit(
         kind: PLUGIN_SOURCE_KIND,
         replacementId: edit.summaryNode.id,
       });
-      const committed = session.append('user/message', msg, { surfaceOp: 'append' });
-      recordEventIndex(state, committed);
+      batchOps.push(['user/message', msg, { surfaceOp: 'append' }]);
       continue;
     }
 
-    const index = buildSurfaceIndex(session, state);
     const isSelfEnd = edit.endSeq === -1;
-    const endSeq = isSelfEnd ? resultSeq : edit.endSeq;
-    let startIdx = index.posBySeq.get(edit.startSeq) ?? -1;
-    const endIdx = index.posBySeq.get(endSeq!) ?? -1;
-    if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
-      throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
-    }
-
-    // Absorb immediately preceding stale Penro notices or tombstones into the self-consuming edit.
+    const span = spans.get(edit)!;
+    let startIdx = span.start;
     if (isSelfEnd) {
       while (startIdx > 0) {
-        const prevMsg = index.msgBySeq.get(index.order[startIdx - 1]);
-        if (prevMsg && (isPenroNotice(prevMsg) || isPenroDeleted(prevMsg))) {
-          startIdx -= 1;
-        } else {
-          break;
-        }
+        const seq = index.order[startIdx - 1];
+        const prevMsg = index.msgBySeq.get(seq);
+        if (claimed.has(seq) || !prevMsg || (!isPenroNotice(prevMsg) && !isPenroDeleted(prevMsg))) break;
+        claimed.add(seq);
+        startIdx--;
       }
     }
 
-    // Partition around protected host-managed anchors (system/developer updates, AGENTS.md,
-    // runtime-context, skill-catalog) so DSH never re-injects them or loses their cached prefix.
-    const spanNodes = index.order.slice(startIdx, endIdx + 1);
+    // Partition around protected host-managed anchors, preserving their surface positions.
     const segments: number[][] = [];
     let currentSeg: number[] = [];
-    for (const seq of spanNodes) {
+    for (const seq of index.order.slice(startIdx, span.end + 1)) {
       const msg = index.msgBySeq.get(seq);
       if (msg && isProtectedHostContext(msg)) {
-        if (currentSeg.length) {
-          segments.push(currentSeg);
-          currentSeg = [];
-        }
+        if (currentSeg.length) segments.push(currentSeg);
+        currentSeg = [];
       } else {
         currentSeg.push(seq);
       }
     }
     if (currentSeg.length) segments.push(currentSeg);
-    if (!segments.length) continue;
 
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       const isLastSeg = i === segments.length - 1;
-      // Preserve a tiny single-message prompt sitting ahead of protected bootstrap anchors
-      // so the entire downstream bootstrap KV prefix stays warm (PenroLoop still treats it as covered).
+      // Preserve a tiny prompt ahead of bootstrap anchors to keep their KV prefix warm.
       if (!isLastSeg && seg.length === 1) {
         const msg = index.msgBySeq.get(seg[0]);
-        const len = msg ? textBlocks(msg.content).length : 0;
-        if (len <= 2000) continue;
+        if (msg?.role === 'user' && (!msg.source?.kind || msg.source.kind === 'user') &&
+            textBlocks(msg.content).length <= 2000) continue;
       }
       const surfaceIntent = {
         surfaceOp: { op: 'replace' as const, startSeq: seg[0], endSeq: seg.at(-1)! },
         sourceEventSeqs: seg,
       };
+      let msg: Host;
       if (isLastSeg && edit.summaryNode) {
-        const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
+        msg = makeUserMessage(summaryMessage(edit.summaryNode), {
           kind: PLUGIN_SOURCE_KIND,
           replacementId: edit.summaryNode.id,
         });
-        const committed = session.append('user/message', msg, surfaceIntent);
-        recordEventIndex(state, committed);
       } else if (isLastSeg && isSelfEnd && pending.receipt) {
-        // Replace the self-consuming penro_context call+result directly with the user/message receipt.
-        // Using user/message (never developer/message) keeps agent/pre-step commits 100% valid in DSH v4 logs.
-        const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
-          kind: PLUGIN_SOURCE_KIND,
-          form: 'notice',
-          summary: pending.receipt.slice(0, 120),
-          isReceipt: true,
-        });
-        const committed = session.append('user/message', receiptMsg, surfaceIntent);
-        recordEventIndex(state, committed);
+        msg = receiptMsg();
         receiptEmitted = true;
       } else {
-        const committed = session.append('user/message', makeDeletedTombstone(), surfaceIntent);
-        recordEventIndex(state, committed);
+        msg = makeDeletedTombstone();
       }
+      batchOps.push(['user/message', msg, surfaceIntent]);
     }
   }
 
   if (pending.receipt && !receiptEmitted) {
-    const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
-      kind: PLUGIN_SOURCE_KIND,
-      form: 'notice',
-      summary: pending.receipt.slice(0, 120),
-      isReceipt: true,
-    });
-    const committed = session.append('user/message', receiptMsg, { surfaceOp: 'append' });
-    recordEventIndex(state, committed);
+    batchOps.push(['user/message', receiptMsg(), { surfaceOp: 'append' }]);
   }
-  state.pendingCommit = undefined;
-  state.lastNoticeSeq = undefined;
-  persistStateBestEffort(state);
+  try {
+    appendSurfaceBatch(session, state, batchOps);
+  } catch (err) {
+    const failures = (pending.flushFailures ?? 0) + 1;
+    if (failures >= 2) return reconcileStaleCommit(session, state);
+    pending.flushFailures = failures;
+    persistStateBestEffort(state);
+    throw err;
+  }
+  clearPending(state);
   return true;
 }
 
@@ -877,8 +1053,14 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         persistedTelemetry: persisted.telemetry ?? emptyTelemetry(),
         seqByMessageId: new Map(),
         messageIdBySeq: new Map(),
+        replacedBySeq: new Map(),
+        resultSeqByCall: new Map(),
         pendingCommit: persisted.pendingCommit,
         lastObservedUsageSeq: -1,
+        lastHydratedCheckpointSeq: persisted.lastNativeCheckpointSeq ?? -1,
+        legacyNativeCount: persisted.lastNativeCheckpointSeq === undefined ? persisted.telemetry?.nativeCompactions ?? 0 : 0,
+        unhydratedCheckpoints: new Set(),
+        liveCountedCheckpoints: new Set(),
         hydrated: false,
       };
       hydrateSyncFromSession(state, session);
@@ -892,19 +1074,19 @@ export function createDshPlugin(defaults: DshOptions = {}) {
     function mergedStatusFor(state: SessionState): Host {
       const live = state.core.status();
       const base = state.persistedTelemetry;
-      const localCompactions = base.localCompactions + live.local_compaction_count;
-      const nativeCompactions = base.nativeCompactions + live.native_compaction_count;
-      const savedTokens = base.savedTokens + live.savedTokens;
-      const offloadCount = base.offloadCount + live.bash_ingress_offload_count;
-      const offloadSavedTokens = base.offloadSavedTokens + live.bash_ingress_saved_tokens;
+      const localCompactions = Math.max(0, base.localCompactions + live.local_compaction_count);
+      const nativeCompactions = Math.max(0, base.nativeCompactions + live.native_compaction_count);
+      const savedTokens = Math.max(0, base.savedTokens + live.savedTokens);
+      const offloadCount = Math.max(0, base.offloadCount + live.bash_ingress_offload_count);
+      const offloadSavedTokens = Math.max(0, base.offloadSavedTokens + live.bash_ingress_saved_tokens);
       return {
         ...live,
         local_compaction_count: localCompactions,
         native_compaction_count: nativeCompactions,
         compaction_count: localCompactions + nativeCompactions,
-        append_count: base.appendCount + live.append_count,
-        fold_count: base.foldCount + live.fold_count,
-        delete_count: base.deleteCount + live.delete_count,
+        append_count: Math.max(0, base.appendCount + live.append_count),
+        fold_count: Math.max(0, base.foldCount + live.fold_count),
+        delete_count: Math.max(0, base.deleteCount + live.delete_count),
         savedTokens,
         logicalInput: live.input !== undefined ? live.input + savedTokens : live.logicalInput,
         bash_ingress_offload_count: offloadCount,
@@ -1013,19 +1195,67 @@ export function createDshPlugin(defaults: DshOptions = {}) {
 
       if (event.type === 'user/message' && isDshCompactionCheckpoint(event.data)) {
         const msg = event.data;
+        const seq = Number.isSafeInteger(event.seq) ? event.seq as number : -1;
         const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
-        const prefixIds = Array.isArray(event.sourceEventSeqs)
-          ? event.sourceEventSeqs
-              .map((seq: number) => state.messageIdBySeq.get(seq))
-              .filter((id: string | undefined): id is string => Boolean(id))
-          : [];
-        state.core.nativeCompacted(
-          prefixIds.length
-            ? { key, summary: textBlocks(msg.content), prefixIds }
-            : undefined,
-        );
+        const sourceSeqs: number[] = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [];
+        const prefixIds = sourceSeqs.flatMap((sourceSeq) => {
+          const source = safeRead(() => session.eventAt?.(sourceSeq));
+          const original = source && extractMessageFromEvent(source);
+          const id = state.messageIdBySeq.get(sourceSeq) ?? original?.id;
+          if (original && isPenroSummary(original) && state.core.historicalNode(original.source.replacementId)) {
+            return [String(id), ...state.core.sources(original.source.replacementId).map((m) => m.id)];
+          }
+          return id === undefined ? [] : [String(id)];
+        });
+
+        const pending = state.pendingCommit;
+        let reconciled = false;
+        if (pending) {
+          const index = buildSurfaceIndex(session, state);
+          if (pendingApplied(pending, index)) clearPending(state);
+          else {
+            const shadowed = new Set([...prefixIds, ...sourceSeqs.map((sourceSeq) => state.messageIdBySeq.get(sourceSeq))]);
+            const liveIds = new Set([...index.msgBySeq.values()].map((m) => String(m.id)));
+            const touchesPending = pending.edits.some((edit) => {
+              if (edit.insertAfter) return false;
+              if (sourceSeqs.includes(edit.startSeq) || sourceSeqs.includes(edit.endSeq)) return true;
+              if (edit.expectedMessageIds?.length) {
+                return edit.expectedMessageIds.some((id) => shadowed.has(id) || !liveIds.has(id));
+              }
+              return state.hydrated && (resolveCurrentSeq(state, edit.startSeq, index.posBySeq) === undefined ||
+                (edit.endSeq !== -1 && resolveCurrentSeq(state, edit.endSeq, index.posBySeq) === undefined));
+            });
+            const shadowedResult = sourceSeqs.some((sourceSeq) => {
+              const source = safeRead(() => session.eventAt?.(sourceSeq));
+              const original = source && extractMessageFromEvent(source);
+              return original?.role === 'tool' && String(original.toolCallId) === pending.callId;
+            });
+            if (touchesPending || shadowedResult) {
+              reconcileStaleCommit(session, state, false);
+              reconciled = true;
+            }
+          }
+        }
+        if (seq >= inheritedEventCutoff(session) && seq > state.lastHydratedCheckpointSeq &&
+            !state.liveCountedCheckpoints.has(seq)) {
+          try {
+            state.core.nativeCompacted(prefixIds.length ? { key, summary: textBlocks(msg.content), prefixIds } : undefined);
+          } catch {
+            // Host boundaries can cut a previously observed tool block.
+            state.core.nativeCompacted();
+          }
+          if (state.hydrated) {
+            state.lastHydratedCheckpointSeq = seq;
+          } else {
+            // Live checkpoint arrived before async log replay finished: record it so
+            // hydrateFromEvents advances the watermark without double-counting it.
+            state.liveCountedCheckpoints.add(seq);
+            state.unhydratedCheckpoints.add(seq);
+          }
+        }
+        syncSessionMessages(session, state);
         state.noticeKind = '';
-        state.lastAction = 'Native compaction';
+        if (!reconciled) state.lastAction = 'Native compaction';
         persistStateBestEffort(state);
       }
     });
@@ -1045,9 +1275,11 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       if (state.pendingCommit) {
         try {
           flushed = flushPendingSurfaceCommit(session, state, { turn, step });
-        } catch {
-          // Preserve pendingCommit if the surface was concurrently modified instead of crashing the turn.
+        } catch (err) {
+          // Transient wait for tool/result or first atomic append retry; repeated
+          // append rejections self-reconcile inside flushPendingSurfaceCommit.
           flushed = false;
+          if (!(err instanceof PendingResultError)) state.noticeKind = '';
         }
       }
 
@@ -1093,7 +1325,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         ...decision,
         messages: [...incoming, noticeMsg],
       };
-    });
+    }, { prepend: true });
 
     if (baseOptions.offload !== false) {
       ctx.on?.('tools/post-execute', async (exec: Host, result: Host, next: () => Promise<Host>) => {
@@ -1191,7 +1423,9 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         // Preflight DSH surface spans & tool-pair closure BEFORE committing to Penro disk storage.
         preflightRequestedChanges(input.changes, before, session, state, callId);
 
+        const beforeStats = state.core.status();
         const result = state.core.replace(input.changes, callId);
+        const afterStats = state.core.status();
         updateNodeCounts(state, result.messages);
         const afterById = new Map(result.messages.map((n) => [n.id, n]));
         const surfaceIndex = buildSurfaceIndex(session, state);
@@ -1202,8 +1436,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           }
           const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
           return {
-            startSeq: span.startSeq,
-            endSeq: span.endSeq,
+            ...span,
             replacement: edit.replacement,
             summaryNode,
           };
@@ -1213,6 +1446,17 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           callId,
           edits: mappedEdits,
           receipt: result.receipt,
+          txId: randomUUID(),
+          commit: result.commit,
+          replaceGeneration: session.surface?.replaceGeneration,
+          contentGeneration: session.surface?.contentGeneration,
+          telemetryDelta: {
+            localCompactions: Math.max(0, afterStats.local_compaction_count - beforeStats.local_compaction_count),
+            appendCount: Math.max(0, afterStats.append_count - beforeStats.append_count),
+            foldCount: Math.max(0, afterStats.fold_count - beforeStats.fold_count),
+            deleteCount: Math.max(0, afterStats.delete_count - beforeStats.delete_count),
+            savedTokens: Math.max(0, afterStats.compactionSavedTokens - beforeStats.compactionSavedTokens),
+          },
         };
         state.noticeKind = '';
         state.lastAction = result.receipt.replace(/\s+/g, ' ').slice(0, 48);
