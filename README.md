@@ -16,11 +16,24 @@ Penro Loop requires two host capabilities to deliver its verified economics and 
 | Tier, host class & representative hosts | Status | How to use | Requirements & trade-offs | How to exit |
 | --- | --- | --- | --- | --- |
 | **Tier 1 · Native extension (Pi)**<br>Open-hook coding harness (`pi-coding-agent`) | **Available** | `pi install git:github.com/muzhi-xie/penro-loop` and run `/reload`. | Private local archive per session; zero proxy overhead, full KV-cache alignment, and exact provider `usage`. | Disable or uninstall at any time—Pi keeps its append-only log and disk archives remain plain readable files. Mid-session **freeze mode** (keep existing summaries, pass new turns through untouched) is **in progress**. |
+| **Tier 1 · Native extension (Oh My Pi)** | **Available in this fork** | `omp plugin install github:xiongyang/penro-loop` and restart OMP. | Per-request projection, local archives and per-response usage. OMP retains control of native compaction. | `omp plugin uninstall penro-loop` and restart. OMP keeps its transcript; Penro archives remain on disk. |
 | **Tier 1 · Native extension (DeepSeek Harness)**<br>Open-hook Cordis harness (`@deepseek-ai/dsh` `>=0.3.0-rc.4`) | **Available (beta)** | `dsh plugin add penro-loop` (or add `https://github.com/muzhi-xie/penro-loop` in DSH Web UI **Plugins → Discover**). | Native Cordis bundle (`penro-loop`) using DSH’s own `surfaceOp` replacement log, `agent/pre-step`, `tools/post-execute`, `/penro` commands, and live Web UI footer status bar; zero proxy overhead and zero runtime host dependencies. | **Native freeze & uninstall**: run `/penro freeze` (or click **Freeze** in the Web UI bar) to keep existing summaries active while passing new turns through untouched, or `dsh plugin remove penro-loop` at any time—existing DSH surface summaries stay valid and raw logs remain append-only. |
 | **Tier 1 · Native extension (other open-hook hosts)**<br>Hosts with native pre-request message & usage hooks (e.g. OpenCode) | **In progress** | Native adapters built on `penro-loop/spi` (no proxy needed). | Uses each host’s native lifecycle hooks with zero protocol translation overhead. | Native disable/uninstall returns to host append-only logs; mid-session **freeze mode** planned alongside each adapter. |
 | **Tier 1 · Custom agent / SPI**<br>Any custom agent loop or SDK via `penro-loop/spi` | **Available** | Call `sync()` / `renderMessages()` before each provider request and `recordUsage()` after each response. | Host maintains stable message IDs, ordered history, and per-response `usage` reporting. | **Native freeze supported**: stop emitting notices and `replace` calls while keeping existing rendered summaries; remove SPI calls to return to raw history. |
 | **Tier 2 · Local API proxy + MCP**<br>External-API hosts accepting a custom `base_url` and MCP tools (e.g. Claude Code, Codex API / custom provider) | **In progress** | Point the host’s custom API `base_url` to the local Penro proxy paired with its MCP server. | Requires API key / BYOK / custom `base_url` (never intercepts closed OAuth subscription routes or mutates host databases); disable or raise host auto-compaction to avoid double compaction; Responses API runs in stateless `input[]` mode. | **Freeze pass-through (`freeze`, planned)**: keep existing fold mappings active (preventing full-history bounce-back) while passing all new turns through untouched; restore default `base_url` once the session finishes. |
 | **Tier 3 · Append-only Skill / Plugin hosts**<br>Closed subscription routes whose Skill / MCP / Hook APIs cannot rewrite prior `messages[]` (e.g. Codex ChatGPT OAuth, Antigravity default quota) | **Not supported** | — | Host extension APIs are **append-only** and default subscription routes do not expose a user-controlled API endpoint. Full support awaits a host-level pre-request projection hook. | N/A |
+
+## Use with Oh My Pi (OMP)
+
+```sh
+omp plugin install github:xiongyang/penro-loop
+```
+
+Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/penro panel off` to hide it, or `/penro preset experimental` to change the policy. The adapter targets OMP 19.8.11. For local development, run `npm ci` in the checkout and `omp plugin link .` instead of installing from GitHub.
+
+The model uses `penro_context` to find completed groups and calls `replace` **alone** to condense them. The next request carries a summary and receipt instead of the old messages. OMP keeps the original conversation; its own compaction can still run. Avoid enabling a second history-rewriting extension in the same session.
+
+Penro writes a separate archive under the active OMP agent directory (normally `~/.omp/agent/.penro/<session-id>/`), even when OMP transcript persistence is off. It can contain sensitive prompts and tool results. Read the indexed lines in `history.txt` to recover evidence. Uninstalling does not erase these files.
 
 ## Use with Pi
 
