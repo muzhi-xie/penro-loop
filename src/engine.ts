@@ -46,6 +46,9 @@ function toPolicyNodes(nodes: readonly Node[]): PolicyNode[] {
   return out;
 }
 
+// Internal adapter access only; keep the public host contract unchanged.
+export const learning = new WeakMap<object, Pick<UnifiedExpectedValueEngine, 'snapshot' | 'restore'>>();
+
 export class UnifiedExpectedValueEngine {
   private readonly options: EngineOptions;
   private settings: ReturnType<typeof policySettings>;
@@ -99,7 +102,17 @@ export class UnifiedExpectedValueEngine {
     this.seenNodeIds.clear();
     this.workingStepCounter = this.reuseStepCounter = 0;
     this.lastOutputTokens = undefined;
-    // Existing completed calls predate the switch. Do not learn them a second time.
+    this.markExistingNodes();
+  }
+  snapshot() {
+    return { preset: this.preset, estimates: this.ensurePolicy().snapshot() };
+  }
+  restore(value: unknown) {
+    const saved = value as ReturnType<UnifiedExpectedValueEngine['snapshot']>;
+    if (saved?.preset === this.preset && this.ensurePolicy().restore(saved.estimates)) this.markExistingNodes();
+  }
+  private markExistingNodes() {
+    // Completed calls predate the switch or warm start. Do not learn them a second time.
     for (const node of this.nodesProvider?.() ?? [])
       if (node.complete && node.id.startsWith('r')) this.seenNodeIds.add(node.id);
   }

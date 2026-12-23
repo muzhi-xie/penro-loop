@@ -9,7 +9,7 @@ import { refreshOrganization, currentRows } from './readable.ts';
 import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
-import { UnifiedExpectedValueEngine } from './engine.ts';
+import { learning, UnifiedExpectedValueEngine } from './engine.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
@@ -92,6 +92,7 @@ export class PenroLoop {
       ...settings,
     });
     this.engine.setActiveNodesProvider(() => this.view());
+    learning.set(this, this.engine);
   }
   get preset() { return this.engine.preset; }
   setPreset(preset: PresetInput) {

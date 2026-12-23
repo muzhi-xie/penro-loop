@@ -260,6 +260,8 @@ export class PolicyController {
     this.est = new SessionEstimators(this.settings.preset);
   }
 
+  snapshot() { return this.est.snapshot(); }
+  restore(value: unknown) { return this.est.restore(value); }
   getCarrySteps() { return this.est.getCarrySteps(); }
   registerOffload() { return this.est.registerOffload(); }
   registerReread(registeredAt?: number) { this.est.registerReread(registeredAt); }

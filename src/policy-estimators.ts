@@ -108,6 +108,33 @@ export class SessionEstimators {
     this.experimental = resolved === 'experimental';
   }
 
+  // Warm-start estimates only: no current turn, pending trials, or previous input baseline.
+  snapshot() {
+    const { tau, baseTau, deltas, offloadAlpha, offloadBeta, ewmaCompactOut, ewmaSummaryRatio,
+      ewmaFoldRatio, mixedRatio, carrySteps, doneCompactions, archiveMisses } = this;
+    return { tau, baseTau, deltas: [...deltas], offloadAlpha, offloadBeta, ewmaCompactOut,
+      ewmaSummaryRatio, ewmaFoldRatio, mixedRatio, carrySteps, doneCompactions, archiveMisses };
+  }
+
+  restore(value: unknown) {
+    const s = value as ReturnType<SessionEstimators['snapshot']>;
+    const p = POLICY_PRIORS;
+    const within = (n: number, min: number, max = Number.MAX_SAFE_INTEGER) =>
+      Number.isFinite(n) && n >= min && n <= max;
+    if (this.paper || !s || !within(s.tau, p.TAU_MIN, p.TAU_MAX) || !within(s.baseTau, p.TAU_MIN, p.TAU_MAX) ||
+        !Array.isArray(s.deltas) || !within(s.deltas.length, 1, p.DELTA_WINDOW_LEN) ||
+        !s.deltas.every(n => within(n, 1)) || !within(s.offloadAlpha, 0) || !within(s.offloadBeta, 0) ||
+        !within(s.offloadAlpha + s.offloadBeta, 1, p.OFFLOAD_MAX_EFFECTIVE_N + 1e-9) ||
+        !within(s.ewmaCompactOut, p.COMPACT_OUT_MIN, p.COMPACT_OUT_MAX) ||
+        !within(s.ewmaSummaryRatio, p.SUMMARY_RATIO_MIN, p.SUMMARY_RATIO_MAX) ||
+        !within(s.ewmaFoldRatio, p.FOLD_RATIO_MIN, 2) || !within(s.mixedRatio, 0, 2) ||
+        !within(s.carrySteps, 1, 128) || !within(s.doneCompactions, 0) || !within(s.archiveMisses, 0)) return false;
+    const keys = Object.keys(this.snapshot()) as (keyof typeof s)[];
+    for (const key of keys) if (key !== 'deltas') this[key] = s[key];
+    this.deltas = [...s.deltas];
+    return true;
+  }
+
   getCarrySteps() {
     return Math.round(this.experimental ? this.carrySteps : this.tau);
   }

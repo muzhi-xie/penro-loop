@@ -46,6 +46,24 @@ Use `/penro status` to inspect the active preset, usage and compactions. When a 
 
 Switch with `/penro preset paper-v1`, `/penro preset latest`, or `/penro preset experimental`. Switching resets learned policy estimates and retains the active history and usage totals. For startup, an explicit `preset` takes precedence over `PENRO_PRESET`. Both accept `latest`, `vnext` (alias of `latest`), `paper-v1`, or `experimental`. To install the frozen paper release directly, use `pi install git:github.com/muzhi-xie/penro-loop@v1.0-paper`.
 
+Use `/penro settings` or click Penro in Starline. **Preset** switches the active policy just like
+`/penro preset`. Under **Footer**, **Show preset** only controls whether its name appears.
+Choose individual fields and separator spacing. Missing peak and cache data show as — in custom layouts.
+Footer changes apply immediately and persist in `penro-loop.json` in the Pi agent directory.
+Penro and active notices stay visible. The detailed panel is independent. **Restore footer defaults**
+returns to the original layout. The menu uses Starline when available or Pi's native selector.
+
+**Session learning** in `/penro settings` controls what happens on resume or `/reload`:
+
+- **relearn** (default): start with fresh estimates. Useful after a model or workload change,
+  when earlier reuse and compression patterns may no longer predict future work.
+- **remember**: warm-start the same session and preset from local estimates of reuse,
+  offload rereads, growth, compaction costs and ratios. Useful when resuming a long-running task.
+  Enabling it saves current estimates. Disabling it clears this session's snapshot, not live estimates.
+
+The choice persists across Pi sessions. Switching presets still resets learning; `paper-v1` always
+starts cold. A warm start does not restore in-flight work, pending reads, usage or controller latches.
+
 ## Use with DeepSeek Harness (`dsh`)
 
 Penro Loop ships a native [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`@deepseek-ai/dsh >=0.3.0-rc.4`) Cordis bundle (`cordis.patch.yml` + `penro-loop` + `penro-loop/client`) with zero host runtime dependencies:
