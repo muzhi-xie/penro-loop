@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, openSync, closeSync, readSync } from 'node:fs';
+import { existsSync, openSync, closeSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -201,6 +201,74 @@ function observe(core: PenroLoop, m: Host) {
 function tokens(n: number) {
   return n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + 'K';
 }
+const DEFAULT_PI_RESERVE_TOKENS = 16384;
+
+function readJsonObject(path: string): Record<string, any> | undefined {
+  if (!existsSync(path)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function finiteNonNegative(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Align Penro Loop's usable window with Pi's compaction reserveTokens (including
+ * per-model `compaction.modelOverrides`) so Penro Loop acts before host compaction.
+ */
+export function resolvePiReserveTokens(
+  window: number,
+  options: PiOptions,
+  pi: Host,
+  ctx: Host,
+  agentDir: string,
+  model = ctx.model,
+): number {
+  const defaultReserve = Math.min(DEFAULT_PI_RESERVE_TOKENS, Math.floor(window / 2));
+  if (options.reserveTokens !== undefined) {
+    return Math.min(Math.max(0, options.reserveTokens), Math.max(0, window - 1));
+  }
+  let compaction: Host | undefined;
+  try {
+    compaction = pi.getSettings?.()?.compaction;
+  } catch {
+    compaction = undefined;
+  }
+  if (!compaction) {
+    const globalSettings = readJsonObject(join(agentDir, 'settings.json'));
+    const projectSettings = ctx.cwd ? readJsonObject(join(ctx.cwd, '.pi', 'settings.json')) : undefined;
+    const globalCompaction = globalSettings?.compaction;
+    const projectCompaction = projectSettings?.compaction;
+    if (globalCompaction || projectCompaction) {
+      compaction = {
+        ...(globalCompaction && typeof globalCompaction === 'object' ? globalCompaction : {}),
+        ...(projectCompaction && typeof projectCompaction === 'object' ? projectCompaction : {}),
+        modelOverrides: {
+          ...(globalCompaction?.modelOverrides && typeof globalCompaction.modelOverrides === 'object'
+            ? globalCompaction.modelOverrides
+            : {}),
+          ...(projectCompaction?.modelOverrides && typeof projectCompaction.modelOverrides === 'object'
+            ? projectCompaction.modelOverrides
+            : {}),
+        },
+      };
+    }
+  }
+  if (!compaction || compaction.enabled === false) return defaultReserve;
+  const modelKey = model?.provider && model?.id ? `${model.provider}/${model.id}` : undefined;
+  const override = modelKey ? finiteNonNegative(compaction.modelOverrides?.[modelKey]?.reserveTokens) : undefined;
+  const ordinary = finiteNonNegative(compaction.reserveTokens);
+  const configured = override ?? ordinary;
+  if (configured === undefined) return defaultReserve;
+  const maxReserve = Math.max(0, window - Math.min(1024, Math.floor(window / 2)));
+  return Math.min(configured, maxReserve);
+}
+
 export function createPiExtension(options: PiOptions = {}) {
   return (pi: Host) => {
     const fallback = randomUUID();
@@ -247,24 +315,30 @@ export function createPiExtension(options: PiOptions = {}) {
           (action ? ' · ' + action : ''),
       ]);
     }
+    function modelSettingsFor(ctx: Host, model = ctx.model) {
+      const window = model?.contextWindow ?? 128000;
+      const agentDir = options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
+      const reserve = resolvePiReserveTokens(window, options, pi, ctx, agentDir, model);
+      return {
+        agentDir,
+        settings: {
+          model: model?.id ?? options.model,
+          cost: model?.cost ?? options.cost,
+          usableWindow: options.usableWindow ?? Math.max(1, window - reserve),
+        },
+      };
+    }
     function coreFor(ctx: Host, start?: Host) {
       const session =
         ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
-      const window = ctx.model?.contextWindow ?? 128000;
+      const { agentDir, settings } = modelSettingsFor(ctx);
       const dirFor = (id: string) =>
         sessionDirectory(
-          options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'),
+          agentDir,
           id,
           options.storageRoot,
         );
       const directory = dirFor(session);
-      const settings = {
-        model: ctx.model?.id ?? options.model,
-        cost: ctx.model?.cost ?? options.cost,
-        usableWindow:
-          options.usableWindow ??
-          window - (options.reserveTokens ?? Math.min(16000, Math.floor(window / 2))),
-      };
       if (!active || identity !== directory) {
         const workspace = ctx.cwd ?? process.cwd();
         if (
@@ -307,7 +381,11 @@ export function createPiExtension(options: PiOptions = {}) {
     });
     on('model_select', (event, ctx) => {
       // A model selection can precede session_start, which owns fork initialization.
-      if (active) refresh(ctx, active, event.model?.contextWindow);
+      if (active) {
+        const selected = event.model ?? ctx.model;
+        if (selected) active.updateModel(modelSettingsFor(ctx, selected).settings);
+        refresh(ctx, active, selected?.contextWindow);
+      }
     });
     on('session_shutdown', (_, ctx) => {
       panel = false;

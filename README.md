@@ -32,6 +32,8 @@ Restart Pi or run `/reload`. In Pi TUI and Pi Web, the live footer shows the pre
 
 Use `/penro status` to inspect the active preset, usage and compactions. When a notice appears, the agent can find completed groups and replace them with a summary using `penro_context`. Follow a summary’s directory to check original evidence.
 
+**Context window & reserve alignment:** The Pi adapter automatically reads Pi’s `compaction.reserveTokens` (including per-model `compaction.modelOverrides`, defaulting to Pi’s `16,384` reserve) so Penro Loop’s usable budget stays aligned ahead of host native compaction. While the paper benchmarks evaluated `128K`, `272K`, and `1M` windows, real-world sessions can tune `contextWindow` to match the model and project size—larger coding workspaces often find **`400K`–`500K`** a practical sweet spot.
+
 | Behavior | `latest` (default) | `paper-v1` (frozen) | `experimental` (opt-in) |
 | --- | --- | --- | --- |
 | Archive and offload access | Recognized reads and searches, excluding reported failures and non-read commands | Original path-substring heuristic | Same as `latest` |

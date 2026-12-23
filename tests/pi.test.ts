@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPiExtension, deferStaleThreshold, phantomLengthThreshold } from '../integrations/pi.ts';
+import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -350,7 +350,7 @@ test('Pi refreshes model, prices and capacity while keeping learned session stat
   assert.deepEqual(policy['cfg'].rates, [1.25, 0.125, 10]);
   ctx.model.contextWindow = 300000;
   hooks.session_start({}, ctx);
-  assert.equal(policy['cfg'].usableWindow, 284000);
+  assert.equal(policy['cfg'].usableWindow, 283616);
   ctx.model.cost = { input: 4, cacheRead: 1, output: 9, cacheWrite: 6 };
   hooks.session_start({}, ctx);
   assert.deepEqual(policy['cfg'].rates, [4, 1, 9]);
@@ -441,3 +441,115 @@ for (const preset of ['latest', 'paper-v1'] as const)
     assert.deepEqual(invoke('bash', { command: 'echo ok && cat ' + saved.file }), paper ? [2, 1] : [0, 1]);
     assert.deepEqual(invoke('grep', { path: history, pattern: 'fact' }), paper ? [3, 1] : [1, 1]);
   });
+
+test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOverrides, and disk fallback)', async (t) => {
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const o = session(t);
+  const agentDir = join(o.workspace, 'pi-agent');
+  const cwd = join(o.workspace, 'project');
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(join(cwd, '.pi'), { recursive: true });
+
+  // 1. pi.getSettings() precedence: modelOverrides > ordinary > 16384 default
+  const piWithSettings = {
+    getSettings: () => ({
+      compaction: {
+        enabled: true,
+        reserveTokens: 36768,
+        modelOverrides: {
+          'deepseek/deepseek-chat': { reserveTokens: 48000 },
+        },
+      },
+    }),
+  };
+  assert.equal(
+    resolvePiReserveTokens(400000, {}, piWithSettings, { cwd }, agentDir, { provider: 'openai', id: 'gpt-6' }),
+    36768,
+  );
+  assert.equal(
+    resolvePiReserveTokens(400000, {}, piWithSettings, { cwd }, agentDir, { provider: 'deepseek', id: 'deepseek-chat' }),
+    48000,
+  );
+  // Explicit options.reserveTokens overrides Pi settings
+  assert.equal(
+    resolvePiReserveTokens(400000, { reserveTokens: 20000 }, piWithSettings, { cwd }, agentDir, {
+      provider: 'deepseek',
+      id: 'deepseek-chat',
+    }),
+    20000,
+  );
+  // Disabled native compaction falls back to default 16384 reserve
+  assert.equal(
+    resolvePiReserveTokens(
+      400000,
+      {},
+      { getSettings: () => ({ compaction: { enabled: false, reserveTokens: 90000 } }) },
+      { cwd },
+      agentDir,
+    ),
+    16384,
+  );
+  // Huge reserveTokens is clamped so usableWindow stays positive
+  assert.equal(
+    resolvePiReserveTokens(
+      128000,
+      {},
+      { getSettings: () => ({ compaction: { enabled: true, reserveTokens: 500000 } }) },
+      { cwd },
+      agentDir,
+    ),
+    126976,
+  );
+
+  // 2. Older Pi without getSettings(): reads global + project settings.json (project overrides global)
+  writeFileSync(
+    join(agentDir, 'settings.json'),
+    JSON.stringify({
+      compaction: {
+        enabled: true,
+        reserveTokens: 36768,
+        modelOverrides: { 'deepseek/v4': { reserveTokens: 42000 } },
+      },
+    }),
+  );
+  writeFileSync(
+    join(cwd, '.pi', 'settings.json'),
+    JSON.stringify({
+      compaction: {
+        modelOverrides: { 'deepseek/v4': { reserveTokens: 55000 } },
+      },
+    }),
+  );
+  assert.equal(resolvePiReserveTokens(400000, {}, {}, { cwd }, agentDir, { provider: 'openai', id: 'other' }), 36768);
+  assert.equal(resolvePiReserveTokens(400000, {}, {}, { cwd }, agentDir, { provider: 'deepseek', id: 'v4' }), 55000);
+
+  // Malformed JSON falls back safely without throwing
+  writeFileSync(join(agentDir, 'settings.json'), '{bad json');
+  writeFileSync(join(cwd, '.pi', 'settings.json'), '{also bad');
+  assert.equal(resolvePiReserveTokens(400000, {}, {}, { cwd }, agentDir), 16384);
+
+  // 3. End-to-end: on a 400K window with Pi reserveTokens=36768 (threshold 363,232),
+  // Penro raises an urgent notice BEFORE reaching Pi's 363,232 native compaction threshold.
+  const hooks: Record<string, Function> = {};
+  const messages: any[] = [
+    { role: 'user', content: 'old work' },
+    { role: 'assistant', content: 'x'.repeat(20000), usage: { input: 360000, output: 100 } },
+    { role: 'user', content: 'next task' },
+  ];
+  const ctx = {
+    cwd,
+    model: { provider: 'deepseek', id: 'deepseek-chat', contextWindow: 400000 },
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+  };
+  createPiExtension({ agentDir, tokenEstimator: (s) => s.length })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    getSettings: () => ({ compaction: { enabled: true, reserveTokens: 36768 } }),
+    registerTool() {},
+    registerCommand() {},
+  });
+  hooks.session_start({}, ctx);
+  hooks.turn_end({ message: messages[1] }, ctx);
+  const out = hooks.context({ messages }, ctx).messages;
+  assert.match(out.at(-1).content, /Context space is low/i);
+});

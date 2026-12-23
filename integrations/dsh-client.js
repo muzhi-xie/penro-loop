@@ -78,6 +78,7 @@ window.__ModuleLoader__.load({
       const panelRef = useRef(null);
       const sessionRef = useRef(sessionId);
       const reqGenRef = useRef(0);
+      const actionGenRef = useRef(0);
       const pollAbortRef = useRef(null);
       const inFlightPollRef = useRef(false);
 
@@ -85,6 +86,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         sessionRef.current = sessionId;
         reqGenRef.current += 1;
+        actionGenRef.current += 1;
         if (pollAbortRef.current) {
           pollAbortRef.current.abort();
           pollAbortRef.current = null;
@@ -92,6 +94,7 @@ window.__ModuleLoader__.load({
         inFlightPollRef.current = false;
         setData(null);
         setOpen(false);
+        setBusy(false);
         setActionError('');
       }, [sessionId]);
 
@@ -207,6 +210,7 @@ window.__ModuleLoader__.load({
           const targetSession = sessionId;
           // Invalidate and cancel any in-flight GET poll so an older snapshot can never undo this action.
           const gen = ++reqGenRef.current;
+          const actionGen = ++actionGenRef.current;
           if (pollAbortRef.current) {
             pollAbortRef.current.abort();
             pollAbortRef.current = null;
@@ -233,7 +237,7 @@ window.__ModuleLoader__.load({
               setActionError('Network error while updating Penro Loop');
             }
           } finally {
-            if (sessionRef.current === targetSession) setBusy(false);
+            if (sessionRef.current === targetSession && actionGenRef.current === actionGen) setBusy(false);
           }
         },
         [sessionId, busy],

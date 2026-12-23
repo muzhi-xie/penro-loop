@@ -974,3 +974,10 @@ test('DSH isolation, reload disposers, owner auth, watermarked hydration, and ur
   const dec2 = await runPreStep(urgentAgent, [], 3, 2);
   assert.equal(dec2.messages.length, 0, 'back-to-back tail notice must not stack');
 });
+
+test('DSH client script resets busy and guards stale actions across session switches', () => {
+  const source = readFileSync(join(process.cwd(), 'integrations', 'dsh-client.js'), 'utf8');
+  assert.match(source, /const actionGenRef = useRef\(0\)/);
+  assert.match(source, /actionGenRef\.current \+= 1;[\s\S]*setBusy\(false\);/);
+  assert.match(source, /sessionRef\.current === targetSession && actionGenRef\.current === actionGen\) setBusy\(false\)/);
+});
