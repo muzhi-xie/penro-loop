@@ -17,11 +17,22 @@ import {
 import { Storage } from './storage.ts';
 import { readPoint, retainedState, type HistoryPoint } from './history.ts';
 
+// Host adapters can reconcile an unapplied edit without extending the public SPI.
+export const hostRuntimes = new WeakMap<object, Runtime>();
+
 export interface Change {
   start_id: string;
   end_id: string;
   replacement_file?: string | null;
   replacement_markdown?: string;
+}
+
+function groupIdentity(messages: Message[]): string {
+  return JSON.stringify(messages.map((m) => [
+    messageIdentity(m), m.role, m.calls, m.resultFor, m.isError, m.part, m.replacement,
+    m.resultErrors && Object.entries(m.resultErrors).sort(),
+    m.resultContents && Object.keys(m.resultContents).sort(),
+  ]));
 }
 
 export class Runtime {
@@ -64,7 +75,7 @@ export class Runtime {
         .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
     );
     this.state.edits
-      .filter((edit) => edit.replacement === null)
+      .filter((edit) => !edit.insertAfter)
       .forEach((edit) => {
         edit.sources.forEach((id) =>
           sourceMessages(this.state, id).forEach((message) => hidden.add(messageIdentity(message))),
@@ -75,6 +86,15 @@ export class Runtime {
         .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
         .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
     );
+    const previousBase = new Set(this.state.base);
+    const revisions = new Map<string, Node[]>();
+    for (const node of Object.values(this.state.nodes)) {
+      if (!node.complete || !node.messages || node.messages.some((m) => hidden.has(messageIdentity(m)))) continue;
+      const key = groupIdentity(node.messages);
+      const candidates = revisions.get(key) ?? [];
+      candidates.push(node);
+      revisions.set(key, candidates);
+    }
     const base: string[] = [];
     const added: Node[] = [];
     const covered = new Set(
@@ -93,7 +113,11 @@ export class Runtime {
       const key = JSON.stringify(group);
       let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
       if (!id) {
-        const prefix = this.state.base
+        const candidates = revisions.get(groupIdentity(group)) ?? [];
+        const live = candidates.filter((node) => previousBase.has(node.id));
+        const matching = live.length ? live : candidates;
+        const revision = matching.length === 1 ? matching[0] : undefined;
+        const existing = revision ?? this.state.base
           .map((key) => this.state.nodes[key])
           .find(
             (node) =>
@@ -102,8 +126,8 @@ export class Runtime {
               node.messages.length < group.length &&
               node.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i])),
           );
-        if (prefix) {
-          id = prefix.id;
+        if (existing) {
+          id = existing.id;
           this.state.nodes[id] = {
             id,
             messages: structuredClone(group),
@@ -327,6 +351,28 @@ export class Runtime {
       throw error;
     }
     this.state = saved;
+  }
+
+  /** Remove an unapplied hosted transaction while retaining its archived facts and allocated IDs. */
+  discardPending(callId: string, commit?: string): void {
+    if (!this.state.receipts?.[callId]) return;
+    const versions = this.storage.versions();
+    const position = commit ? versions.indexOf(commit) : versions.findIndex((id) =>
+      this.storage.readVersion(id).receipts?.[callId] !== undefined,
+    );
+    if (position < 0) return;
+    const saved = this.storage.readVersion(versions[position]);
+    const previous = position > 0 ? this.storage.readVersion(versions[position - 1]) : undefined;
+    const priorOrders = new Set(previous?.edits.map((edit) => edit.order));
+    const discarded = new Set(saved.edits.filter((edit) => !priorOrders.has(edit.order)).map((edit) => edit.order));
+    const receipts = { ...this.state.receipts };
+    delete receipts[callId];
+    const candidate = {
+      ...this.state,
+      edits: this.state.edits.filter((edit) => !discarded.has(edit.order)),
+      receipts,
+    };
+    this.adopt(this.storage.commit(candidate, [], 'Reconcile unapplied host edit'));
   }
 
   get receipts(): Readonly<Record<string, string>> {

@@ -113,3 +113,60 @@ test('a later rewritten correction cannot follow its anchor into a prefix fork',
   assert.deepEqual(child.view().map(n => n.id), [summary.id, anchor.id]);
   assert.doesNotMatch(readFileSync(join(opts.directory, 'history.jsonl'), 'utf8'), /private-/);
 });
+
+test('raw content revisions preserve group identity and the first complete readable evidence', (t) => {
+  const o = session(t);
+  const options = { ...o, tokenEstimator: (text: string) => text.length };
+  const loop = new PenroLoop(options);
+  const raw: Message[] = [
+    { id: 'call', role: 'assistant', content: 'lookup evidence', calls: ['call_a'] },
+    { id: 'result', role: 'toolResult', resultFor: 'call_a', content: 'Original evidence\n' + 'detail\n'.repeat(80) },
+  ];
+  const [original] = loop.sync(raw);
+  const tokens = loop.find(['lookup evidence'])[0].tokens;
+  const path = join(o.directory, 'history.txt');
+  const evidence = readFileSync(path, 'utf8');
+  const revised = [raw[0], { ...raw[1], content: 'Pruned evidence' }];
+  const [current] = loop.sync(revised);
+  assert.equal(current.id, original.id);
+  assert.deepEqual(current.messages, revised);
+  assert.ok(loop.find(['lookup evidence'])[0].tokens < tokens);
+  assert.deepEqual(loop.find(['Original evidence']), []);
+  assert.equal(readFileSync(path, 'utf8'), evidence);
+
+  const reopened = new PenroLoop(options);
+  assert.deepEqual(reopened.view()[0], current);
+  assert.equal(reopened.sync(revised)[0].id, original.id);
+  const summary = reopened.replace([{ start_id: original.id, text: 'Retained evidence' }]).messages[0];
+  const reference = /history\.txt:(\d+)-(\d+)/.exec(summary.text!)!;
+  assert.ok(reference);
+  assert.match(evidence.split('\n').slice(+reference[1] - 1, +reference[2]).join('\n'), /Original evidence/);
+  assert.equal(readFileSync(path, 'utf8').match(new RegExp(`^@@ ${original.id} `, 'gm'))?.length, 1);
+});
+
+test('hidden raw evidence stays immutable through host revisions, reload and fork', (t) => {
+  const o = session(t);
+  const loop = new PenroLoop(o);
+  const raw: Message[] = [
+    { id: 'assistant', role: 'assistant', calls: ['call_a'], content: 'call' },
+    { id: 'result', role: 'toolResult', resultFor: 'call_a', content: 'Unpruned original' },
+  ];
+  const [group] = loop.sync(raw);
+  const result = loop.replace([{ start_id: group.id, text: 'Summary' }]);
+  const summary = result.messages[0];
+  const revised = [raw[0], { ...raw[1], content: 'Pruned' }];
+  assert.deepEqual(loop.sync(revised).map(n => n.id), [summary.id]);
+  assert.deepEqual(loop.sources(summary.id), raw);
+
+  // Simulate a newer live fact recorded independently of the adopted summary.
+  // Its content-addressed original must never override a hidden version ref.
+  const runtime = new Runtime(o.session, o.directory, o.workspace);
+  runtime.storage.append(runtime.storage.load(o.session), [{ ...group, messages: revised }]);
+  const reopened = new PenroLoop(o);
+  assert.deepEqual(reopened.sync(revised).map(n => n.id), [summary.id]);
+  assert.deepEqual(reopened.sources(summary.id), raw);
+  const fork = reopened.fork({ ...o, session: 'child', directory: join(o.workspace, 'child'), point: {} });
+  assert.deepEqual(fork.sources(summary.id), raw);
+  assert.match(readFileSync(join(fork.archive, 'history.txt'), 'utf8'), /Unpruned original/);
+  assert.doesNotMatch(readFileSync(join(fork.archive, 'history.txt'), 'utf8'), /Pruned/);
+});

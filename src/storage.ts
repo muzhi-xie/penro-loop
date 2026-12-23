@@ -77,10 +77,14 @@ export class Storage {
     const state: State = this.active
       ? this.readVersion(this.active)
       : { session, nextId: 1, base: [], edits: [], nodes: {} };
-    Object.assign(state.nodes, this.originalNodes());
     if (this.live) {
       state.base = [...this.live.base];
       state.nextId = Math.max(state.nextId, this.live.nextId);
+    }
+    // Live revisions can update visible raw nodes; hidden source refs belong to the adopted snapshot.
+    const visible = new Set(currentIds(state));
+    for (const [id, node] of Object.entries(this.originalNodes())) {
+      if (!state.nodes[id] || visible.has(id)) state.nodes[id] = node;
     }
     return state;
   }

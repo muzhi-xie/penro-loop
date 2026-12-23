@@ -19,7 +19,7 @@ export function currentRows(core: Runtime) {
     }));
 }
 
-/** Append a readable projection once per complete revision, without per-message files. */
+/** Append the first complete raw message group and each summary, without per-message files. */
 export function refreshOrganization(core: Runtime): Original[] {
   const root = core.storage.directory,
     source = join(root, 'history.jsonl'),
@@ -56,10 +56,15 @@ export function refreshOrganization(core: Runtime): Original[] {
   }
   state = { ...state, seen: new Set(state.seen), records: [...state.records] };
   const additions: string[] = [];
+  const recorded = new Set(state.records.map((r) => r.id));
   for (const line of buffer.toString('utf8').split('\n').filter(Boolean)) {
     const event = JSON.parse(line),
       n = event.node;
     if (event.kind !== 'fact' || !n?.complete || state.seen.has(event.key)) continue;
+    if (n.text === undefined && recorded.has(n.id)) {
+      state.seen.add(event.key);
+      continue;
+    }
     const body =
       n.text !== undefined
         ? readable(n.text)
@@ -76,6 +81,7 @@ export function refreshOrganization(core: Runtime): Original[] {
       complete: true,
     });
     state.lines += count + 1;
+    recorded.add(n.id);
     state.seen.add(event.key);
   }
   if (additions.length) appendFileSync(file, additions.join(''), { mode: 0o600 });

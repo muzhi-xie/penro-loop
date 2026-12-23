@@ -1,7 +1,7 @@
 import { fidelityContract, policySettings, type PolicyOptions, type PresetInput } from './presets.ts';
 export { lightModel, resolvePreset, type Preset, type PresetInput, type RentCost } from './presets.ts';
 import { resolve } from 'node:path';
-import { Runtime } from './runtime.ts';
+import { Runtime, hostRuntimes } from './runtime.ts';
 import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
@@ -80,6 +80,7 @@ export class PenroLoop {
     this.options = { ...options, preset: policySettings(options).preset };
     const settings = modelSettings(options);
     this.runtime = new Runtime(options.session, options.directory, options.workspace);
+    hostRuntimes.set(this, this.runtime);
     this.archive = bindArchive(this.runtime.storage.directory, options.workspace, options.workspaceLink);
     this.engine = new UnifiedExpectedValueEngine({
       model: options.model,
