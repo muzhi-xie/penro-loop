@@ -51,6 +51,8 @@
     ".": "./dist/src/index.js",
     "./pi": "./dist/integrations/pi.js",
     "./dsh": "./dist/integrations/dsh.js",
+    "./anthropic-proxy": "./dist/integrations/anthropic-proxy.js",
+    "./mcp": "./dist/integrations/mcp.js",
     "./client": "./integrations/dsh-client.js",
     "./package.json": "./package.json",
     "./spi": "./dist/src/spi.js",
