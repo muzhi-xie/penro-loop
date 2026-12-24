@@ -20,6 +20,7 @@ test('parallel tools stay indivisible and incomplete until the final result', (t
   assert.equal(groups[0].id, pending.id);
   assert.ok(groups[0].complete);
   assert.throws(() => loop.at({ through: 'b' }), /inside/);
+  assert.deepEqual(loop.at({ through: 'c' })[0].messages, raw);
 });
 test('batched edits reject invalid ranges without publishing partial results', (t) => {
   const loop = new PenroLoop(session(t));
@@ -116,7 +117,7 @@ test('a later rewritten correction cannot follow its anchor into a prefix fork',
 
 test('raw content revisions preserve group identity and the first complete readable evidence', (t) => {
   const o = session(t);
-  const options = { ...o, tokenEstimator: (text: string) => text.length };
+  const options = { ...o, preset: 'latest' as const, tokenEstimator: (text: string) => text.length };
   const loop = new PenroLoop(options);
   const raw: Message[] = [
     { id: 'call', role: 'assistant', content: 'lookup evidence', calls: ['call_a'] },
@@ -126,10 +127,12 @@ test('raw content revisions preserve group identity and the first complete reada
   const tokens = loop.find(['lookup evidence'])[0].tokens;
   const path = join(o.directory, 'history.txt');
   const evidence = readFileSync(path, 'utf8');
-  const revised = [raw[0], { ...raw[1], content: 'Pruned evidence' }];
+  const revised = [raw[0], { ...raw[1], content: 'Pruned evidence', representationDowngrade: true }];
   const [current] = loop.sync(revised);
   assert.equal(current.id, original.id);
   assert.deepEqual(current.messages, revised);
+  assert.deepEqual(loop.sources(original.id), raw);
+  assert.equal(loop.sync([raw[0], { ...revised[1], representationDowngrade: false }])[0].id, original.id);
   assert.ok(loop.find(['lookup evidence'])[0].tokens < tokens);
   assert.deepEqual(loop.find(['Original evidence']), []);
   assert.equal(readFileSync(path, 'utf8'), evidence);
@@ -137,7 +140,28 @@ test('raw content revisions preserve group identity and the first complete reada
   const reopened = new PenroLoop(options);
   assert.deepEqual(reopened.view()[0], current);
   assert.equal(reopened.sync(revised)[0].id, original.id);
+  for (const through of [original.id, 'result']) {
+    const child = reopened.fork({
+      ...o, session: through, directory: join(o.workspace, through), point: { through },
+    });
+    assert.deepEqual(child.sources(child.view()[0].id), raw);
+    assert.deepEqual(child.view()[0].messages, raw);
+    for (const name of ['history.jsonl', 'history.txt']) {
+      const history = readFileSync(join(child.archive, name), 'utf8');
+      assert.match(history, /Original evidence/);
+      assert.doesNotMatch(history, /Pruned evidence/);
+    }
+  }
   const summary = reopened.replace([{ start_id: original.id, text: 'Retained evidence' }]).messages[0];
+  assert.deepEqual(reopened.sources(summary.id), raw);
+  assert.deepEqual(reopened.historicalNode(original.id)?.messages, raw);
+  assert.equal(reopened.status().compactionSavedTokens, 0);
+  const child = reopened.fork({
+    ...o, session: 'summary', directory: join(o.workspace, 'summary'), point: { through: summary.id },
+  });
+  assert.deepEqual(child.sources(summary.id), raw);
+  assert.match(readFileSync(join(child.archive, 'history.txt'), 'utf8'), /Original evidence/);
+  assert.doesNotMatch(readFileSync(join(child.archive, 'history.jsonl'), 'utf8'), /Pruned evidence/);
   const reference = /history\.txt:(\d+)-(\d+)/.exec(summary.text!)!;
   assert.ok(reference);
   assert.match(evidence.split('\n').slice(+reference[1] - 1, +reference[2]).join('\n'), /Original evidence/);
@@ -154,7 +178,7 @@ test('hidden raw evidence stays immutable through host revisions, reload and for
   const [group] = loop.sync(raw);
   const result = loop.replace([{ start_id: group.id, text: 'Summary' }]);
   const summary = result.messages[0];
-  const revised = [raw[0], { ...raw[1], content: 'Pruned' }];
+  const revised = [raw[0], { ...raw[1], content: 'Pruned', representationDowngrade: true }];
   assert.deepEqual(loop.sync(revised).map(n => n.id), [summary.id]);
   assert.deepEqual(loop.sources(summary.id), raw);
 
@@ -170,3 +194,110 @@ test('hidden raw evidence stays immutable through host revisions, reload and for
   assert.match(readFileSync(join(fork.archive, 'history.txt'), 'utf8'), /Unpruned original/);
   assert.doesNotMatch(readFileSync(join(fork.archive, 'history.txt'), 'utf8'), /Pruned/);
 });
+
+test('a raw boundary restores the exact visible revisions and pinned hidden sources at that time', (t) => {
+  const o = session(t);
+  const loop = new PenroLoop(o);
+  const raw = ['first', 'second'].map((id) => ({ id, role: 'assistant', content: id }));
+  const [first] = loop.sync(raw);
+  const revised = raw.map((m) => ({ ...m, content: m.id + '\nPruned ' + m.id, representationDowngrade: true }));
+  loop.sync(revised);
+  const summary = loop.replace([{ start_id: first.id, text: 'First summary' }]).messages[0];
+  const boundary = { id: 'boundary', role: 'user', content: 'Next' };
+  loop.sync([...revised, boundary]);
+  loop.sync([revised[0], { ...revised[1], content: 'Later prune' }, boundary]);
+  const child = new PenroLoop(o).fork({
+    ...o, session: 'child', directory: join(o.workspace, 'child'), point: { through: boundary.id },
+  });
+  assert.deepEqual(child.sources(summary.id), [raw[0]]);
+  assert.deepEqual(child.view()[1].messages, [revised[1]]);
+  for (const file of ['history.txt', 'history.jsonl'])
+    assert.doesNotMatch(readFileSync(join(child.archive, file), 'utf8'), /Later prune|Pruned first/);
+});
+
+test('same-ID semantic edits isolate visible and summarized user, assistant and tool messages', (t) => {
+  const o = session(t);
+  const loop = new PenroLoop(o);
+  const raw: Message[] = [
+    { id: 'question', role: 'user', content: 'Original question' },
+    { id: 'answer', role: 'assistant', content: 'Original answer' },
+    { id: 'call', role: 'assistant', content: 'Lookup', calls: ['lookup'] },
+    { id: 'result', role: 'toolResult', resultFor: 'lookup', content: 'Original result' },
+    { id: 'latest', role: 'user', content: 'Continue' },
+  ];
+  const original = loop.sync(raw);
+  const edit = (word: string) => raw.map((m) => ({ ...m, content: String(m.content).replace('Original', word) }));
+  const revised = loop.sync(edit('Revised'));
+  for (const [i, old] of original.slice(0, 3).entries()) {
+    assert.notEqual(revised[i].id, old.id);
+    assert.deepEqual(loop.sources(old.id), old.messages);
+    assert.deepEqual(loop.historicalNode(old.id), old);
+  }
+  const child = loop.fork({
+    ...o, session: 'child', directory: join(o.workspace, 'child'), point: { through: original[2].id },
+  });
+  assert.deepEqual(child.view(), original.slice(0, 3));
+  assert.doesNotMatch(readFileSync(join(child.archive, 'history.jsonl'), 'utf8'), /Revised/);
+  const saved = loop.replace([{ start_id: revised[0].id, text: 'Prior question' }]);
+  assert.equal(loop.at({ through: 'result' }).at(-1)?.id, original[2].id);
+  assert.equal(loop.at({ commit: saved.commit, through: 'result' }).at(-1)?.id, revised[2].id);
+  const summary = loop.replace([{ start_id: revised[1].id, end_id: revised[2].id, text: 'Prior work' }]).messages[1];
+  const corrected = loop.sync(edit('Corrected'));
+  assert.deepEqual(corrected.flatMap((node) => node.messages ?? []), edit('Corrected'));
+  assert.deepEqual(loop.sources(summary.id), edit('Revised').slice(1, 4));
+  assert.deepEqual(loop.sync(edit('Corrected')), corrected);
+  assert.match(readFileSync(join(o.directory, 'history.txt'), 'utf8'), /Corrected result/);
+});
+
+test('explicit summary coverage and deletions only hide the matching raw revision', (t) => {
+  const loop = new PenroLoop(session(t));
+  const raw = ['summarized', 'deleted'].map((id) => ({ id, role: 'assistant', content: id }));
+  const [a, b] = loop.sync(raw);
+  const [summary] = loop.replace([{ start_id: a.id, text: 'Saved' }, { start_id: b.id, text: null }]).messages;
+  const host = { id: 'host', role: 'user', content: 'Saved', replacement: summary.id };
+  assert.deepEqual(loop.sync([...raw, host]).map((node) => node.id), [summary.id]);
+  const edits = raw.map((m) => ({ ...m, content: 'Corrected ' + m.id }));
+  const nodes = loop.sync([...edits, host]);
+  assert.deepEqual(nodes.flatMap((node) => node.messages ?? []), edits);
+  assert.deepEqual(loop.sources(summary.id), [raw[0]]);
+});
+
+test('a downgrade cannot mask a changed sibling or assistant body', (t) => {
+  const loop = new PenroLoop(session(t));
+  const call = { id: 'call', role: 'assistant', content: 'Lookup', calls: ['lookup'], bodyContent: 'Body' };
+  const result = { id: 'result', role: 'toolResult', resultFor: 'lookup', content: 'Original' };
+  const [first] = loop.sync([call, result]);
+  const pruned = { ...result, content: 'Pruned', representationDowngrade: true };
+  const [second] = loop.sync([{ ...call, content: 'Regenerated' }, pruned]);
+  assert.notEqual(second.id, first.id);
+  const [third] = loop.sync([{ ...call, bodyContent: 'Changed', representationDowngrade: true }, pruned]);
+  assert.notEqual(third.id, first.id);
+  assert.notEqual(third.id, second.id);
+});
+
+for (const preset of ['paper-v1', 'latest'] as const) {
+  test(preset + ' observes an archive read once after a same-ID call rewrite', (t) => {
+    const loop = new PenroLoop({ ...session(t), preset });
+    const call = { id: 'call', role: 'assistant', content: '', calls: ['lookup'],
+      callContents: { lookup: 'read {"path":"notes.txt"}' } };
+    const result = { id: 'result', role: 'toolResult', resultFor: 'lookup', content: 'Output' };
+    const [original] = loop.sync([call, result]);
+    loop.buildTransientNotice();
+    assert.equal(loop.status().archive_miss_count, 0);
+    const read = { ...call, callContents: { lookup: 'read {"path":".penro/history.txt"}' } };
+    const [updated] = loop.sync([read, result]);
+    assert.notEqual(updated.id, original.id);
+    loop.buildTransientNotice();
+    assert.equal(loop.status().archive_miss_count, 1);
+    loop.sync([read, { ...result, content: 'Pruned', representationDowngrade: true }]);
+    loop.buildTransientNotice();
+    assert.equal(loop.status().archive_miss_count, 1);
+    const [changed] = loop.sync([
+      { ...read, callContents: { lookup: 'read {"path":"other.txt"}' }, representationDowngrade: true },
+      result,
+    ]);
+    assert.notEqual(changed.id, updated.id);
+    loop.buildTransientNotice();
+    assert.equal(loop.status().archive_miss_count, 1);
+  });
+}

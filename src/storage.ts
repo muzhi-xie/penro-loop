@@ -17,9 +17,11 @@ export class Storage {
   readonly directory: string;
   private facts = new Map<string, Node>();
   private originals = new Map<string, string>();
+  private originalHistory: { sequence: number; id: string; key: string }[] = [];
+  private firstCompleteOriginals = new Map<string, string>();
   private saved = new Map<string, Version>();
   private live: Live | undefined;
-  private liveHistory: Live[] = [];
+  private liveHistory: { sequence: number; value: Live }[] = [];
   private active: string | undefined;
   private sequence = 0;
   private lastVersion = 0;
@@ -41,14 +43,19 @@ export class Storage {
   private accept(event: Event): void {
     this.sequence++;
     if (event.kind === 'fact') this.facts.set(event.key, event.node);
-    else if (event.kind === 'original') this.originals.set(event.id, event.key);
-    else if (event.kind === 'version') {
+    else if (event.kind === 'original') {
+      const { id, key } = event;
+      this.originals.set(id, key);
+      this.originalHistory.push({ sequence: this.sequence, id, key });
+      if (!this.firstCompleteOriginals.has(id) && this.facts.get(key)?.complete === true)
+        this.firstCompleteOriginals.set(id, key);
+    } else if (event.kind === 'version') {
       this.saved.set(event.value.id, event.value);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
     } else if (event.kind === 'adopt') this.active = event.version;
     else {
       this.live = event.value;
-      this.liveHistory.push(event.value);
+      this.liveHistory.push({ sequence: this.sequence, value: event.value });
     }
   }
 
@@ -65,9 +72,23 @@ export class Storage {
     return key;
   }
 
-  private originalNodes(): Record<string, Node> {
+  firstCompleteOriginal(id: string): Node | undefined {
+    const key = this.firstCompleteOriginals.get(id);
+    return key === undefined ? undefined : structuredClone(this.facts.get(key));
+  }
+
+  originalsAt(sequence: number): Record<string, Node> {
+    const keys = new Map<string, string>();
+    for (const entry of this.originalHistory) {
+      if (entry.sequence > sequence) break;
+      keys.set(entry.id, entry.key);
+    }
+    return this.originalNodes(keys);
+  }
+
+  private originalNodes(keys = this.originals): Record<string, Node> {
     return Object.fromEntries(
-      [...this.originals].map(([id, key]) => [id, structuredClone(this.facts.get(key)!)]),
+      [...keys].map(([id, key]) => [id, structuredClone(this.facts.get(key)!)]),
     );
   }
 
@@ -172,9 +193,13 @@ export class Storage {
   }
 
   baseThrough(id: string): string[] {
-    for (const live of this.liveHistory) {
-      const position = live.base.indexOf(id);
-      if (position >= 0) return live.base.slice(0, position + 1);
+    return this.baseThroughWithSequence(id).base;
+  }
+
+  baseThroughWithSequence(id: string): { base: string[]; sequence: number } {
+    for (const { value, sequence } of this.liveHistory) {
+      const position = value.base.indexOf(id);
+      if (position >= 0) return { base: value.base.slice(0, position + 1), sequence };
     }
     throw new Error(`No historical message position: ${id}`);
   }

@@ -440,6 +440,40 @@ test('fork uses stable entry boundaries and preserves a prior edit', async (t) =
   assert.equal(loop.recover(loop.view()[0].id)[0].content, 'a');
   assert.equal(loop.status().archive_miss_count, 1);
 });
+test('Pi forks at the original entry revision after a downgrade and a same-ID edit', async (t) => {
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let loop!: PenroLoop;
+  let sessionId = 'parent';
+  const messages = [{ role: 'user', content: 'Original entry' }];
+  const entries = [{ sourceEntry: { id: 'stable' }, messages }];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: { getSessionId: () => sessionId, buildSessionProjection: () => ({ entries, messages }) },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => (loop = c) })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    registerTool: () => {},
+  });
+  hooks.context({ messages }, ctx);
+  const [first] = loop.view();
+  loop.sync([{ ...first.messages![0], content: 'Pruned entry', representationDowngrade: true }]);
+  assert.equal(loop.view()[0].id, first.id);
+  messages[0].content = 'Corrected entry';
+  hooks.context({ messages }, ctx);
+  assert.notEqual(loop.view()[0].id, first.id);
+  const previousSessionFile = o.workspace + '/parent.jsonl';
+  writeFileSync(previousSessionFile, JSON.stringify({ type: 'session', id: sessionId }) + '\n');
+  sessionId = 'child';
+  messages[0].content = 'Original entry';
+  hooks.session_start({ reason: 'fork', previousSessionFile }, ctx);
+  assert.equal(loop.view()[0].messages?.[0].content, 'Original entry');
+  assert.equal(loop.sources(first.id)[0].content, 'Original entry');
+  for (const file of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(loop.archive + '/' + file, 'utf8'), /Pruned entry|Corrected entry/);
+});
+
 test('a persisted native compaction remains linked to the original groups', (t) => {
   const o = session(t),
     hooks: Record<string, Function> = {};

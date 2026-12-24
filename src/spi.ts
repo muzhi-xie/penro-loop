@@ -1,7 +1,7 @@
 import { fidelityContract, policySettings, type PolicyOptions, type PresetInput } from './presets.ts';
 export { lightModel, resolvePreset, type Preset, type PresetInput, type RentCost } from './presets.ts';
 import { resolve } from 'node:path';
-import { Runtime, hostRuntimes } from './runtime.ts';
+import { Runtime } from './runtime.ts';
 import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
@@ -10,7 +10,7 @@ import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
-import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
+import { resolvePriceRates, resolvePricingCliff, type CompactionCommitEvent, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
 export type { ContentBlock, Message, MessageContent, Node, Replacement, ToolOutput, HistoryPoint, TokenEstimator };
@@ -64,6 +64,21 @@ function modelSettings(options: HostOptions) {
   return { window, unified: { priceRates: rates, pricingCliffTokens, cacheWriteMultiplier } };
 }
 
+/** @internal Host publication can finish after the synchronous archive edit. */
+export type PendingPolicyCommit = { savedTokens: number; event: CompactionCommitEvent };
+interface HostInternals {
+  stageReplace(changes: Replacement[], callId?: string): {
+    result: ReturnType<typeof replaceRanges> & { receipt: string };
+    policyCommit?: PendingPolicyCommit;
+  };
+  confirmReplace(policyCommit?: PendingPolicyCommit): void;
+  discardPending(callId: string, commit?: string): void;
+  alignPublished(callId: string, commit: string | undefined, published: ReadonlySet<string>): void;
+}
+
+/** @internal */
+export const hostInternals = new WeakMap<PenroLoop, HostInternals>();
+
 export class PenroLoop {
   private readonly runtime: Runtime;
   private readonly options: ContextOptions;
@@ -80,7 +95,12 @@ export class PenroLoop {
     this.options = { ...options, preset: policySettings(options).preset };
     const settings = modelSettings(options);
     this.runtime = new Runtime(options.session, options.directory, options.workspace);
-    hostRuntimes.set(this, this.runtime);
+    hostInternals.set(this, {
+      stageReplace: (changes, callId) => this.stageReplace(changes, callId),
+      confirmReplace: (commit) => this.confirmReplace(commit),
+      discardPending: (callId, commit) => this.runtime.discardPending(callId, commit),
+      alignPublished: (callId, commit, published) => this.runtime.alignPublished(callId, commit, published),
+    });
     this.archive = bindArchive(this.runtime.storage.directory, options.workspace, options.workspaceLink);
     this.engine = new UnifiedExpectedValueEngine({
       model: options.model,
@@ -126,6 +146,16 @@ export class PenroLoop {
   }
   /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
   replace(changes: Replacement[], callId?: string) {
+    const staged = this.stageReplace(changes, callId);
+    this.confirmReplace(staged.policyCommit);
+    return staged.result;
+  }
+  private confirmReplace(commit?: PendingPolicyCommit) {
+    if (!commit) return;
+    this.compactionSavedTokens += commit.savedTokens;
+    this.engine.compacted(commit.event);
+  }
+  private stageReplace(changes: Replacement[], callId?: string): ReturnType<HostInternals['stageReplace']> {
     return this.measured(() => {
       const before = this.view();
       const newSummaryTokens: number[] = [];
@@ -136,7 +166,8 @@ export class PenroLoop {
       }, this.preset);
       if (this.preset === 'experimental' && Object.hasOwn(changes[0], 'correction') && changes[0].correction) {
         refreshOrganization(this.runtime);
-        return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id };
+        const receipt = callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id;
+        return { result: { ...result, receipt } };
       }
       const after = new Set(result.messages.map((n) => n.id));
       const removed = before.filter((n) => n.complete && !after.has(n.id));
@@ -150,9 +181,7 @@ export class PenroLoop {
 
       const removedTokens = removed.reduce((sum, n) => sum + sizes.get(n.id)!, 0);
       const summaryTokens = newSummaryTokens.reduce((sum, n) => sum + n, 0);
-      this.compactionSavedTokens += Math.max(0, removedTokens - summaryTokens);
-
-      this.engine.compacted({
+      const event: CompactionCommitEvent = {
         kind: !newSummaryTokens.length ? 'delete' : removedSummaryCount ? 'fold' : 'append',
         pool: removedSummaryCount === removed.length ? 'fold' : active ? 'active' : 'done',
         newSummaryTokens,
@@ -160,9 +189,12 @@ export class PenroLoop {
         removedSummaryTokens: removed.reduce((sum, n) => sum + (n.text === undefined ? 0 : sizes.get(n.id)!), 0),
         removedNodeCount: removed.length,
         removedTokens,
-      });
+      };
       refreshOrganization(this.runtime);
-      return { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) };
+      return {
+        result: { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) },
+        policyCommit: { savedTokens: Math.max(0, removedTokens - summaryTokens), event },
+      };
     });
   }
   /** Report exactly once per completed inference, before executing any requested tools. */

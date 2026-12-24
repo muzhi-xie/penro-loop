@@ -15,9 +15,12 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     const matches = Object.values(state.nodes).filter((node) =>
       node.messages?.some((message) => message.id === id),
     );
-    const node = matches.find((node) =>
+    const boundaries = matches.filter((node) =>
       node.messages?.some((message) => message.id === id && !message.calls?.length),
     );
+    const visible = point.commit ? new Set(currentIds(state)) : undefined;
+    const node = boundaries.find((n) => n.complete && visible?.has(n.id)) ??
+      boundaries.find((n) => n.complete) ?? boundaries[0];
     if (!node && matches.length)
       throw new Error(
         'This assistant message starts tool calls. Choose a completed tool-result message or its current pair ID as the history boundary.',
@@ -34,8 +37,21 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   if (!point.commit && state.nodes[id].messages) {
     const commit = storage.versionAtNode(id, false);
     const prior = commit ? storage.readVersion(commit) : undefined;
-    if (prior) Object.assign(state.nodes, prior.nodes);
-    state.base = storage.baseThrough(id);
+    const { base, sequence } = storage.baseThroughWithSequence(id);
+    const originals = storage.originalsAt(sequence);
+    // A tool group can first enter the live list before its last result arrives.
+    if (!originals[id]?.complete) {
+      const complete = storage.firstCompleteOriginal(id);
+      if (!complete) throw new Error('Select a completed message or complete tool group.');
+      originals[id] = complete;
+    }
+    state.nodes = { ...prior?.nodes, ...originals };
+    // Edits own their hidden source revisions even if the host later pruned them.
+    if (prior) for (const edit of prior.edits) {
+      if (edit.insertAfter) continue;
+      for (const source of edit.sources) state.nodes[source] = prior.nodes[source];
+    }
+    state.base = base;
     state.edits = prior?.edits ?? [];
     state.omittedCalls = prior?.omittedCalls;
     state.receipts = prior?.receipts;

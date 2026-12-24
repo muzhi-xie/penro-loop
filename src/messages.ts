@@ -14,6 +14,11 @@ export interface Message {
   id: string;
   role: string;
   content: MessageContent;
+  /**
+   * Set only when a host prunes a tool result or offloads an image without
+   * changing semantics. Omitted or false means same-ID changes are edits.
+   */
+  representationDowngrade?: boolean;
   calls?: string[];
   resultFor?: string;
   /** Failure of the result identified by resultFor, or per-call flags for batched results. */
@@ -164,8 +169,9 @@ export function selectRange(current: string[], start: string, end: string): stri
 }
 
 /** Resolve source references for readers without changing the current list. */
-export function sourceMessages(state: State, id: string): Message[] {
+export function sourceMessages(state: State, id: string, original?: (id: string) => Node | undefined): Message[] {
   const node = state.nodes[id];
   if (!node) throw new Error(`Unknown message node: ${id}`);
-  return node.messages ?? node.sources.flatMap((source) => sourceMessages(state, source));
+  if (node.messages) return original?.(id)?.messages ?? node.messages;
+  return node.sources.flatMap((source) => sourceMessages(state, source, original));
 }
