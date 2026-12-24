@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { renderMessages, type ContentBlock, type Message, type MessageContent, type PenroLoop } from '../src/spi.ts';
-import { summaryMessage } from '../src/prompts.ts';
+import type { ContentBlock, Message, MessageContent } from '../src/spi.ts';
 import { formatHits } from '../src/lookup.ts';
 import { tool } from '../src/tool.ts';
 import type { PiSession } from './pi-session.ts';
@@ -56,55 +55,15 @@ export function messageKey(message: AgentMessage): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-export function syncMessages(core: PiSession, records: Message[], prefix: AgentMessage[], originals?: Map<string, AgentMessage>) {
-  const nodes = core.sync(records);
-  if (!originals) return prefix;
-  return [
-    ...prefix,
-    ...renderMessages(nodes, originals, (node) => ({
-      role: 'user',
-      content: summaryMessage(node),
-      timestamp: 0,
-    })),
-  ];
-}
-
-export function observe(core: PenroLoop, m: Host) {
-  if (m?.role !== 'assistant' || !m.usage || ['error', 'aborted'].includes(m.stopReason)) return;
-  const u = m.usage;
-  const cached: number | undefined = u.cacheRead ?? u.input_tokens_details?.cached_tokens;
-  const input = u.input_tokens ?? u.input + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-  if (!Number.isSafeInteger(input)) return;
-  core.recordUsage({ input, cached, output: u.output ?? u.output_tokens ?? 0, cost: u.cost?.total });
-  return true;
-}
-
 export function instructions(core: PiSession) {
-  core.newTurn = true;
   return (
     `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
     (core.fidelityContract ? '\n' + core.fidelityContract : '')
   );
 }
 
-export function withNotice(core: PiSession, messages: AgentMessage[], enabled = true) {
-  const transient = enabled && core.buildTransientNotice(core.newTurn);
-  core.newTurn = false;
-  core.noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
-  if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
-  return { messages };
-}
-
 function tokens(n: number) {
   return n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + 'K';
-}
-
-export function on(pi: Host, name: string, fn: (e: Host, ctx: Host) => unknown) {
-  try {
-    pi.on(name, fn);
-  } catch (error) {
-    if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown'].includes(name)) throw error;
-  }
 }
 
 export function nativeCompaction(ctx: Host, core: PiSession) {
@@ -158,12 +117,12 @@ export function registerPiTools(
         (core.action ? ' · ' + core.action : ''),
     ]);
   }
-  on(pi, 'session_shutdown', (_: Host, ctx: Host) => {
+  function shutdown(_: Host, ctx: Host) {
     panel = false;
     ctx.ui?.setStatus?.('penro-loop', undefined);
     ctx.ui?.setWidget?.('penro-loop', undefined);
-  });
-  pi.on('tool_result', (e: Host, ctx: Host) => {
+  }
+  function toolResult(e: Host, ctx: Host) {
     const parts = blocks(e),
       text = parts
         .filter((b) => b.type === 'text')
@@ -184,7 +143,7 @@ export function registerPiTools(
     return {
       content: [{ type: 'text', text: saved.preview }, ...parts.filter((b) => b.type !== 'text')],
     };
-  });
+  }
   pi.registerCommand?.('penro', {
     description: 'Penro Loop status, panel on|off or preset latest|paper-v1|experimental',
     handler: async (args: string, ctx: Host) => {
@@ -244,5 +203,5 @@ export function registerPiTools(
       };
     },
   });
-  return refresh;
+  return { refresh, shutdown, toolResult };
 }

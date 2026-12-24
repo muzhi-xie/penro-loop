@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { ompArguments, ompToolArgs } from '../integrations/omp-compat.ts';
 import { PenroLoop, type Message } from '../src/spi.ts';
 import { session } from './session.ts';
@@ -22,6 +24,19 @@ test('OMP read and grep strip selectors only from file paths', () => {
   assert.equal(ompArguments('rg', args), args);
 });
 
+test('OMP grep preserves literal names while dropping excluded targets from telemetry', (t) => {
+  const { workspace } = session(t);
+  writeFileSync(join(workspace, '!important'), '');
+  writeFileSync(join(workspace, 'a;!b'), '');
+  const args = Object.freeze({ path: '!important:2;!**/history.txt;src; !tool-out/*', pattern: '!needle' });
+  assert.deepEqual(ompArguments('grep', args, workspace), { ...args, path: '!important;src' });
+  assert.equal(ompArguments('grep', { path: 'a;!b' }, workspace).path, 'a;!b');
+  if (process.platform !== 'win32') {
+    writeFileSync(join(workspace, 'notes:5'), '');
+    assert.equal(ompArguments('read', { path: 'notes:5' }, workspace).path, 'notes:5');
+  }
+});
+
 test('OMP ranged reads and multi-file grep count archive misses and offload rereads', (t) => {
   const loop = new PenroLoop({ ...session(t), preset: 'latest', tokenEstimator: s => s.length });
   const saved = loop.maybeOffloadToolOutput({ toolName: 'bash', text: 'z'.repeat(50000) })!;
@@ -41,6 +56,7 @@ test('OMP ranged reads and multi-file grep count archive misses and offload rere
   check('read', { path: history + '.bak:1' }, 2, 1);
   check('bash', { command: 'cat ' + history + ':68-122:raw' }, 2, 1);
   const fresh = loop.maybeOffloadToolOutput({ toolName: 'bash', text: 'y'.repeat(50000) })!;
+  check('grep', { path: `src;!${history};!${fresh.file}:3-5`, pattern: 'needle' }, 2, 1);
   check('grep', { path: `${history}:20:40,85:100;${fresh.file}:3-5`, pattern: 'needle' }, 3, 2);
 });
 

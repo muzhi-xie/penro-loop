@@ -90,6 +90,15 @@ export class UnifiedExpectedValueEngine {
     const next = policySettings({ ...this.options, preset }, resolveDefaultLambda(this.model));
     if (next.preset === this.preset) return;
     this.settings = next;
+    this.clearObservations();
+  }
+  resetContext() {
+    this.baseline = this.latest = undefined;
+    this.activeSafetyValve = this.defaultSafetyValve();
+    this.band = 0;
+    this.clearObservations();
+  }
+  private clearObservations() {
     this.policy = undefined;
     this.lastPools.clear();
     this.lastVisibleTokens = this.lastDecisionRemovableTokens = 0;
@@ -99,7 +108,7 @@ export class UnifiedExpectedValueEngine {
     this.seenNodeIds.clear();
     this.workingStepCounter = this.reuseStepCounter = 0;
     this.lastOutputTokens = undefined;
-    // Existing completed calls predate the switch. Do not learn them a second time.
+    // Replayed history must not count as a new read.
     for (const node of this.nodesProvider?.() ?? [])
       if (node.complete && node.id.startsWith('r')) this.seenNodeIds.add(node.id);
   }
@@ -382,17 +391,17 @@ export class UnifiedExpectedValueEngine {
       bash_ingress_saved_tokens: this.bashIngressSavedTokens,
     };
   }
-  buildTransientNotice() {
+  buildTransientNotice(notify = true) {
     this.lastOutputTokens = undefined;
     this.workingStepCounter++;
     const policy = this.ensurePolicy(),
       nodes = this.nodesProvider?.();
     if (nodes) this.observeNodeReuses(nodes, policy);
     this.resolveExpiredOffloads(policy);
+    if (!notify || !nodes || this.baseline === undefined || this.latest === undefined) return;
     const singleStageSplitMin = Math.max(12000, Math.round(0.2 * this.options.window));
     const minTailTokens = Math.max(4000, Math.round(0.08 * this.options.window));
     const mapTokenBudget = Math.min(900, Math.max(400, Math.round(0.008 * this.options.window)));
-    if (!nodes || this.baseline === undefined || this.latest === undefined) return;
     const policyNodes = toPolicyNodes(nodes);
     this.lastVisibleTokens = policyNodes.reduce((s, n) => s + n.tokens, 0);
     const decision = policy.decide(policyNodes, this.latest);

@@ -33,7 +33,9 @@ Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/
 
 The model uses `penro_context` to find completed groups and calls `replace` **alone** to condense them. The next request carries a summary and receipt instead of the old messages. OMP keeps the original conversation; its own compaction can still run. Avoid enabling a second history-rewriting extension in the same session.
 
-Penro follows the selected branch on rewind, restart and fork. `/clear` starts a fresh context without deleting the archive. Live steering and side requests (`/btw`, `/aside`) pass through without changing the main archive. Only messages sent back to the main conversation become part of it. OMP messages excluded from model context are skipped.
+Penro follows the selected branch on rewind, restart and fork. A new fork rebuilds its recovery links in the child's archive. `/clear` starts a fresh context without deleting the archive. Live steering, temporary instructions, excluded messages and side requests (`/btw`, `/aside`) are not archived as main conversation history. Only explicit handbacks enter it.
+
+Side turns and advisors keep their own tool results. Nested calls such as an `eval` cell reading `data.json:raw` receive the original result, not a Penro preview. Exporting a request or projecting a prefix for native compaction does not advance Penro’s policy.
 
 Cursor Direct and sessions without `penro_context` still see existing summaries but cannot create new ones. Penro uses OMP's model-specific compaction threshold when enabled, otherwise OMP's default budget.
 
@@ -100,6 +102,8 @@ loop.recordUsage(reply.usage);
 ```
 
 Keep one writer per private session directory. Supply stable IDs and the full ordered history on every request. Report total input including cached tokens and output once per response, before executing tools. Use `find`, `replace` and `recover` for inspection, edits and retrieval. See the [host interface](src/spi.ts) and [security boundaries](SECURITY.md).
+
+For a branching host, use `appliedEdit(messageId)` to resolve a completed edit and `checkout(commit, rewind)` before syncing its transcript. Set `rewind` when the transcript moved even if the edit did not. `preview(messages, commit)` renders without adopting a version or writing history. Pass the child’s allowed `messages` to `fork` when the host has excluded or rewritten earlier content.
 
 ### Reporting reads on latest and experimental
 

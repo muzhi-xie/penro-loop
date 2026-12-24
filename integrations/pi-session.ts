@@ -33,14 +33,6 @@ export class PiSession extends PenroLoop {
     this.base = counters(this.cache);
   }
 
-  selectBranch(newestFirst: Iterable<string>) {
-    this.runtime.checkout(this.runtime.storage.hostedVersion(newestFirst));
-  }
-  callKey(id: string, wire: string) {
-    // Pre-scoping archives used the bare ID. Only its recorded invocation can claim that receipt.
-    return this.runtime.storage.hosted.get(id)?.call ?? id + ':' + wire;
-  }
-
   private totals(live: ReturnType<PenroLoop['status']>) {
     const totals = { ...this.base };
     for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += live[key];

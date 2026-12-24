@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
@@ -260,8 +261,7 @@ test('phantom length only for small interrupted replies with real headroom', () 
     !phantomLengthThreshold([{ ...message, content: [{ type: 'text', text: 'x'.repeat(64) }] }], 128000),
   );
 });
-test('fork uses stable entry boundaries and preserves a prior edit', async (t) => {
-  const { writeFileSync } = await import('node:fs');
+test('fork uses stable entry boundaries and preserves a prior edit', (t) => {
   const o = session(t),
     hooks: Record<string, Function> = {};
   let loop!: PenroLoop,
@@ -290,7 +290,51 @@ test('fork uses stable entry boundaries and preserves a prior edit', async (t) =
   assert.equal(loop.recover(loop.view()[0].id)[0].content, 'a');
   assert.equal(loop.status().archive_miss_count, 1);
 });
-test('a persisted native compaction remains linked to the original groups', (t) => {
+
+test('Pi renders a forked offload from the child archive without mutating the host result', (t) => {
+  const { workspace } = session(t);
+  const hooks: Record<string, Function> = {};
+  let loop!: PenroLoop, sessionId = 'parent';
+  const messages: object[] = [
+    { role: 'user', content: 'run' },
+    { role: 'assistant', content: [{ type: 'toolCall', name: 'bash', id: 'cmd', arguments: {} }] },
+  ];
+  const ctx = {
+    cwd: workspace,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      buildSessionProjection: () => ({
+        messages, entries: messages.map((message, i) => ({ sourceEntry: { id: 'e' + i }, messages: [message] })),
+      }),
+    },
+  };
+  createPiExtension({ agentDir: workspace, preset: 'latest', onCore: c => (loop = c), tokenEstimator: s => s.length })({
+    on: (name: string, handler: Function) => (hooks[name] = handler),
+    registerTool: () => {},
+  });
+  const image = { type: 'image', data: 'abc' };
+  const output = hooks.tool_result({
+    toolName: 'bash', content: [{ type: 'text', text: 'z'.repeat(50000) }, image],
+  }, ctx);
+  const parent = loop.archive;
+  const text = output.content[0].text;
+  assert.ok(text.includes(parent));
+  const result = { role: 'toolResult', toolCallId: 'cmd', timestamp: 42, content: [{ type: 'text', text, tag: 1 }, image] };
+  messages.push(result);
+  hooks.context({ messages }, ctx);
+  const previousSessionFile = workspace + '/parent.jsonl';
+  writeFileSync(previousSessionFile, JSON.stringify({ type: 'session', id: sessionId }) + '\n');
+  sessionId = 'child';
+  hooks.session_start({ reason: 'fork', previousSessionFile }, ctx);
+  const rendered = hooks.context({ messages }, ctx).messages[2];
+  assert.notEqual(loop.archive, parent);
+  assert.deepEqual(rendered, {
+    ...result, content: [{ type: 'text', text: text.replace(parent, loop.archive), tag: 1 }, image],
+  });
+  assert.deepEqual(result.content[0], { type: 'text', text, tag: 1 });
+});
+
+for (const source of ['projection', 'context', 'branch']) test(`native compaction stays linked with ${source} messages`, (t) => {
   const o = session(t),
     hooks: Record<string, Function> = {};
   let loop!: PenroLoop;
@@ -298,7 +342,12 @@ test('a persisted native compaction remains linked to the original groups', (t) 
   const entries = messages.map((message, i) => ({ sourceEntry: { id: 'id' + i }, messages: [message] }));
   const ctx = {
     cwd: o.workspace,
-    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ entries, messages }) },
+    sessionManager: {
+      getSessionId: () => o.session,
+      buildSessionProjection: () => source === 'projection' ? { entries, messages } : { entries },
+      buildSessionContext: () => source === 'context' ? { messages } : undefined,
+      getBranch: () => source === 'branch' ? messages.map(message => ({ type: 'message', message })) : [],
+    },
   };
   createPiExtension({ agentDir: o.workspace, onCore: (c) => (loop = c) })({
     on: (n: string, f: Function) => (hooks[n] = f),

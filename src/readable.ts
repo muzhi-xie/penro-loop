@@ -1,4 +1,5 @@
 import type { Runtime } from './runtime.ts';
+import type { Node } from './messages.ts';
 const views = new WeakMap<Runtime, ViewState>();
 import { appendFileSync, chmodSync, existsSync, readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,6 +18,12 @@ export function currentRows(core: Runtime) {
       ...boundaries(n.messages?.map((m) => m.content) ?? [n.text ?? '']),
       ...(n.messages ? { messages: n.messages } : { content: n.text }),
     }));
+}
+
+export function readableBody(node: Node) {
+  return node.text !== undefined
+    ? readable(node.text)
+    : node.messages?.map((m) => `message: ${m.role}\n${readable(m.content)}`).join('\n\n');
 }
 
 /** Append a readable projection once per complete revision, without per-message files. */
@@ -60,10 +67,7 @@ export function refreshOrganization(core: Runtime): Original[] {
     const event = JSON.parse(line),
       n = event.node;
     if (event.kind !== 'fact' || !n?.complete || state.seen.has(event.key)) continue;
-    const body =
-      n.text !== undefined
-        ? readable(n.text)
-        : n.messages?.map((m: any) => `message: ${m.role}\n${readable(m.content)}`).join('\n\n');
+    const body = readableBody(n);
     if (body === undefined) continue;
     const count = body.split('\n').length;
     const header = `@@ ${n.id} revision=${event.key} body_lines=${count}`;

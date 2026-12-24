@@ -201,6 +201,72 @@ function inherited(group: Group, root: string, prefix: string): Entry[] {
   });
 }
 
+export function archiveSpans(
+  prefix: string,
+  record: (id: string) => { first_line: number; last_line: number } | undefined,
+  lineAt: (position: number) => string,
+  inherit: (group: Group) => Entry[],
+) {
+  return function spans(chosen: Group[]) {
+    const items: Entry[] = [];
+    let part: string[] = [],
+      anchors: string[] = [],
+      first = 0,
+      last = 0,
+      start = '',
+      end = '',
+      target = '',
+      heading = '';
+    function flush() {
+      if (!part.length) return;
+      const size = tokens(part.join('\n') + '\n');
+      if (size > 2048) throw Error('Archive line exceeds token budget');
+      items.push({
+        cue: `${joinAnchors(anchors) || heading} (~${(size / 1000).toFixed(1)}K tok) · ${start}–${end}`,
+        ref: `${prefix}/history.txt:${first}-${last}`,
+        count: 1,
+      });
+      part = [];
+      anchors = [];
+      target = '';
+    }
+    for (const group of chosen) {
+      if (group.text !== undefined) {
+        flush();
+        items.push(...inherit(group));
+        continue;
+      }
+      const rec = record(group.id);
+      if (!rec) throw Error('Missing readable range ' + group.id);
+      const next = targetOf(group),
+        anchor = anchorOf(group);
+      const semantic = group.messages?.[0]?.role === 'user' || (next && target && next !== target);
+      if (
+        part.length &&
+        (rec.first_line > last + 2 || rec.first_line <= last || (semantic && tokens(part.join('\n')) >= 1000))
+      )
+        flush();
+      const begin = part.length && rec.first_line === last + 2 ? last + 1 : rec.first_line;
+      for (let pos = begin; pos <= rec.last_line; pos++) {
+        const line = lineAt(pos);
+        if (part.length && tokens([...part, line, ''].join('\n')) > 2048) flush();
+        if (!part.length) {
+          first = pos;
+          start = group.id;
+          heading = cue(group);
+        }
+        if (anchor && (pos === begin || !anchors.length)) anchors.push(anchor);
+        target ||= next;
+        part.push(line);
+        last = pos;
+        end = group.id;
+      }
+    }
+    flush();
+    return items;
+  };
+}
+
 export function replaceRanges(
   core: Runtime,
   prefix: string,
@@ -270,64 +336,8 @@ export function replaceRanges(
   }
   const records = new Map(refreshOrganization(core).map((r) => [r.id, r]));
   const lines = readFileSync(join(root, 'history.txt'), 'utf8').split('\n');
-  function spans(chosen: Group[]) {
-    const items: Entry[] = [];
-    let part: string[] = [],
-      anchors: string[] = [],
-      first = 0,
-      last = 0,
-      start = '',
-      end = '',
-      target = '',
-      heading = '';
-    function flush() {
-      if (!part.length) return;
-      const size = tokens(part.join('\n') + '\n');
-      if (size > 2048) throw Error('Archive line exceeds token budget');
-      items.push({
-        cue: `${joinAnchors(anchors) || heading} (~${(size / 1000).toFixed(1)}K tok) · ${start}–${end}`,
-        ref: `${prefix}/history.txt:${first}-${last}`,
-        count: 1,
-      });
-      part = [];
-      anchors = [];
-      target = '';
-    }
-    for (const group of chosen) {
-      if (group.text !== undefined) {
-        flush();
-        items.push(...inherited(group, root, prefix));
-        continue;
-      }
-      const rec = records.get(group.id);
-      if (!rec) throw Error('Missing readable range ' + group.id);
-      const next = targetOf(group),
-        anchor = anchorOf(group);
-      const semantic = group.messages?.[0]?.role === 'user' || (next && target && next !== target);
-      if (
-        part.length &&
-        (rec.first_line > last + 2 || rec.first_line <= last || (semantic && tokens(part.join('\n')) >= 1000))
-      )
-        flush();
-      const begin = part.length && rec.first_line === last + 2 ? last + 1 : rec.first_line;
-      for (let pos = begin; pos <= rec.last_line; pos++) {
-        const line = lines[pos - 1];
-        if (part.length && tokens([...part, line, ''].join('\n')) > 2048) flush();
-        if (!part.length) {
-          first = pos;
-          start = group.id;
-          heading = cue(group);
-        }
-        if (anchor && (pos === begin || !anchors.length)) anchors.push(anchor);
-        target ||= next;
-        part.push(line);
-        last = pos;
-        end = group.id;
-      }
-    }
-    flush();
-    return items;
-  }
+  const spans = archiveSpans(prefix, (id) => records.get(id), (pos) => lines[pos - 1],
+    (group) => inherited(group, root, prefix));
   const created: string[] = [];
   const primary = validated.findIndex((v) => v.text !== null);
   const deleted = primary < 0 ? [] : validated.flatMap((v) => (v.text === null ? spans(v.chosen) : []));
