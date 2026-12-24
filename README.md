@@ -142,7 +142,7 @@ This runs the complete offline verification pipeline: TypeScript build & typeche
 
 ## Roadmap (deferred pending live validation)
 
-Changes without direct live LLM validation are kept out of the default `latest` preset until measured on real trajectories:
+**Current engineering focus**: stabilizing existing hosts (Pi and DSH), fixing correctness bugs, and expanding native/proxy harness adapters on `ai-preview` for real-world preview testing before periodic promotion to `main`. Behavioral or policy-level changes remain deferred out of the default `latest` preset until measured on controlled real trajectories:
 
 - **Promoting `experimental` behaviors to `latest`**: tail summary corrections (`correction`/`override`), decaying archive-miss feedback with quiet-turn `tau` recovery, and compaction-interval offload carry with 256-entry live-session tracking are available opt-in under `preset: "experimental"` pending paired live evaluation.
 - **Fractional confidence weighting for inferred script reads**: deferred until labeled real-session shell/script traces quantify actual recall vs. noise.
