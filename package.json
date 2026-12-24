@@ -53,10 +53,15 @@
     "./dsh": "./dist/integrations/dsh.js",
     "./anthropic-proxy": "./dist/integrations/anthropic-proxy.js",
     "./mcp": "./dist/integrations/mcp.js",
+    "./claude-hooks": "./dist/integrations/claude-hooks.js",
+    "./claude-cli": "./dist/integrations/claude-cli.js",
     "./client": "./integrations/dsh-client.js",
     "./package.json": "./package.json",
     "./spi": "./dist/src/spi.js",
     "./policy": "./dist/src/policy.js"
+  },
+  "bin": {
+    "penro-claude": "./dist/integrations/claude-cli.js"
   },
   "engines": {
     "node": ">=22.18.0",
