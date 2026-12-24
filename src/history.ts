@@ -7,7 +7,7 @@ export interface HistoryPoint {
 }
 
 /** Read a saved version, or the moment a message first entered the conversation. */
-export function readPoint(current: State, storage: Storage, point: HistoryPoint): State {
+export function readPoint(current: State, storage: Storage, point: HistoryPoint, onBoundary?: (sequence: number) => void): State {
   let state = point.commit ? storage.readVersion(point.commit) : structuredClone(current);
   if (!point.through) return state;
   let id = point.through;
@@ -35,9 +35,14 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   if (!state.nodes[id].complete) throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
-    const commit = storage.versionAtNode(id, false);
-    const prior = commit ? storage.readVersion(commit) : undefined;
+    const nodeNum = Number(id.slice(1));
+    const versions = storage.versions();
+    const priorIdx = versions.findLastIndex((commit) => storage.versionMeta(commit)!.nextId <= nodeNum);
+    const prior = priorIdx >= 0 ? storage.readVersion(versions[priorIdx]) : undefined;
+    const nextCommit = versions[priorIdx + 1];
+    const nextMeta = nextCommit ? storage.versionMeta(nextCommit) : undefined;
     const { base, sequence } = storage.baseThroughWithSequence(id);
+    onBoundary?.(sequence);
     const originals = storage.originalsAt(sequence);
     // A tool group can first enter the live list before its last result arrives.
     if (!originals[id]?.complete) {
@@ -46,15 +51,36 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       originals[id] = complete;
     }
     state.nodes = { ...prior?.nodes, ...originals };
-    // Edits own their hidden source revisions even if the host later pruned them.
-    if (prior) for (const edit of prior.edits) {
-      if (edit.insertAfter) continue;
-      for (const source of edit.sources) state.nodes[source] = prior.nodes[source];
+    // An explicit summary can be newer than the raw boundary in a fork's
+    // seed list. Follow only its sources, never importing the later revision.
+    const unwind = (source: string): string[] => {
+      if (!source.startsWith('x') || Number(source.slice(1)) <= nodeNum) return [source];
+      const summary = current.nodes[source] ?? (nextCommit && storage.versionNodes(nextCommit, [source])[source]);
+      if (!summary) throw Error('Missing historical summary: ' + source);
+      return summary.sources.flatMap(unwind);
+    };
+    state.base = base.flatMap(unwind);
+    const missing = state.base.filter((source) => !state.nodes[source] && source.startsWith('x'));
+    if (missing.length && nextCommit) Object.assign(state.nodes, storage.versionNodes(nextCommit, missing));
+    // A fork can omit an ancestor with unrelated facts. Recover only the older
+    // edits and their pinned revisions from the first version carrying them.
+    const inherited = nextMeta?.edits.filter((edit) => edit.order < nodeNum);
+    if (nextMeta && inherited && inherited.length > (prior?.edits.length ?? 0)) {
+      const ids = inherited.flatMap((edit) => edit.replacement ? [...edit.sources, edit.replacement] : edit.sources);
+      Object.assign(state.nodes, storage.versionNodes(nextCommit, ids));
+      state.edits = inherited;
+      state.omittedCalls = nextMeta.omittedCalls;
+      state.receipts = nextMeta.receipts;
+    } else {
+      // Edits own their hidden source revisions even if the host later pruned them.
+      if (prior) for (const edit of prior.edits) {
+        if (edit.insertAfter) continue;
+        for (const source of edit.sources) state.nodes[source] = prior.nodes[source];
+      }
+      state.edits = prior?.edits ?? [];
+      state.omittedCalls = prior?.omittedCalls;
+      state.receipts = prior?.receipts;
     }
-    state.base = base;
-    state.edits = prior?.edits ?? [];
-    state.omittedCalls = prior?.omittedCalls;
-    state.receipts = prior?.receipts;
     state.commit = prior?.commit;
   } else if (!point.commit) {
     const commit = storage.versionAtNode(id, true);

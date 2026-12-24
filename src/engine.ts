@@ -246,6 +246,9 @@ export class UnifiedExpectedValueEngine {
     this.latest = n;
     if (request !== undefined) this.request = request;
   }
+  observedOutputTokens(): number | undefined {
+    return this.lastOutputTokens;
+  }
   compacted(event?: number | CompactionCommitEvent) {
     this.compactionCount++;
     if (typeof event === 'object' && event.kind === 'native') {
@@ -276,8 +279,8 @@ export class UnifiedExpectedValueEngine {
   ) {
     const commit = typeof event === 'object' ? event : undefined;
     const observedOut =
-      commit?.compactionOutputTokens && commit.compactionOutputTokens > 0
-        ? commit.compactionOutputTokens
+      commit?.compactionOutputTokens !== undefined
+        ? (commit.compactionOutputTokens > 0 ? commit.compactionOutputTokens : undefined)
         : this.lastOutputTokens;
     if (commit?.kind === 'append') this.appendCount++;
     if (commit?.kind === 'fold') this.foldCount++;

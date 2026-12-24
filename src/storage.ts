@@ -1,7 +1,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { currentIds, type Node, type State } from './messages.ts';
+import { canonicalJson, currentIds, messageIdentity, sourceMessages, type Edit, type Node, type State } from './messages.ts';
 
 type Meta = Omit<State, 'nodes' | 'commit'>;
 type Version = { id: string; parent?: string; meta: Meta; refs: Record<string, string> };
@@ -18,7 +18,8 @@ export class Storage {
   private facts = new Map<string, Node>();
   private originals = new Map<string, string>();
   private originalHistory: { sequence: number; id: string; key: string }[] = [];
-  private firstCompleteOriginals = new Map<string, string>();
+  private firstCompleteOriginals = new Map<string, { key: string; sequence: number }>();
+  private versionSequence = new Map<string, number>();
   private saved = new Map<string, Version>();
   private live: Live | undefined;
   private liveHistory: { sequence: number; value: Live }[] = [];
@@ -37,7 +38,11 @@ export class Storage {
         if (line) this.accept(JSON.parse(line));
       }
     }
-    if (this.live && !existsSync(join(this.directory, 'active.json'))) this.publishCache(this.live.session);
+    if (this.live && !existsSync(join(this.directory, 'active.json'))) {
+      const { session, nextId, base } = this.live;
+      const meta = this.active ? this.versionMeta(this.active) : undefined;
+      this.publishCache(session, Math.max(nextId, meta?.nextId ?? 0), base, meta?.edits ?? []);
+    }
   }
 
   private accept(event: Event): void {
@@ -48,9 +53,10 @@ export class Storage {
       this.originals.set(id, key);
       this.originalHistory.push({ sequence: this.sequence, id, key });
       if (!this.firstCompleteOriginals.has(id) && this.facts.get(key)?.complete === true)
-        this.firstCompleteOriginals.set(id, key);
+        this.firstCompleteOriginals.set(id, { key, sequence: this.sequence });
     } else if (event.kind === 'version') {
       this.saved.set(event.value.id, event.value);
+      this.versionSequence.set(event.value.id, this.sequence);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
     } else if (event.kind === 'adopt') this.active = event.version;
     else {
@@ -73,8 +79,13 @@ export class Storage {
   }
 
   firstCompleteOriginal(id: string): Node | undefined {
-    const key = this.firstCompleteOriginals.get(id);
-    return key === undefined ? undefined : structuredClone(this.facts.get(key));
+    return this.firstCompleteOriginalAt(id);
+  }
+
+  firstCompleteOriginalAt(id: string, maxSequence?: number): Node | undefined {
+    const entry = this.firstCompleteOriginals.get(id);
+    if (!entry || (maxSequence !== undefined && entry.sequence > maxSequence)) return undefined;
+    return structuredClone(this.facts.get(entry.key));
   }
 
   originalsAt(sequence: number): Record<string, Node> {
@@ -121,18 +132,17 @@ export class Storage {
   publish(state: State): void {
     const value = { session: state.session, nextId: state.nextId, base: [...state.base] };
     if (JSON.stringify(value) !== JSON.stringify(this.live)) this.appendEvent({ kind: 'live', value });
-    this.publishCache(state.session);
+    this.publishCache(state.session, state.nextId, state.base, state.edits);
   }
 
-  private publishCache(session: string): void {
-    const state = this.load(session);
+  private publishCache(session: string, nextId: number, base: string[], edits: Edit[]): void {
     const value = {
       schema_version: 1,
       session,
       through_sequence: this.sequence,
       adopted_version: this.active ?? null,
-      next_id: state.nextId,
-      active_ids: currentIds(state),
+      next_id: nextId,
+      active_ids: currentIds({ session, nextId, base, edits, nodes: {} }),
     };
     const text = JSON.stringify(value, null, 2) + '\n',
       file = join(this.directory, 'active.json');
@@ -154,7 +164,55 @@ export class Storage {
     const value = this.saved.get(commit);
     if (!value) throw new Error(`Unknown saved version: ${commit}`);
     this.appendEvent({ kind: 'adopt', version: commit });
-    this.publishCache(this.live?.session ?? value.meta.session);
+    const session = this.live?.session ?? value.meta.session;
+    const base = this.live?.base ?? value.meta.base;
+    const nextId = Math.max(value.meta.nextId, this.live?.nextId ?? 0);
+    // The adopt record is durable. A cache failure cannot undo it.
+    try {
+      this.publishCache(session, nextId, base, value.meta.edits);
+    } catch {
+      // The next publication rebuilds this derived file.
+    }
+  }
+
+  versionMeta(commit: string): Version['meta'] | undefined {
+    return this.saved.get(commit)?.meta;
+  }
+
+  versionNodes(commit: string, ids: Iterable<string>): Record<string, Node> {
+    const version = this.saved.get(commit);
+    if (!version) throw new Error(`Unknown saved version: ${commit}`);
+    const nodes: Record<string, Node> = {};
+    const stack = [...ids];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (Object.hasOwn(nodes, id)) continue;
+      const node = this.facts.get(version.refs[id]);
+      if (!node) throw new Error(`Unknown message node: ${id}`);
+      nodes[id] = structuredClone(node);
+      for (const source of node.sources) stack.push(source);
+    }
+    return nodes;
+  }
+
+  findVersionWithReceipt(callId: string): string | undefined {
+    return this.versions().find((id) => Object.hasOwn(this.saved.get(id)!.meta.receipts ?? {}, callId));
+  }
+
+  versionEditSources(commit: string | undefined, callId: string): { ids: string[]; fingerprints: string[] }[] | undefined {
+    const target = commit ?? this.findVersionWithReceipt(callId);
+    if (!target) return undefined;
+    const version = this.saved.get(target);
+    if (!version || !Object.hasOwn(version.meta.receipts ?? {}, callId)) return undefined;
+    const previous = version.parent ? this.versionMeta(version.parent) : undefined;
+    const priorOrders = new Set(previous?.edits.map((edit) => edit.order));
+    const edits = version.meta.edits.filter((edit) => !priorOrders.has(edit.order));
+    const nodes = this.versionNodes(target, edits.flatMap((edit) => edit.sources));
+    const state = { ...version.meta, nodes };
+    return edits.map((edit) => {
+      const messages = edit.sources.flatMap((id) => sourceMessages(state, id));
+      return { ids: messages.map((m) => m.id), fingerprints: messages.map((m) => canonicalJson(m.content)) };
+    });
   }
 
   readVersion(commit: string): State {
@@ -204,12 +262,23 @@ export class Storage {
     throw new Error(`No historical message position: ${id}`);
   }
 
-  seed(state: State, parent: Storage): string {
+  seed(state: State, parent: Storage, maxSequence?: number): string {
     if (this.sequence || existsSync(join(this.directory, 'history.txt')))
       throw Error('Fork destination is not empty');
     // A fact in the log is readable even when no visible version refers to it.
     // Write only selected revisions, then retain ancestors wholly contained in them.
-    for (const node of Object.values(state.nodes)) this.remember(node);
+    if (state.origin?.commit && maxSequence === undefined)
+      maxSequence = parent.versionSequence.get(state.origin.commit);
+    for (const node of Object.values(state.nodes)) {
+      const messages = node.messages;
+      const first = messages && node.complete ? parent.firstCompleteOriginalAt(node.id, maxSequence) : undefined;
+      if (messages && first?.messages && first.messages.length === messages.length &&
+          first.messages.every((m, i) => messageIdentity(m) === messageIdentity(messages[i]))) {
+        const key = this.remember(first);
+        if (this.originals.get(node.id) !== key) this.appendEvent({ kind: 'original', id: node.id, key });
+      }
+      this.remember(node);
+    }
     for (const id of parent.chain(state.origin?.commit)) {
       const version = parent.saved.get(id)!;
       if (!Object.values(version.refs).every((key) => this.facts.has(key))) continue;

@@ -86,6 +86,15 @@ export function groupMessages(
   let block: Message[] = [];
   const open = new Set<string>();
   for (const message of messages) {
+    if (message.replacement) {
+      if (block.length) {
+        groups.push(block);
+        block = [];
+        open.clear();
+      }
+      groups.push([message]);
+      continue;
+    }
     if (!block.length && !message.calls?.length) {
       groups.push([message]);
       continue;
@@ -145,12 +154,44 @@ export function applyEdit(current: string[], edit: Edit): string[] {
 
 /** Replay accepted replacements on the supplied host list. */
 export function currentIds(state: State): string[] {
-  return state.edits.reduce(applyEdit, [...state.base]);
+  let current = [...state.base];
+  const bySource = new Map<string, Edit>();
+  const replacements = new Set<string>();
+  function flush() {
+    if (!bySource.size) return;
+    const next: string[] = [];
+    const emitted = new Set<Edit>();
+    for (const id of current) {
+      const edit = bySource.get(id);
+      if (!edit) next.push(id);
+      else if (edit.replacement && !emitted.has(edit)) {
+        next.push(edit.replacement);
+        emitted.add(edit);
+      }
+    }
+    current = next;
+    bySource.clear();
+    replacements.clear();
+  }
+  for (const edit of state.edits) {
+    if (edit.insertAfter) {
+      flush();
+      current = applyEdit(current, edit);
+      continue;
+    }
+    // Dependent folds and overlapping edits must see the preceding result.
+    if (edit.sources.some((id) => replacements.has(id) || bySource.has(id))) flush();
+    for (const id of edit.sources) bySource.set(id, edit);
+    if (edit.replacement) replacements.add(edit.replacement);
+  }
+  flush();
+  return current;
 }
 
-export function selectRange(current: string[], start: string, end: string): string[] {
-  const first = current.indexOf(start);
-  const last = end === '@end' ? current.length - 1 : current.indexOf(end);
+export function selectRange(current: string[], start: string, end: string, indexById?: ReadonlyMap<string, number>): string[] {
+  const position = (id: string) => indexById ? indexById.get(id) ?? -1 : current.indexOf(id);
+  const first = position(start);
+  const last = end === '@end' ? current.length - 1 : position(end);
   const missing = [
     ...(first < 0 ? [`start_id=${JSON.stringify(start)}`] : []),
     ...(last < 0 && end !== '@end' ? [`end_id=${JSON.stringify(end)}`] : []),
@@ -174,4 +215,15 @@ export function sourceMessages(state: State, id: string, original?: (id: string)
   if (!node) throw new Error(`Unknown message node: ${id}`);
   if (node.messages) return original?.(id)?.messages ?? node.messages;
   return node.sources.flatMap((source) => sourceMessages(state, source, original));
+}
+
+/** Internal comparison key. JSON handles array order and omitted properties. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const prototype = Object.getPrototypeOf(item);
+    if (prototype !== Object.prototype && prototype !== null) return item;
+    const record = item as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+  });
 }

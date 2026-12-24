@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { replacementReceipt } from './prompts.ts';
 import { resolve } from 'node:path';
 import {
+  canonicalJson,
   currentIds,
   groupMessages,
   messageIdentity,
@@ -24,21 +25,46 @@ export interface Change {
   replacement_markdown?: string;
 }
 
+export { canonicalJson } from './messages.ts';
+
+function canonicalJsonString(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return canonicalJson(parsed);
+  } catch {
+    // Plain text and malformed JSON retain their exact spelling.
+  }
+  return raw;
+}
+
+function normalizeMessageForKey(message: Message): Message {
+  const { representationDowngrade, ...normalized } = message;
+  if (message.bodyContent !== undefined) normalized.bodyContent = canonicalJsonString(message.bodyContent);
+  if (message.callContents) {
+    normalized.callContents = Object.fromEntries(Object.entries(message.callContents).map(([id, raw]) => {
+      const offset = raw.indexOf(' ') + 1;
+      return [id, raw.slice(0, offset) + canonicalJsonString(raw.slice(offset))];
+    }));
+  }
+  return normalized;
+}
+
 function groupIdentity(messages: Message[]): string {
-  return JSON.stringify(messages.map((m) => [
+  return canonicalJson(messages.map(normalizeMessageForKey).map((m) => [
     messageIdentity(m), m.role, m.calls, m.resultFor, m.isError, m.part, m.replacement,
-    m.callContents && Object.entries(m.callContents).sort(), m.bodyContent,
-    m.resultErrors && Object.entries(m.resultErrors).sort(),
+    m.callContents, m.bodyContent, m.resultErrors,
     m.resultContents && Object.keys(m.resultContents).sort(),
   ]));
 }
 
 function contentKey(messages: Message[]): string {
-  return JSON.stringify(messages.map((message) => {
-    if (!('representationDowngrade' in message)) return message;
-    const { representationDowngrade, ...content } = message;
-    return content;
-  }));
+  return canonicalJson(messages.map(normalizeMessageForKey));
+}
+
+function stripThinkingKey(messages: Message[]): string {
+  return contentKey(messages.map((message) => Array.isArray(message.content)
+    ? { ...message, content: message.content.filter((block) => block.type !== 'thinking') }
+    : message));
 }
 
 function isRepresentationDowngradeOf(previous: Message[], next: Message[]): boolean {
@@ -99,6 +125,15 @@ export class Runtime {
       markHidden(replacement);
     }
     const covered = new Set(visitedHidden);
+    const coveredOriginals = new Map<string, Message[]>();
+    for (const id of covered) {
+      for (const original of this.state.nodes[id].messages ?? []) {
+        const identity = messageIdentity(original);
+        const matches = coveredOriginals.get(identity) ?? [];
+        matches.push(original);
+        coveredOriginals.set(identity, matches);
+      }
+    }
     for (const id of currentIds(this.state)) {
       if (this.state.nodes[id].text !== undefined) markHidden(id);
     }
@@ -108,12 +143,18 @@ export class Runtime {
       }
     }
     const previousBase = new Set(this.state.base);
+    const receipts = this.state.receipts ?? {};
+    const hiddenWithoutThinking = new Map<string, string>();
     const incomplete = new Map<string, Node>();
     const hasDowngrades = messages.some((message) => message.representationDowngrade === true);
     const revisions = new Map<string, Node[]>();
     for (const node of Object.values(this.state.nodes)) {
       if (!node.messages) continue;
-      known.set(contentKey(node.messages), node.id);
+      const content = contentKey(node.messages);
+      if (!known.has(content) || previousBase.has(node.id)) known.set(content, node.id);
+      if (visitedHidden.has(node.id) && node.messages.some((m) => m.calls?.length ||
+          (Array.isArray(m.content) && m.content.some((block) => block.type === 'thinking'))))
+        hiddenWithoutThinking.set(stripThinkingKey(node.messages), node.id);
       if (!node.complete && !visitedHidden.has(node.id)) {
         if (previousBase.has(node.id)) incomplete.set(node.messages[0].id, node);
         continue;
@@ -126,33 +167,49 @@ export class Runtime {
     }
     const base: string[] = [];
     const added: Node[] = [];
-    for (const group of groupMessages(messages, new Set(Object.keys(this.state.receipts ?? {})))) {
+    for (const group of groupMessages(messages, new Set(Object.keys(receipts)))) {
       if (group[0].replacement) {
         base.push(group[0].replacement);
         continue;
       }
-      let id = known.get(contentKey(group));
-      if (!id) {
-        const candidates = group.some((m) => m.representationDowngrade === true)
-          ? (revisions.get(groupIdentity(group)) ?? []).filter((node) => isRepresentationDowngradeOf(node.messages!, group))
-          : [];
+      if (coveredOriginals.size && !isComplete(group) && group.every((m) =>
+        coveredOriginals.get(messageIdentity(m))?.some((original) =>
+          stripThinkingKey([m]) === stripThinkingKey([original]) ||
+          (m.representationDowngrade === true && isRepresentationDowngradeOf([original], [m]))))) continue;
+      const key = contentKey(group);
+      let id = known.get(key);
+      let rewrite = false;
+      if (group.some((m) => m.representationDowngrade === true)) {
+        const candidates = (revisions.get(groupIdentity(group)) ?? [])
+          .filter((node) => isRepresentationDowngradeOf(node.messages!, group));
         const live = candidates.filter((node) => previousBase.has(node.id));
-        const matching = live.length ? live : candidates;
+        const exact = live.find((node) => contentKey(node.messages!) === key);
+        if (exact) id = exact.id;
+        else if (live.length === 1) {
+          id = live[0].id;
+          rewrite = true;
+        } else if (!id && candidates.length === 1) {
+          id = candidates[0].id;
+          rewrite = true;
+        }
+      }
+      if (!id && hiddenWithoutThinking.size) id = hiddenWithoutThinking.get(stripThinkingKey(group));
+      if (!id) {
         const prefix = incomplete.get(group[0].id);
-        if (matching.length === 1) id = matching[0].id;
-        else if (prefix?.messages && prefix.messages.length < group.length &&
+        if (prefix?.messages && prefix.messages.length < group.length &&
             isRepresentationDowngradeOf(prefix.messages, group.slice(0, prefix.messages.length))) id = prefix.id;
         id ??= `r${String(this.state.nextId++).padStart(6, '0')}`;
-        // Hidden revisions retain the snapshot's evidence even on a marked downgrade.
-        if (!visitedHidden.has(id)) {
-          this.state.nodes[id] = {
-            id,
-            messages: structuredClone(group),
-            sources: [],
-            complete: isComplete(group),
-          };
-          added.push(this.state.nodes[id]);
-        }
+        rewrite = true;
+      }
+      // Hidden revisions retain the snapshot's evidence even on a marked downgrade.
+      if (rewrite && !visitedHidden.has(id)) {
+        this.state.nodes[id] = {
+          id,
+          messages: structuredClone(group),
+          sources: [],
+          complete: isComplete(group),
+        };
+        added.push(this.state.nodes[id]);
       }
       if (!covered.has(id)) base.push(id);
     }
@@ -162,14 +219,15 @@ export class Runtime {
   }
 
   /** Anchor the correction at the current tail, leaving earlier summaries byte-for-byte intact. */
-  appendCorrection(target: string, text: string, callId?: string) {
+  appendCorrection(target: string, text: string, callId?: string, adopt = true) {
     const tail = this.view().at(-1);
     if (!tail) throw Error('No correction anchor');
     const body = `Correction to ${target}: ${text}`;
     // A hosted correction consumes only its own pending call.
-    if (callId) return this.replace([
-      { start_id: tail.id, end_id: '@end', replacement_markdown: body },
-    ], undefined, callId);
+    if (callId) {
+      const edits = [{ start_id: tail.id, end_id: '@end', replacement_markdown: body }];
+      return adopt ? this.replace(edits, undefined, callId) : this.prepare(edits, undefined, undefined, callId);
+    }
     if (!tail.complete) throw Error('Finish pending tools before correcting a summary');
     const candidate = structuredClone(this.state);
     const id = this.nextSummaryId(0);
@@ -178,8 +236,9 @@ export class Runtime {
     const edit = { sources: [tail.id], replacement: id, order: candidate.nextId++, insertAfter: true };
     candidate.edits.push(edit);
     const commit = this.storage.commit(candidate, [node]);
-    this.adopt(commit);
-    return { messages: this.view(), commit, changes: [edit] };
+    if (adopt) this.adopt(commit);
+    const messages = adopt ? this.view() : currentIds(candidate).map((key) => ({ ...candidate.nodes[key], commit }));
+    return { messages, commit, changes: [edit] };
   }
 
   replace(
@@ -239,6 +298,7 @@ export class Runtime {
         );
       }
     }
+    const indexById = new Map(current.map((id, i) => [id, i]));
     const used = new Set<string>();
     const prepared = changes.map((change, index) => {
       try {
@@ -252,7 +312,7 @@ export class Runtime {
           throw new Error(
             'end_id="@end" has no completed node to select. Only completed nodes in the current index can be replaced.',
           );
-        const sources = selectRange(current, change.start_id, end);
+        const sources = selectRange(current, change.start_id, end, indexById);
         for (const id of sources) {
           if (used.has(id))
             throw new Error(
@@ -351,7 +411,10 @@ export class Runtime {
   }
 
   adopt(commit: string): void {
-    const saved = this.storage.readVersion(commit);
+    this.publishCandidate(this.storage.readVersion(commit), commit);
+  }
+
+  private publishCandidate(saved: State, commit: string): void {
     // Do not expose a successful edit/receipt if publishing its projection fails.
     // The commit object already exists; activate it only after publication succeeds.
     try {
@@ -369,16 +432,19 @@ export class Runtime {
     this.alignPublished(callId, commit, new Set());
   }
 
+  pendingEditSources(callId: string, commit?: string) {
+    return this.storage.versionEditSources(commit, callId);
+  }
+
   /** @internal Preserve only verified summaries if a host published part of a batch. */
   alignPublished(callId: string, commit: string | undefined, published: ReadonlySet<string>): void {
     if (!this.state.receipts?.[callId]) return;
+    const target = commit ?? this.storage.findVersionWithReceipt(callId);
     const versions = this.storage.versions();
-    const position = commit ? versions.indexOf(commit) : versions.findIndex((id) =>
-      this.storage.readVersion(id).receipts?.[callId] !== undefined,
-    );
+    const position = target ? versions.indexOf(target) : -1;
     if (position < 0) return;
-    const saved = this.storage.readVersion(versions[position]);
-    const previous = position > 0 ? this.storage.readVersion(versions[position - 1]) : undefined;
+    const saved = this.storage.versionMeta(versions[position])!;
+    const previous = position > 0 ? this.storage.versionMeta(versions[position - 1]) : undefined;
     const priorOrders = new Set(previous?.edits.map((edit) => edit.order));
     const discarded = new Set(saved.edits.filter((edit) => !priorOrders.has(edit.order) &&
       !(edit.replacement && published.has(edit.replacement))).map((edit) => edit.order));
@@ -389,7 +455,8 @@ export class Runtime {
       edits: this.state.edits.filter((edit) => !discarded.has(edit.order)),
       receipts,
     };
-    this.adopt(this.storage.commit(candidate, [], 'Reconcile unapplied host edit'));
+    candidate.commit = this.storage.commit(candidate, [], 'Reconcile unapplied host edit');
+    this.publishCandidate(candidate, candidate.commit);
   }
 
   get receipts(): Readonly<Record<string, string>> {
@@ -462,7 +529,10 @@ export class Runtime {
   }
 
   fork(options: { session: string; directory: string; point: HistoryPoint }): void {
-    const selected = retainedState(readPoint(this.state, this.storage, options.point));
+    let boundary: number | undefined;
+    const selected = retainedState(readPoint(this.state, this.storage, options.point, (sequence) => {
+      boundary = sequence;
+    }));
     const retained = Object.values(selected.nodes).flatMap((node) => node.messages ?? []);
     const sharedEnvelopes = new Set(retained.map((message) => message.id));
     const retainedParts = new Set(retained.map(messageIdentity));
@@ -489,6 +559,6 @@ export class Runtime {
       },
     };
     const storage = new Storage(options.directory);
-    storage.seed(child, this.storage);
+    storage.seed(child, this.storage, boundary);
   }
 }
