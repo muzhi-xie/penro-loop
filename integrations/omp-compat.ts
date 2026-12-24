@@ -1,16 +1,29 @@
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 const range = String.raw`(?:-\d+|L?\d+(?:(?:-|\.\.)(?:L?\d+)?|\+L?\d+)?)`;
 // Only a comma list makes 20:40 a range rather than two separate suffixes.
 const chunk = `(?:raw:)?(?:${range}|\\d+:\\d+)(?::raw)?`;
 const selector = new RegExp(`:(?:raw|(?:raw:)?${range}(?::raw)?|${chunk}(?:,:?${chunk})+)$`, 'i');
 
-function stripSelector(path: string) {
-  return /^\s*[a-z][\w+.-]*:\/\//i.test(path) ? path : path.replace(selector, '');
-}
-
-export function ompArguments(tool: string, args: any) {
-  if ((tool !== 'read' && tool !== 'grep') || typeof args?.path !== 'string') return args;
-  const path = tool === 'grep' ? args.path.replace(/[^;]+/g, stripSelector) : stripSelector(args.path);
-  return path === args.path ? args : { ...args, path };
+// Only telemetry sees these paths. Prefer real filenames over ambiguous OMP syntax.
+export function ompArguments<T extends object>(tool: string, args: T, cwd?: string) {
+  if ((tool !== 'read' && tool !== 'grep') || !args || typeof args !== 'object' ||
+      !('path' in args) || typeof args.path !== 'string') return args;
+  const raw: string = args.path;
+  const grep = tool === 'grep';
+  const exists = (name: string) => existsSync(cwd ? resolve(cwd, name) : name);
+  function target(name: string) {
+    if (/^\s*[a-z][\w+.-]*:\/\//i.test(name)) return name;
+    const bare = name.replace(selector, '');
+    const exclusion = grep && /^\s*!/.test(name);
+    if ((bare !== name || exclusion) && exists(name)) return name;
+    return exclusion && (bare === name || !exists(bare)) ? '' : bare;
+  }
+  const path = grep && raw.includes(';')
+    ? exists(raw) ? raw : raw.split(';').map(target).filter(Boolean).join(';')
+    : target(raw);
+  return path === raw ? args : { ...args, path };
 }
 
 export function ompToolArgs(args: Record<string, any>): Record<string, any> {

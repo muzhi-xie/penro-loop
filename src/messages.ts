@@ -32,6 +32,8 @@ export interface Node {
   messages?: Message[];
   text?: string;
   sources: string[];
+  /** Additional evidence transferred by a simultaneous deletion, not replacement sources. */
+  evidence?: string[];
   complete: boolean;
   commit?: string;
   hostKey?: string;

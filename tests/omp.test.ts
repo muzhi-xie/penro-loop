@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import omp from '../integrations/omp.ts';
 import { session } from './session.ts';
@@ -58,9 +58,11 @@ async function host(t: TestContext) {
   };
   const ctx = {
     cwd: o.workspace, sessionManager, model: { id: 'test', api: 'openai-responses', contextWindow: 128000 },
+    agent: { kind: 'main', id: 'owner' }, isIdle: () => false,
     getContextBreakdown: async () => ({ thresholdTokens: undefined as number | undefined }),
   };
-  const fire = (type: string, event = {}) => hooks[type]?.({ type, ...event }, ctx);
+  const fire = (type: string, event = {}, agent = ctx.agent) =>
+    hooks[type]?.({ type, ...event }, agent === ctx.agent ? ctx : { ...ctx, agent });
   const view = async () => {
     const event = structuredClone(sessionManager.buildSessionContext());
     return ((await fire('context', event)) ?? event).messages;
@@ -92,7 +94,7 @@ async function host(t: TestContext) {
     const result = await execute('edit', args);
     const receipt = { role: 'toolResult', toolCallId: 'edit', toolName: tool.name, content: result.content };
     branch.push({ type: 'message', id: 'result' + sequence, message: receipt });
-    fire('turn_end', { message, toolResults: [receipt] });
+    await fire('turn_end', { message, toolResults: [receipt] });
   }
   return { branch, fire, view, status, lookup, replace, open, header, archive, execute, ctx, tools };
 }
@@ -236,11 +238,17 @@ test('OMP forks the selected pre-clear history, never the active session or the 
   branch.splice(0, Infinity, ...past);
   Object.assign(header, { id: 'partial', parentSession: file });
   await fire('session_branch', { previousSessionFile: file });
-  assert.deepEqual(await view(), inherited);
+  const partial = await view();
+  assert.match(partial[1].content, /condensed facts/);
+  assert.deepEqual(partial.slice(2), inherited.slice(2));
+  assert.ok(partial[1].content.includes(join(ctx.cwd, '.penro', header.id, 'history.txt')));
   assert.doesNotMatch(archive(), /private-/);
   Object.assign(header, { id: 'cli', parentSession: 'one', forkTrigger: 'fork' });
   await fire('session_start');
-  assert.deepEqual(await view(), inherited);
+  const cli = await view();
+  assert.match(cli[1].content, /condensed facts/);
+  assert.deepEqual(cli.slice(2), inherited.slice(2));
+  assert.ok(cli[1].content.includes(join(ctx.cwd, '.penro', header.id, 'history.txt')));
   assert.doesNotMatch(archive(), /private-/);
   Object.assign(header, { id: 'unknown', parentSession: 'missing' });
   await fire('session_switch', { reason: 'fork' });
@@ -287,7 +295,10 @@ for (const [window, budget] of [[400000, 340000], [1000000, 690000]]) {
     branch.push({ type: 'message', id: 'evidence', message: { role: 'assistant', content: 'evidence '.repeat(12000) } },
       { type: 'message', id: 'next', message: { role: 'user', content: 'next' } });
     await fire('before_agent_start', { systemPrompt: [] });
-    fire('assistant_message', { message: { role: 'assistant', usage: { input: budget - 1000, output: 100 } } });
+    await fire('agent_start');
+    const message = { role: 'assistant', usage: { input: budget - 1000, output: 100 } };
+    fire('assistant_message', { message });
+    await fire('turn_end', { message, toolResults: [{ role: 'toolResult' }] });
     assert.match((await view()).at(-1).content, /Context space is low \(~1\.0K/);
   });
 }
@@ -382,7 +393,9 @@ test('OMP occupancy without token counts drives pressure but not the cache denom
   ctx.model.id = 'kiro';
   ctx.getContextBreakdown = async () => ({ thresholdTokens: 90000 });
   const usage = { input: 0, cacheRead: 0, tokensMissing: true, contextTokens: 89000, output: 0 };
-  fire('assistant_message', { message: { role: 'assistant', usage } });
+  const message = { role: 'assistant', usage };
+  fire('assistant_message', { message });
+  await fire('turn_end', { message, toolResults: [{ role: 'toolResult' }] });
   const stats = await status();
   assert.equal(stats.input, 89000);
   assert.equal(stats.cacheHitRate, 0.5);
@@ -390,6 +403,7 @@ test('OMP occupancy without token counts drives pressure but not the cache denom
   assert.match((await view()).at(-1).content, /Context space is low \(~1\.0K/);
   fire('agent_end', { willContinue: true });
   ctx.getContextBreakdown = async () => ({ thresholdTokens: 120000 });
+  await fire('agent_start');
   assert.equal((await view()).at(-1).content, 'next');
   ctx.getContextBreakdown = async () => ({ thresholdTokens: 90000 });
   await fire('before_agent_start', { systemPrompt: [] });
@@ -409,10 +423,157 @@ test('OMP Cursor Direct projects prior edits, disables only Penro, and respects 
   await assert.rejects(execute('edit', { action: 'replace', changes: [] }), /unavailable/);
   ctx.model.api = 'openai-responses';
   assert.match((await fire('before_agent_start', start)).systemPrompt[1], /penro_context/);
+  tools.push('video_read');
   ctx.model.api = 'cursor-agent';
-  await view();
+  await fire('before_agent_start', start);
+  tools.splice(tools.indexOf('video_read'), 1, 'think');
+  ctx.model.api = 'openai-responses';
+  await fire('before_agent_start', start);
+  assert.deepEqual(tools, ['read', 'think', 'penro_context']);
+  ctx.model.api = 'cursor-agent';
+  await fire('before_agent_start', start);
+  assert.deepEqual(tools, ['read', 'think']);
   tools.length = 0;
   ctx.model.api = 'openai-responses';
   assert.equal(await fire('before_agent_start', start), undefined);
   assert.deepEqual(tools, []);
+});
+
+test('OMP offloads only model-facing results owned by the current agent', async t => {
+  const { fire, ctx, status, header } = await host(t);
+  const path = join(ctx.cwd, '.penro', header.id, 'tool-out');
+  const text = JSON.stringify({ raw: '0123456789'.repeat(21000) });
+  const event = { toolName: 'read', toolCallId: 'read', input: { path: 'data.json:raw' },
+    content: [{ type: 'text', text }] };
+  for (const id of ['btw', 'advisor'])
+    assert.equal(await fire('tool_result', event, { kind: 'sub', id }), undefined);
+  assert.equal(await fire('tool_result', { ...event, parentToolCallId: 'eval' }), undefined);
+  assert.equal(event.content[0].text, text);
+  assert.deepEqual(readdirSync(path), []);
+  assert.equal((await status()).bash_ingress_offload_count, 0);
+  const result = await fire('tool_result', event);
+  const file = join(path, readdirSync(path)[0]);
+  assert.ok(result.content[0].text.includes(file));
+  assert.equal(readFileSync(file, 'utf8'), text);
+  assert.equal((await status()).bash_ingress_offload_count, 1);
+});
+
+test('OMP request export and native prefix projections do not ingest reads, even when repeated', async t => {
+  const { branch, ctx, archive, status, view, fire, tools, header } = await host(t);
+  tools.length = 0;
+  await fire('before_agent_start', { systemPrompt: [] });
+  await fire('agent_start');
+  const text = 'evidence '.repeat(25000);
+  const directory = join(ctx.cwd, '.penro', header.id);
+  await fire('tool_result', { toolName: 'read', input: { path: 'out.txt' }, content: [{ type: 'text', text }] });
+  const filename = join(directory, 'tool-out', readdirSync(join(directory, 'tool-out'))[0]);
+  const paths = [filename, join(directory, 'history.txt')];
+  const content = paths.map((path, i) => ({ type: 'toolCall', name: 'read', id: 'read' + i, arguments: { path } }));
+  const message = { role: 'assistant', content, usage: { input: 108000, output: 12 }, stopReason: 'toolUse' };
+  fire('assistant_message', { message });
+  const toolResults = content.map(c => ({ role: 'toolResult', toolCallId: c.id,
+    toolName: 'read', content: [{ type: 'text', text: 'only after completion' }] }));
+  branch.push({ type: 'message', id: 'call', message });
+  toolResults.forEach((m, i) => branch.push({ type: 'message', id: 'read' + i, message: m }));
+  const journal = archive(), before = await status();
+  ctx.isIdle = () => true;
+  const messages = await view();
+  await fire('context', { messages: messages.slice(0, 3) });
+  assert.deepEqual(await view(), messages);
+  assert.deepEqual(await status(), before);
+  assert.equal(archive(), journal);
+  ctx.isIdle = () => false;
+  await fire('turn_end', { message, toolResults });
+  assert.equal((await status()).archive_miss_count, 1);
+  assert.equal((await status()).offload_reread_count, 1);
+  assert.equal((await view()).at(-1).role, 'toolResult');
+});
+
+for (const event of ['session_tree', 'session_clear']) {
+  test(`OMP ${event} discards stale pressure without losing accumulated cost`, async t => {
+    const { branch, fire, view, status } = await host(t);
+    const message = { role: 'assistant', usage: { input: 108000, cacheRead: 100, output: 12, cost: { total: 1 } } };
+    fire('assistant_message', { message });
+    branch.push({ type: 'message', id: 'big', message: { role: 'assistant', content: 'evidence '.repeat(15000) } },
+      { type: 'message', id: 'question', message: { role: 'user', content: 'next' } });
+    await fire('before_agent_start', { systemPrompt: [] });
+    const notice = (await view()).at(-1);
+    assert.match(notice.content, /Context space is low/);
+    assert.equal(notice.attribution, 'agent');
+    assert.equal(notice.synthetic, true);
+    if (event === 'session_tree') branch.splice(1);
+    else branch.push({ type: 'reset_boundary', id: 'clear' });
+    await fire(event);
+    const stats = await status();
+    assert.equal(stats.input, undefined);
+    assert.equal(stats.lastCached, undefined);
+    assert.equal(stats.reportedCost, 1);
+    assert.equal(stats.requests, 1);
+    await fire('before_agent_start', { systemPrompt: [] });
+    assert.doesNotMatch(JSON.stringify(await view()), /Context space is low/);
+  });
+}
+
+test('in-memory OMP branch keeps recoverable summaries without its parent directory', async t => {
+  const { fire, header, ctx, replace, view, archive } = await host(t);
+  await replace();
+  const parent = join(ctx.cwd, '.penro', header.id);
+  await fire('session_before_branch', { reason: 'fork', entryId: 'result1' });
+  header.id = 'memory';
+  await fire('session_branch', { reason: 'fork' });
+  rmSync(parent, { recursive: true });
+  const messages = await view();
+  const summary = messages[1];
+  assert.match(summary.content, /condensed facts/);
+  assert.equal(summary.attribution, 'agent');
+  assert.equal(summary.synthetic, true);
+  const [, file, start, end] = summary.content.match(/→ (.+\/history\.txt):(\d+)-(\d+)/);
+  assert.equal(file, join(ctx.cwd, '.penro', header.id, 'history.txt'));
+  assert.match(archive('history.txt').split('\n').slice(+start - 1, +end).join('\n'), /facts/);
+  assert.ok(!archive().includes(join(parent, 'history.txt')));
+  assert.equal(messages.at(-1).attribution, 'agent');
+  assert.equal(messages.at(-1).synthetic, true);
+});
+
+test('a fork never imports a pre-shake source or its replacement into any readable archive', async t => {
+  const { branch, fire, header, replace, archive, view } = await host(t);
+  const secret = 'only in old thinking';
+  const row = branch[1];
+  assert.ok('message' in row);
+  row.message = { role: 'assistant', content: [{ type: 'text', text: 'facts: ' + secret }] };
+  await replace(false, { text: 'removed summary ' + secret });
+  assert.ok(archive().includes(secret));
+  row.message = { role: 'assistant', content: [], excludeFromContext: true };
+  Object.assign(header, { id: 'after-shake', parentSession: 'one', forkTrigger: 'fork' });
+  await fire('session_switch', { reason: 'fork' });
+  for (const file of ['history.jsonl', 'history.txt', 'active.json']) assert.ok(!archive(file).includes(secret));
+  assert.ok(!JSON.stringify(await view()).includes(secret));
+});
+
+test('a fork excludes unrelated hidden rows without dropping retained edits or offload bytes', async t => {
+  const { branch, fire, header, replace, archive, view, ctx, open } = await host(t);
+  await replace();
+  const row = branch[0];
+  assert.ok('message' in row);
+  row.message = { ...row.message, excludeFromContext: true };
+  const text = 'evidence '.repeat(25000), input = { path: 'retained.txt' };
+  const call = { type: 'toolCall', name: 'read', id: 'retained', arguments: input };
+  const preview = await fire('tool_result', { toolName: 'read', input, content: [{ type: 'text', text }] });
+  const result = { role: 'toolResult', toolName: 'read', toolCallId: call.id, content: preview.content };
+  branch.push({ type: 'message', id: 'read', message: { role: 'assistant', content: [call] } },
+    { type: 'message', id: 'retained', message: result });
+  await fire('agent_end');
+  const parent = join(ctx.cwd, '.penro', header.id);
+  Object.assign(header, { id: 'retained', parentSession: header.id, forkTrigger: 'fork' });
+  await fire('session_switch', { reason: 'fork' });
+  rmSync(parent, { recursive: true });
+  open();
+  await fire('session_start');
+  const messages = await view();
+  assert.match(messages[0].content, /condensed facts/);
+  const root = join(ctx.cwd, '.penro', header.id, 'tool-out');
+  const file = join(root, readdirSync(root)[0]);
+  assert.ok(messages.at(-1).content[0].text.includes(file));
+  assert.equal(readFileSync(file, 'utf8'), text);
+  assert.ok(!archive('history.txt').includes(join(parent, 'tool-out')));
 });

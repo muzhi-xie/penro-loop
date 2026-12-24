@@ -8,8 +8,8 @@ export interface HistoryPoint {
 
 /** Read a saved version, or the moment a message first entered the conversation. */
 export function readPoint(current: State, storage: Storage, point: HistoryPoint): State {
-  let state = point.commit ? storage.readVersion(point.commit) : structuredClone(current);
-  if (!point.through) return state;
+  let state = point.commit ? storage.readVersion(point.commit) : current;
+  if (!point.through) return point.commit ? state : structuredClone(state);
   let id = point.through;
   if (!state.nodes[id]) {
     const matches = Object.values(state.nodes).filter((node) =>
@@ -32,16 +32,9 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   if (!state.nodes[id].complete) throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
-    const commit = storage.versionAtNode(id, false);
-    const prior = commit ? storage.readVersion(commit) : undefined;
-    if (prior) Object.assign(state.nodes, prior.nodes);
-    state.base = storage.baseThrough(id);
-    state.edits = prior?.edits ?? [];
-    state.omittedCalls = prior?.omittedCalls;
-    state.receipts = prior?.receipts;
-    state.commit = prior?.commit;
+    state = storage.load(current.session, storage.baseThrough(id));
   } else if (!point.commit) {
-    const commit = storage.versionAtNode(id, true);
+    const commit = storage.versionAtNode(id);
     if (!commit) throw new Error(`No version contains summary: ${id}`);
     state = storage.readVersion(commit);
   }
@@ -65,6 +58,27 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   if (replay.length !== prefix.length || replay.some((node, i) => node !== prefix[i]))
     throw Error('Cannot isolate the selected historical prefix.');
   return selected;
+}
+
+/** Keep only edits whose entire source graph is authorized by the child. */
+export function projectedState(
+  state: State, groups: string[], through: boolean, dependencies: Map<string, string[]>,
+): State {
+  const allowed = new Set(groups);
+  const valid = new Map<string, boolean>();
+  function matches(id: string): boolean {
+    if (valid.has(id)) return valid.get(id)!;
+    const node = state.nodes[id];
+    const keep = !!node && (node.messages ? allowed.has(id) : node.sources.every(matches)) &&
+      ((node.evidence ?? dependencies.get(id))?.every(matches) ?? true);
+    valid.set(id, keep);
+    return keep;
+  }
+  const base = (through ? state.base : groups).filter(matches);
+  const edits = state.edits.filter((edit) =>
+    edit.sources.every(matches) && (!edit.replacement || matches(edit.replacement)),
+  );
+  return retainedState({ ...state, base, edits }, (id) => state.nodes[id]);
 }
 
 /** Copy only the selected past and its sources; the parent's future stays there. */

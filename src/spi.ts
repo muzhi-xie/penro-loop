@@ -65,7 +65,7 @@ function modelSettings(options: HostOptions) {
 }
 
 export class PenroLoop {
-  protected readonly runtime: Runtime;
+  private readonly runtime: Runtime;
   private readonly options: ContextOptions;
   private readonly engine: UnifiedExpectedValueEngine;
   readonly archive: string;
@@ -111,10 +111,18 @@ export class PenroLoop {
   private measured<T>(fn: () => T) {
     return estimators.run(this.options.tokenEstimator, fn);
   }
-  /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
-  sync(messages: Message[]) {
+  private validate(messages: Message[]) {
     if (new Set(messages.map((m) => m.id)).size !== messages.length || messages.some((m) => !m.id))
       throw Error('Expected unique stable message IDs');
+  }
+  /** Render a host projection without changing the archive, live branch or policy. */
+  preview(messages: Message[], commit: string | undefined) {
+    this.validate(messages);
+    return this.runtime.preview(messages, commit);
+  }
+  /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
+  sync(messages: Message[]) {
+    this.validate(messages);
     const nodes = this.runtime.sync(messages);
     this.measured(() => refreshOrganization(this.runtime));
     return nodes;
@@ -189,10 +197,10 @@ export class PenroLoop {
     this.engine.input(input, ++this.requests, cached, output);
   }
   /** Append only to the outgoing request. Set newTurn on the first request after user input. */
-  buildTransientNotice(newTurn = false) {
+  buildTransientNotice(newTurn = false, notify = true) {
     return this.measured(() => {
       if (newTurn) this.engine.userTurn();
-      return this.engine.buildTransientNotice();
+      return this.engine.buildTransientNotice(notify);
     });
   }
   /** Replace text only when a preview is returned. Preserve non-text blocks. */
@@ -249,11 +257,24 @@ export class PenroLoop {
   get receipts() {
     return { ...this.runtime.receipts };
   }
+  receiptsAt(commit: string | undefined) {
+    return this.runtime.receiptsAt(commit);
+  }
+  appliedEdit(messageId: string) {
+    return this.runtime.appliedEdit(messageId);
+  }
+  /** A rewind can change the context even when it stays on the same edit. */
+  checkout(commit: string | undefined, rewind = false) {
+    if (this.runtime.checkout(commit) || rewind) {
+      this.engine.resetContext();
+      this.lastCached = undefined;
+    }
+  }
   view() {
     return this.runtime.view();
   }
-  sources(id: string) {
-    return this.runtime.sources(id);
+  sources(id: string, commit?: string) {
+    return this.runtime.sources(id, commit);
   }
   /** Explicit recovery counts as a miss. Ordinary inspection stays side-effect free. */
   recover(id: string) {
@@ -270,11 +291,18 @@ export class PenroLoop {
   at(point: HistoryPoint) {
     return this.runtime.at(point);
   }
-  fork(options: Pick<ContextOptions, 'session' | 'directory' | 'workspace'> & { point: HistoryPoint }) {
-    this.runtime.fork(options);
-    const child = new PenroLoop({ ...this.options, ...options, workspaceLink: false });
-    refreshOrganization(child.runtime);
-    return child;
+  fork(options: Pick<ContextOptions, 'session' | 'directory' | 'workspace'> & {
+    point: HistoryPoint;
+    /** When supplied, inherit only facts still allowed by the destination transcript. */
+    messages?: readonly Message[];
+  }) {
+    return this.measured(() => {
+      this.runtime.fork(options);
+      const { session, directory, workspace } = options;
+      const child = new PenroLoop({ ...this.options, session, directory, workspace, workspaceLink: false });
+      refreshOrganization(child.runtime);
+      return child;
+    });
   }
 }
 /** Reassemble neighboring raw units in host order, emitting each shared envelope once. */

@@ -4,14 +4,14 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   PenroLoop,
+  renderMessages,
   sessionDirectory,
   type HostOptions,
   type Message,
 } from '../src/spi.ts';
-import { receiptMessage, withContextInstructions } from '../src/prompts.ts';
+import { receiptMessage, summaryMessage, withContextInstructions } from '../src/prompts.ts';
 import {
-  blocks, instructions, messageKey, nativeCompaction, observe, on, publicMessage, registerPiTools,
-  syncMessages, withNotice, type Host,
+  blocks, instructions, messageKey, nativeCompaction, publicMessage, registerPiTools, type Host,
 } from './pi-common.ts';
 import { PiSession } from './pi-session.ts';
 import { estimateTextTokens } from '../src/measure.ts';
@@ -25,6 +25,32 @@ export type PiOptions = HostOptions & {
 };
 
 export { publicMessage };
+
+function on(pi: Host, name: string, fn: (e: Host, ctx: Host) => unknown) {
+  try {
+    pi.on(name, fn);
+  } catch (error) {
+    if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown'].includes(name)) throw error;
+  }
+}
+
+function observe(core: PenroLoop, m: Host) {
+  if (m?.role !== 'assistant' || !m.usage || ['error', 'aborted'].includes(m.stopReason)) return;
+  const u = m.usage;
+  const cached: number | undefined = u.cacheRead ?? u.input_tokens_details?.cached_tokens;
+  const input = u.input_tokens ?? u.input + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+  if (!Number.isSafeInteger(input)) return;
+  core.recordUsage({ input, cached, output: u.output ?? u.output_tokens ?? 0, cost: u.cost?.total });
+  return true;
+}
+
+function withNotice(core: PiSession, messages: AgentMessage[]) {
+  const transient = core.buildTransientNotice(core.newTurn);
+  core.newTurn = false;
+  core.noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
+  if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
+  return { messages };
+}
 
 export function deferStaleThreshold(event: Host, receipts: Readonly<Record<string, string>>) {
   if (event.reason !== 'threshold') return false;
@@ -63,10 +89,12 @@ export function phantomLengthThreshold(
 }
 function projection(ctx: Host): { messages: AgentMessage[]; entries?: Host[] } | undefined {
   const sm = ctx.sessionManager;
-  const projected = sm?.buildSessionProjection?.() ?? sm?.buildSessionContext?.();
-  if (projected) return projected;
-  const messages = sm?.getBranch?.()?.flatMap((e: Host) => (e.type === 'message' ? [e.message] : []));
-  return messages && { messages };
+  const projected = sm?.buildSessionProjection?.();
+  if (projected?.messages) return projected;
+  const context = sm?.buildSessionContext?.();
+  const messages = context?.messages ??
+    sm?.getBranch?.()?.flatMap((e: Host) => (e.type === 'message' ? [e.message] : []));
+  return messages && { messages, entries: projected?.entries ?? context?.entries };
 }
 // Match cloned context messages by content and occurrence, then use persisted
 // entry IDs so equal messages stay distinct after host compaction or branching.
@@ -93,6 +121,18 @@ function previousSession(path: string) {
     closeSync(fd);
   }
 }
+function renderOriginal(original: AgentMessage, [record]: Message[]) {
+  if (original.role !== 'toolResult' || !Array.isArray(record.content)) return original;
+  const first = original.content?.[0];
+  const retained = record.content[0];
+  // A fork can relocate an offload preview without changing the host envelope.
+  if (first?.type !== 'text' || retained?.type !== 'text' || typeof retained.text !== 'string' ||
+      typeof first.text !== 'string' || first.text === retained.text) return original;
+  const content = original.content.slice();
+  content[0] = { ...first, text: retained.text };
+  return { ...original, content };
+}
+
 function exchange(messages: AgentMessage[], core: PiSession, entries: Host[] = [], render = true) {
   const ids = identities(entries);
   const prefix: AgentMessage[] = [];
@@ -123,7 +163,16 @@ function exchange(messages: AgentMessage[], core: PiSession, entries: Host[] = [
     if (original.role === 'compactionSummary') record.replacement = core.replacementFor(id);
     records.push(record);
   }
-  return syncMessages(core, records, prefix, originals);
+  const nodes = core.sync(records);
+  if (!originals) return prefix;
+  return [
+    ...prefix,
+    ...renderMessages(nodes, originals, (node) => ({
+      role: 'user',
+      content: summaryMessage(node),
+      timestamp: 0,
+    }), renderOriginal),
+  ];
 }
 
 const DEFAULT_RESERVE_TOKENS = 16384;
@@ -249,10 +298,12 @@ export function createPiExtension(options: PiOptions = {}) {
       const view = projection(ctx);
       if (view) exchange(view.messages, core, view.entries, false);
     }
-    const refresh = registerPiTools(pi, coreFor, { executionMode: 'sequential' }, (ctx, core, callId, args) => {
+    const { refresh, shutdown, toolResult } = registerPiTools(pi, coreFor, { executionMode: 'sequential' }, (ctx, core, callId, args) => {
       syncSession(ctx, core);
       return { callId, args };
     });
+    on(pi, 'session_shutdown', shutdown);
+    on(pi, 'tool_result', toolResult);
     on(pi, 'session_start', (event, ctx) => refresh(ctx, coreFor(ctx, event)));
     on(pi, 'model_select', (event, ctx) => {
       // A model selection can precede session_start, which owns fork initialization.
@@ -262,9 +313,11 @@ export function createPiExtension(options: PiOptions = {}) {
         refresh(ctx, active, selected?.contextWindow);
       }
     });
-    on(pi, 'before_agent_start', (event, ctx) => ({
-      systemPrompt: withContextInstructions(event.systemPrompt, instructions(coreFor(ctx))),
-    }));
+    on(pi, 'before_agent_start', (event, ctx) => {
+      const core = coreFor(ctx);
+      core.newTurn = true;
+      return { systemPrompt: withContextInstructions(event.systemPrompt, instructions(core)) };
+    });
     on(pi, 'context', (event, ctx) => {
       const core = coreFor(ctx);
       const entries = ctx.sessionManager?.buildSessionProjection?.()?.entries;
