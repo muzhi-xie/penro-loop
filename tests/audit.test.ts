@@ -21,13 +21,14 @@ function fixture(t: TestContext) {
   write('package-lock.json', JSON.stringify({ packages: { '': {} } }));
   function run(history = '', args: string[] = [], terms?: string) {
     return spawnSync('python3', ['-B', '-c', `
+import json
 import sys
 from pathlib import Path
 from scripts import security_audit as audit
 audit.ROOT = Path(sys.argv[1]).resolve()
-audit.git = lambda *args: "" if args[0] == "ls-files" else sys.argv[2]
+audit.git = lambda *args: "" if args[0] == "ls-files" else json.loads(sys.argv[2])
 sys.exit(audit.main(sys.argv[3:]))
-`, root, history, ...args], {
+`, root, JSON.stringify(history), ...args], {
       encoding: 'utf8',
       env: { ...process.env, PENRO_AUDIT_DENYLIST_FILE: terms },
     });
@@ -37,7 +38,7 @@ sys.exit(audit.main(sys.argv[3:]))
 
 test('generic leaks are flagged in files and history without echoing values', (t) => {
   const { root, run, write } = fixture(t);
-  const clean = '123+person@users.noreply.github.com person@example.com';
+  const clean = ['123+person@' + 'users.noreply.github.com', 'person@' + 'example.com'].join(' ');
   write('clean', clean + '\n{"tokens":4173}');
   assert.equal(run(clean).status, 0);
   const samples = [
@@ -101,14 +102,17 @@ test('publication checks validate both manifests and nested registry sources', (
     assert.ok(result.stderr.includes('[' + category + ']'));
 });
 
-test('git commit attribution emails are allowed while code emails and denylist terms still fail', (t) => {
-  const { root, workspace } = fixture(t);
+function historyFixture(t: TestContext) {
+  const { root, workspace, write } = fixture(t);
   const contributor = 'contributor@' + 'external-mail.invalid';
-  const git = (args: string[], env: NodeJS.ProcessEnv = {}) => {
+  const git = (args: string[]) => {
     const res = spawnSync('git', args, {
       cwd: root,
       encoding: 'utf8',
-      env: { ...process.env, ...env },
+      env: {
+        ...process.env, GIT_AUTHOR_NAME: 'External Contributor', GIT_AUTHOR_EMAIL: contributor,
+        GIT_COMMITTER_NAME: 'External Contributor', GIT_COMMITTER_EMAIL: contributor,
+      },
     });
     assert.equal(res.status, 0, res.stderr);
   };
@@ -122,13 +126,28 @@ sys.exit(audit.main(sys.argv[2:]))
 `, root, ...args], { encoding: 'utf8' });
 
   git(['init', '-q']);
+  return { root, workspace, write, git, audit, contributor };
+}
+
+test('a rename into an allowed path cannot hide the original network finding in history', (t) => {
+  const { root, write, git, audit } = historyFixture(t);
+  write('other.ts', [127, 0, 0, 1].join('.') + '\n');
+  git(['add', 'other.ts']);
+  git(['commit', '-q', '-m', 'Add original file']);
+  mkdirSync(join(root, 'integrations'));
+  git(['mv', 'other.ts', 'integrations/anthropic-proxy.ts']);
+  git(['commit', '-q', '-m', 'Move file']);
+  const result = audit();
+  assert.equal(result.status, 1);
+  // Both the initial addition and the deletion at the old path must be scanned.
+  assert.equal(result.stderr.match(/history:\d+ \[network\]/g)?.length, 2, result.stderr);
+  assert.doesNotMatch(result.stderr, /anthropic-proxy\.ts:\d+ \[network\]/);
+});
+
+test('git commit attribution emails are allowed while code emails and denylist terms still fail', (t) => {
+  const { root, workspace, git, audit, contributor } = historyFixture(t);
   git(['add', '.']);
-  git(['commit', '-q', '-m', 'External contributor commit\n\nCo-authored-by: Partner <' + contributor + '>'], {
-    GIT_AUTHOR_NAME: 'External Contributor',
-    GIT_AUTHOR_EMAIL: contributor,
-    GIT_COMMITTER_NAME: 'External Contributor',
-    GIT_COMMITTER_EMAIL: contributor,
-  });
+  git(['commit', '-q', '-m', 'External contributor commit\n\nCo-authored-by: Partner <' + contributor + '>']);
   assert.equal(audit().status, 0);
 
   const terms = join(workspace, 'terms');
@@ -142,4 +161,54 @@ sys.exit(audit.main(sys.argv[2:]))
   const leaked = audit();
   assert.equal(leaked.status, 1);
   assert.match(leaked.stderr, /entry\.js:1 \[identity\]/);
+});
+
+test('loopback exception follows exact working paths and individual diff headers', (t) => {
+  const { root, run, write } = fixture(t);
+  mkdirSync(join(root, 'integrations'));
+  mkdirSync(join(root, 'dist', 'integrations'), { recursive: true });
+  mkdirSync(join(root, 'dist', 'tests'), { recursive: true });
+  mkdirSync(join(root, 'tests'));
+  const ip = [127, 0, 0, 1].join('.');
+  const diff = (path: string, value: string) => `diff --git a/${path} b/${path}\n+${value}`;
+  const proxy = 'integrations/anthropic-proxy.ts';
+  const built = 'dist/integrations/anthropic-proxy.js';
+  const builtTest = 'dist/tests/anthropic-proxy.test.js';
+  const allowed = [proxy, 'tests/anthropic-proxy.test.ts', 'tests/claude.test.ts'];
+  for (const path of [...allowed, built, builtTest, 'dist/tests/claude.test.js']) write(path, ip);
+  const patches = allowed.map((path) => diff(path, ip)).join('\n');
+  const headerLine = patches.split('\n').length + 1;
+  const networkHit = 'history:' + (headerLine + 1) + ' [network]';
+  const clean = run(patches);
+  assert.equal(clean.status, 0, clean.stderr);
+  const renamed = run('diff --git a/other.ts b/' + proxy + '\n+' + ip);
+  assert.equal(renamed.status, 1);
+  assert.match(renamed.stderr, /history:2 \[network\]/);
+  const nextCommit = run(patches + '\n\x00commit abc\n' + ip);
+  assert.equal(nextCommit.status, 1);
+  assert.ok(nextCommit.stderr.includes(networkHit));
+
+  const builtHistory = run(patches + '\n' + diff(built, ip));
+  assert.equal(builtHistory.status, 1);
+  assert.ok(builtHistory.stderr.includes('history:' + headerLine + ' [artifact]'));
+  assert.ok(builtHistory.stderr.includes(networkHit));
+
+  write('entry.js', ip);
+  const rejected = run(patches + '\n' + diff('entry.js', ip));
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /entry\.js:1 \[network\]/);
+  assert.ok(rejected.stderr.includes(networkHit));
+
+  write('entry.js', '');
+  const blocked = [
+    [127, 0, 1, 2].join('.'), [127, 0, 0, 1, 2].join('.'), 'local' + 'host', ':' + ':1',
+    [10, 0, 1, 2].join('.'), [192, 168, 1, 2].join('.'), 'host:' + (8000 + 80),
+  ].map((value) => ip + ' ' + value);
+  write(proxy, blocked.join('\n'));
+  const result = run(diff(proxy, blocked.join('\n+')));
+  assert.equal(result.status, 1);
+  blocked.forEach((_, i) => {
+    assert.ok(result.stderr.includes(proxy + ':' + (i + 1) + ' [network]'));
+    assert.ok(result.stderr.includes('history:' + (i + 2) + ' [network]'));
+  });
 });
