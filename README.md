@@ -29,9 +29,11 @@ Penro Loop requires two host capabilities to deliver its verified economics and 
 omp plugin install github:xiongyang/penro-loop
 ```
 
-Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/penro panel off` to hide it, or `/penro preset experimental` to change the policy. The adapter targets OMP 19.8.11. For local development, run `npm ci` in the checkout and `omp plugin link .` instead of installing from GitHub.
+Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/penro panel off` to hide it, or `/penro preset experimental` to change the policy. The adapter targets OMP 19.8.11–19.8.12. For local development, run `npm ci` in the checkout and `omp plugin link .` instead of installing from GitHub.
 
 The model uses `penro_context` to find completed groups and calls `replace` **alone** to condense them. The next request carries a summary and receipt instead of the old messages. OMP keeps the original conversation; its own compaction can still run. Avoid enabling a second history-rewriting extension in the same session.
+
+Penro follows the selected branch on rewind, restart and fork. `/clear` starts a fresh context without deleting the archive. Live steering passes through unchanged. Sessions without `penro_context` still see existing summaries but receive no prompts to use the tool. Penro uses OMP's model-specific compaction threshold when enabled, otherwise OMP's default budget.
 
 Penro writes a separate archive under the active OMP agent directory (normally `~/.omp/agent/.penro/<session-id>/`), even when OMP transcript persistence is off. It can contain sensitive prompts and tool results. Read the indexed lines in `history.txt` to recover evidence. Uninstalling does not erase these files.
 

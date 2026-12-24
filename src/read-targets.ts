@@ -210,6 +210,11 @@ export function isDirectRead(tool: string) {
   return directReads.has(tool);
 }
 
+const lineRange = String.raw`(?:-\d+|L?\d+(?:(?:-|\.\.)(?:L?\d+)?|\+L?\d+)?)`;
+const rangeList = `${lineRange}(?:,:?${lineRange})*`;
+const rawRange = `(?:raw:)?${lineRange}(?::raw)?`;
+const ompSelector = new RegExp(`:(?:raw|(?:raw:)?${rangeList}|${rangeList}:raw|${rawRange}(?:,${rawRange})+)$`, 'i');
+
 export function readTargets(tool: string, raw: string, root?: string) {
   let args: Record<string, unknown>;
   try {
@@ -230,6 +235,10 @@ export function readTargets(tool: string, raw: string, root?: string) {
     // Custom tools may nest paths or use their own argument names.
     for (const [key, value] of Object.entries(args)) {
       if (['search', 'grep', 'rg'].includes(tool) && ['query', 'pattern', 'regexp'].includes(key)) continue;
+      if ((tool === 'read' || tool === 'grep') && key === 'path' && typeof value === 'string') {
+        paths.push(value.replace(ompSelector, ''));
+        continue;
+      }
       paths.push(value);
     }
   }
@@ -247,8 +256,6 @@ export function readTargets(tool: string, raw: string, root?: string) {
       const token = toPosix(rawToken);
       if (!token.includes('.penro/') && !token.includes('tool-out/') && (!normRoot || !token.includes(normRoot))) continue;
       let full = posix.normalize(token.replace(/^@/, ''));
-      // OMP carries line ranges and :raw in the path itself, not in separate read arguments.
-      if (tool === 'read' || tool === 'grep') full = full.replace(/(?::(?:raw|-\d+|\d+(?:-\d*|\+\d+)?))+$/, '');
       if (normRoot && full.startsWith(normRoot + '/')) full = '.penro/' + full.slice(normRoot.length + 1);
       let offload: RegExpMatchArray | null = null;
       if (normRoot) {

@@ -55,7 +55,6 @@
   "exports": {
     ".": "./dist/src/index.js",
     "./pi": "./dist/integrations/pi.js",
-    "./omp": "./dist/integrations/omp.js",
     "./dsh": "./dist/integrations/dsh.js",
     "./client": "./integrations/dsh-client.js",
     "./package.json": "./package.json",

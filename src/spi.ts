@@ -65,7 +65,7 @@ function modelSettings(options: HostOptions) {
 }
 
 export class PenroLoop {
-  private readonly runtime: Runtime;
+  protected readonly runtime: Runtime;
   private readonly options: ContextOptions;
   private readonly engine: UnifiedExpectedValueEngine;
   readonly archive: string;

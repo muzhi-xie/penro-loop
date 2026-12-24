@@ -11,13 +11,14 @@ type Event =
   | { kind: 'original'; id: string; key: string }
   | { kind: 'live'; value: Live }
   | { kind: 'version'; value: Version }
-  | { kind: 'adopt'; version: string };
+  | { kind: 'adopt'; version?: string };
 
 export class Storage {
   readonly directory: string;
   private facts = new Map<string, Node>();
   private originals = new Map<string, string>();
   private saved = new Map<string, Version>();
+  readonly hosted = new Map<string, { version: string; call: string }>();
   private live: Live | undefined;
   private liveHistory: Live[] = [];
   private active: string | undefined;
@@ -45,8 +46,16 @@ export class Storage {
     else if (event.kind === 'version') {
       this.saved.set(event.value.id, event.value);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
-    } else if (event.kind === 'adopt') this.active = event.version;
-    else {
+    } else if (event.kind === 'adopt') {
+      this.active = event.version;
+      if (!this.active) return;
+      // A hosted edit consumes its own pending tail. Index only adopted versions, never preparations.
+      const { meta, refs } = this.saved.get(this.active)!;
+      const tail = this.facts.get(refs[meta.base.at(-1)!]);
+      const message = tail?.messages?.[0];
+      if (!tail?.complete && message?.calls?.length === 1 && Object.hasOwn(meta.receipts ?? {}, message.calls[0]))
+        this.hosted.set(message.id, { version: this.active, call: message.calls[0] });
+    } else {
       this.live = event.value;
       this.liveHistory.push(event.value);
     }
@@ -125,11 +134,19 @@ export class Storage {
     return id;
   }
 
-  activate(commit: string): void {
-    const value = this.saved.get(commit);
-    if (!value) throw new Error(`Unknown saved version: ${commit}`);
+  hostedVersion(newestFirst: Iterable<string>) {
+    if (!this.hosted.size) return;
+    for (const id of newestFirst) {
+      const edit = this.hosted.get(id);
+      if (edit) return edit.version;
+    }
+  }
+
+  activate(commit: string | undefined): void {
+    const session = commit === undefined ? this.live?.session : this.saved.get(commit)?.meta.session;
+    if (!session) throw new Error(`Unknown saved version: ${commit}`);
     this.appendEvent({ kind: 'adopt', version: commit });
-    this.publishCache(this.live?.session ?? value.meta.session);
+    this.publishCache(session);
   }
 
   readVersion(commit: string): State {

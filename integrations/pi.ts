@@ -15,6 +15,7 @@ import {
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
+import { Runtime } from '../src/runtime.ts';
 import { tool } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
@@ -44,12 +45,22 @@ export function publicMessage(message: AgentMessage, id: string): Message {
     const content = String(message.summary ?? message.output ?? JSON.stringify(message));
     return { id, role: message.role, content };
   }
+  const calls: string[] = [];
+  const assistant = message.role === 'assistant';
+  const callContents: Record<string, string> | undefined = assistant ? Object.create(null) : undefined;
+  const body: Host[] = [];
   const content: MessageContent =
     typeof message.content === 'string'
       ? message.content
       : blocks(message).map((block): ContentBlock => {
-          if (block.type === 'toolCall')
+          if (block.type === 'toolCall') {
+            if (callContents) {
+              calls.push(block.id);
+              callContents[block.id] = `${block.name} ${JSON.stringify(block.arguments)}`;
+            }
             return { type: 'tool_call', name: String(block.name ?? ''), arguments: block.arguments };
+          }
+          if (assistant && block.type !== 'thinking') body.push(block);
           if (block.type === 'text') return { type: 'text', text: String(block.text ?? '') };
           if (block.type === 'thinking') return { type: 'thinking', text: String(block.thinking ?? '') };
           return block as ContentBlock;
@@ -58,27 +69,9 @@ export function publicMessage(message: AgentMessage, id: string): Message {
     id,
     role: message.role,
     content,
-    calls:
-      message.role === 'assistant'
-        ? blocks(message)
-            .filter((block) => block.type === 'toolCall')
-            .map((block) => block.id)
-        : [],
-    bodyContent:
-      message.role === 'assistant' &&
-      blocks(message).some((block) => block.type !== 'toolCall' && block.type !== 'thinking')
-        ? JSON.stringify(
-            blocks(message).filter((block) => block.type !== 'toolCall' && block.type !== 'thinking'),
-          )
-        : undefined,
-    callContents:
-      message.role === 'assistant'
-        ? Object.fromEntries(
-            blocks(message)
-              .filter((block) => block.type === 'toolCall')
-              .map((block) => [block.id, `${block.name} ${JSON.stringify(block.arguments)}`]),
-          )
-        : undefined,
+    calls,
+    bodyContent: body.length ? JSON.stringify(body) : undefined,
+    callContents,
     ...(message.role === 'toolResult' && message.isError === true ? { isError: true } : {}),
     resultFor: message.role === 'toolResult' ? message.toolCallId : undefined,
   };
@@ -119,16 +112,31 @@ export function phantomLengthThreshold(
     .join('');
   return thinking.length < 1000 && text.length < 64 && hasRoom(messages, window, estimate);
 }
-function ompProjection(ctx: Host, callId?: string) {
+// Rewind can change the branch without a session_tree event. Native compaction hides, but does not undo, edits.
+function* ompHistory(branch: Host[]) {
+  let hasResult = false;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const row = branch[i];
+    if (row.type === 'reset_boundary') break;
+    if (row.type !== 'message') continue;
+    if (hasResult) yield row.id + ':0';
+    hasResult = row.message.role === 'toolResult';
+  }
+}
+function ompProjection(ctx: Host, core: PiSession, callId?: string) {
   const sm = ctx.sessionManager;
-  const branch: Host[] = sm.getModelBranchView?.() ?? sm.getBranch();
+  const branch: Host[] = sm.getModelBranchView();
+  core.selectBranch(ompHistory(branch));
   // OMP strips unpaired calls on replay. Keep the whole pending batch, not just our own call.
   let inFlightToolCallIds: Set<string> | undefined;
   if (callId) {
     const pending = branch.findLast((e) => e.type === 'message' && e.message.role === 'assistant');
     if (pending) {
       const calls = blocks(pending.message).filter((b) => b.type === 'toolCall');
-      if (calls.some((b) => b.id === callId)) inFlightToolCallIds = new Set(calls.map((b) => b.id));
+      if (calls.some((b) => b.id === callId)) {
+        inFlightToolCallIds = new Set(calls.map((b) => b.id));
+        callId = core.callKey(pending.id + ':0', callId);
+      }
     }
   }
   const { messages }: { messages: AgentMessage[] } = sm.buildSessionContext({ model: ctx.model, inFlightToolCallIds });
@@ -139,9 +147,9 @@ function ompProjection(ctx: Host, callId?: string) {
     if (entry.type === 'message' && visible.has(entry.message))
       entries.push({ sourceEntry: entry, messages: [entry.message] });
   }
-  return { messages, entries };
+  return { messages, entries, callId };
 }
-function projection(ctx: Host): { messages: AgentMessage[]; entries?: Host[] } | undefined {
+function projection(ctx: Host): { messages: AgentMessage[]; entries?: Host[]; callId?: string } | undefined {
   const sm = ctx.sessionManager;
   const projected = sm?.buildSessionProjection?.() ?? sm?.buildSessionContext?.();
   if (projected) return projected;
@@ -150,12 +158,12 @@ function projection(ctx: Host): { messages: AgentMessage[]; entries?: Host[] } |
 }
 // Match cloned context messages by content and occurrence, then use persisted
 // entry IDs so equal messages stay distinct after host compaction or branching.
-function identities(entries: Host[]) {
-  const ids = new Map<string, string[]>();
+function identities(entries: Host[], direct: boolean) {
+  const ids = new Map<AgentMessage | string, string[]>();
   for (const entry of entries) {
     if (!entry.sourceEntry?.id) continue;
     entry.messages?.forEach((m: AgentMessage, i: number) => {
-      const key = messageKey(m),
+      const key = direct ? m : messageKey(m),
         values = ids.get(key) ?? [];
       values.push(entry.sourceEntry.id + ':' + i);
       ids.set(key, values);
@@ -173,37 +181,57 @@ function previousSession(path: string) {
     closeSync(fd);
   }
 }
-function exchange(messages: AgentMessage[], core: PenroLoop, entries: Host[] = [], omp = false) {
-  const ids = identities(entries);
-  const prefix: AgentMessage[] = [],
-    originals = new Map<string, AgentMessage>(),
-    counts = new Map<string, number>();
+function exchange(messages: AgentMessage[], core: PiSession, entries: Host[] = [], omp = false, render = true) {
+  const direct = omp && !render;
+  const ids = identities(entries, direct);
+  const prefix: AgentMessage[] = [];
+  const originals = render ? new Map<string, AgentMessage>() : undefined;
+  const counts = new Map<string, number>();
+  const calls = omp ? new Map<string, string>() : undefined;
   const receipts = core.receipts;
   const records: Message[] = [];
   for (const original of messages) {
     // OMP native summaries can carry provider replay items or snapcompact frames.
     if (!records.length && (original.role === 'system' || (omp && original.role === 'compactionSummary'))) {
-      prefix.push(original);
+      if (render) prefix.push(original);
       continue;
     }
-    const key = messageKey(original),
-      count = counts.get(key) ?? 0;
-    counts.set(key, count + 1);
-    const id = ids.get(key)?.shift() ?? (omp ? original.timestamp + ':' : '') + key + ':' + count;
+    const identity = direct ? original : messageKey(original);
+    let id = ids.get(identity)?.shift();
+    if (!id) {
+      const key = (omp ? original.timestamp + ':' : '') + (typeof identity === 'string' ? identity : messageKey(original));
+      const count = counts.get(key) ?? 0;
+      counts.set(key, count + 1);
+      id = key + ':' + count;
+    }
+    const result = original.role === 'toolResult' && (calls ? calls.get(original.toolCallId) : original.toolCallId);
     const message =
-      original.role === 'toolResult' && !original.isError && Object.hasOwn(receipts, original.toolCallId)
+      result && !original.isError && Object.hasOwn(receipts, result)
         ? {
             role: 'user',
-            content: receiptMessage(receipts[original.toolCallId]),
+            content: receiptMessage(receipts[result]),
             timestamp: original.timestamp,
           }
         : original;
-    originals.set(id, message);
+    originals?.set(id, message);
     const record = publicMessage(message, id);
+    // Providers can reuse a wire ID in the next run. Scope only Penro's records, never the provider envelope.
+    if (calls && record.calls?.length) {
+      const contents = record.callContents!;
+      for (const [i, wire] of record.calls.entries()) {
+        const key = core.callKey(id, wire);
+        calls.set(wire, key);
+        if (key === wire) continue;
+        record.calls[i] = key;
+        contents[key] = contents[wire];
+        delete contents[wire];
+      }
+    } else if (result && record.resultFor) record.resultFor = result;
     if (original.role === 'compactionSummary') record.replacement = core.replacementFor(id);
     records.push(record);
   }
   const nodes = core.sync(records);
+  if (!originals) return prefix;
   return [
     ...prefix,
     ...renderMessages(nodes, originals, (node) => ({
@@ -220,12 +248,19 @@ function observe(core: PenroLoop, m: Host) {
   const input = u.input_tokens ?? u.input + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
   if (!Number.isSafeInteger(input)) return;
   core.recordUsage({ input, cached, output: u.output ?? u.output_tokens ?? 0, cost: u.cost?.total });
-  return { cached };
+  return true;
 }
 function tokens(n: number) {
   return n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + 'K';
 }
-const DEFAULT_PI_RESERVE_TOKENS = 16384;
+const DEFAULT_RESERVE_TOKENS = 16384;
+
+function ompBudget(window: number) {
+  const proportional = Math.max(1, Math.floor(window * 0.15));
+  const reserve = DEFAULT_RESERVE_TOKENS >= window - proportional
+    ? proportional : Math.max(DEFAULT_RESERVE_TOKENS, proportional);
+  return Math.min(690000, window - reserve);
+}
 
 function readJsonObject(path: string): Record<string, any> | undefined {
   if (!existsSync(path)) return undefined;
@@ -253,7 +288,7 @@ export function resolvePiReserveTokens(
   agentDir: string | undefined,
   model = ctx.model,
 ): number {
-  const defaultReserve = Math.min(DEFAULT_PI_RESERVE_TOKENS, Math.floor(window / 2));
+  const defaultReserve = Math.min(DEFAULT_RESERVE_TOKENS, Math.floor(window / 2));
   if (options.reserveTokens !== undefined) {
     return Math.min(Math.max(0, options.reserveTokens), Math.max(0, window - 1));
   }
@@ -309,10 +344,12 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
       (omp ? pi.pi.getAgentDir() : process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'));
     const fallback = randomUUID();
     let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
-    let active: PenroLoop | undefined,
+    let active: PiSession | undefined,
       identity = '',
       newTurn = false,
-      lastAssistant: string | undefined;
+      lastAssistant: string | true | undefined;
+    let enabled = true;
+    let threshold: { model: Host; tokens: number | undefined } | undefined;
     let panel = false;
     let noticeKind: '' | 'notice' | 'urgent' = '';
     let action = '';
@@ -353,14 +390,16 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
     }
     function modelSettingsFor(ctx: Host, model = ctx.model) {
       const window = model?.contextWindow ?? 128000;
-      const reserve = resolvePiReserveTokens(window, options, pi, ctx, omp ? undefined : agentDir, model);
+      const usableWindow = options.usableWindow ?? (omp && options.reserveTokens === undefined
+        ? (threshold?.model === model ? threshold?.tokens : undefined) ?? ompBudget(window)
+        : window - resolvePiReserveTokens(window, options, pi, ctx, agentDir, model));
       return {
         model: model?.id ?? options.model,
         cost: model?.cost ?? options.cost,
-        usableWindow: options.usableWindow ?? Math.max(1, window - reserve),
+        usableWindow: Math.max(1, usableWindow),
       };
     }
-    function coreFor(ctx: Host, start?: Host, entries?: Host[]) {
+    function coreFor(ctx: Host, start?: Host) {
       const session =
         ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
       const settings = modelSettingsFor(ctx);
@@ -370,18 +409,15 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
         const workspace = ctx.cwd ?? process.cwd();
         if (omp && start && !existsSync(join(directory, 'history.jsonl'))) {
           const header = ctx.sessionManager.getHeader?.();
-          let source = start.type === 'session_branch' || start.reason === 'fork' ? active : undefined;
-          // CLI --fork has no switching event. A partial branch can name a file instead of a session ID.
           const parent = header?.parentSession;
-          if (!source && header?.forkTrigger === 'fork' && typeof parent === 'string' &&
-              /^[\w-][\w.-]*$/.test(parent) && existsSync(join(dirFor(parent), 'history.jsonl'))) {
-            source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
-          }
-          if (source) {
-            const shared = new Set(entries?.map((e) => e.sourceEntry.id + ':0'));
-            const boundary = source.view().findLast((node) =>
-              node.complete && node.messages?.every((m) => shared.has(m.id)));
-            if (boundary) source.fork({ session, directory, workspace, point: { through: boundary.id } });
+          if (start.type === 'session_branch' || start.reason === 'fork' || header?.forkTrigger === 'fork') {
+            const file = start.previousSessionFile;
+            const id = file && (!parent || file === parent) && existsSync(file) ? previousSession(file) : parent;
+            if (typeof id === 'string' && id !== session && /^[\w-][\w.-]*$/.test(id) && existsSync(join(dirFor(id), 'history.jsonl'))) {
+              const source = new Runtime(id, dirFor(id), workspace);
+              const commit = source.storage.hostedVersion(ompHistory(ctx.sessionManager.getModelBranchView()));
+              if (commit) source.fork({ session, directory, point: { commit } });
+            }
           }
         } else if (
           !omp &&
@@ -420,14 +456,14 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
       }
     }
     function openSession(event: Host, ctx: Host) {
-      const view = omp ? ompProjection(ctx) : undefined;
-      const core = coreFor(ctx, event, view?.entries);
-      if (view) exchange(view.messages, core, view.entries, omp);
+      const core = coreFor(ctx, event);
+      if (omp) syncSession(ctx, core);
       refresh(ctx, core);
     }
-    function syncSession(ctx: Host, core: PenroLoop, callId?: string) {
-      const view = omp ? ompProjection(ctx, callId) : projection(ctx);
-      if (view) exchange(view.messages, core, view.entries, omp);
+    function syncSession(ctx: Host, core: PiSession, callId = '') {
+      const view = omp ? ompProjection(ctx, core, callId) : projection(ctx);
+      if (view) exchange(view.messages, core, view.entries, omp, false);
+      return view?.callId ?? callId;
     }
     on('session_start', openSession);
     if (omp) {
@@ -448,7 +484,7 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
       ctx.ui?.setStatus?.('penro-loop', undefined);
       ctx.ui?.setWidget?.('penro-loop', undefined);
     });
-    on('before_agent_start', (event, ctx) => {
+    function beforeStart(event: Host, ctx: Host) {
       const core = coreFor(ctx);
       newTurn = true;
       const instructions =
@@ -457,26 +493,38 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
       return {
         systemPrompt: omp ? [...event.systemPrompt, instructions] : withContextInstructions(event.systemPrompt, instructions),
       };
-    });
+    }
+    on('before_agent_start', omp ? async (event, ctx) => {
+      enabled = pi.getActiveTools().includes('penro_context');
+      if (!enabled) return;
+      if (ctx.model && options.usableWindow === undefined && options.reserveTokens === undefined)
+        threshold = { model: ctx.model, tokens: (await ctx.getContextBreakdown())?.thresholdTokens };
+      return beforeStart(event, ctx);
+    } : beforeStart);
     on('context', (event, ctx) => {
+      // The live steering path sends a detached batch, not a complete host projection.
+      if (omp && event.messages.every((m: Host) =>
+        m.role === 'custom' || m.role === 'system' || (m.role === 'user' && m.steering))) return;
       const core = coreFor(ctx);
-      const entries = omp ? ompProjection(ctx).entries : ctx.sessionManager?.buildSessionProjection?.()?.entries;
+      const entries = omp ? ompProjection(ctx, core).entries : ctx.sessionManager?.buildSessionProjection?.()?.entries;
       const messages = exchange(event.messages, core, entries, omp);
-      const transient = core.buildTransientNotice(newTurn);
+      const transient = enabled && core.buildTransientNotice(newTurn);
       newTurn = false;
       noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
       if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
       refresh(ctx, core);
       return { messages };
     });
-    on(omp ? 'assistant_message' : 'message_end', (e, ctx) => {
+    function assistant(e: Host, ctx: Host) {
+      // Harmony recovery skips assistant_message. A replayed tool turn has no new message_end.
+      if (e.message?.role !== 'assistant' || (e.type === 'message_end' && lastAssistant === true)) return;
       const core = coreFor(ctx);
-      if (e.message?.role === 'assistant') {
-        observe(core, e.message);
-        if (!omp) lastAssistant = messageKey(e.message);
-      }
+      if (!observe(core, e.message)) return;
+      lastAssistant = omp ? true : messageKey(e.message);
       refresh(ctx, core);
-    });
+    }
+    if (omp) on('assistant_message', assistant);
+    on('message_end', assistant);
     on('turn_end', (e, ctx) => {
       const core = coreFor(ctx);
       if (!omp && e.message && messageKey(e.message) !== lastAssistant) observe(core, e.message);
@@ -582,14 +630,15 @@ export function createPiExtension(options: PiOptions = {}, host: 'pi' | 'omp' = 
       name: 'penro_context',
       label: 'Penro Loop',
       description: tool.description,
+      parameters: tool.schema,
       ...(omp
-        ? { parameters: pi.typebox.Type.Unsafe(tool.schema), loadMode: 'essential', approval: 'write', strict: true }
-        : { parameters: tool.schema, executionMode: 'sequential' }),
+        ? { loadMode: 'essential', approval: 'write', strict: true }
+        : { executionMode: 'sequential' }),
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
         if (!args || Object.keys(args).some((key) => !['action', 'queries', 'changes'].includes(key)))
           throw Error('Invalid penro_context arguments');
         const core = coreFor(ctx);
-        syncSession(ctx, core, callId);
+        callId = syncSession(ctx, core, callId);
         // Codex can populate both arrays and disabled flags even for optional fields. Only action selects the operation.
         if (args.action === 'find') {
           if (!omp && args.changes !== undefined)

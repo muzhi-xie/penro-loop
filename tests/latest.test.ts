@@ -251,6 +251,18 @@ test('shell reads preserve Windows drive, relative, and UNC paths while respecti
   assert.deepEqual(targets(`echo ok \\&\\& cat ${file}`), []);
 });
 
+test('OMP read and grep strip line selectors only from file paths', () => {
+  const root = String.raw`C:\repo\.penro\own`;
+  const file = root + String.raw`\tool-out\run:log.txt`;
+  for (const suffix of [':RAW', ':l8', ':L2..l4:Raw', ':RAW:L3+L5', ':L7-', ':L7..', ':-8',
+    ':L1-L5,9,:-3:raw', ':raw:L2,10..15:RAW']) {
+    for (const tool of ['read', 'grep'])
+      assert.deepEqual(readTargets(tool, JSON.stringify({ path: file + suffix }), root), ['tool-out/run:log.txt'], suffix);
+  }
+  assert.deepEqual(readTargets('read', JSON.stringify({ path: 'tool-out/run:2:L5' })), ['tool-out/run:2']);
+  assert.deepEqual(shellTargets('cat tool-out/run:L1..L3'), ['tool-out/run:L1..L3']);
+});
+
 test('shell reads resolve commands after leading environment assignments', () => {
   assert.deepEqual(shellTargets('LC_ALL=C grep pat .penro/history.txt'), ['history.txt']);
   assert.deepEqual(shellTargets('FOO=1 cat tool-out/t01.txt'), ['tool-out/t01.txt']);

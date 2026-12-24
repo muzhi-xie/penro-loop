@@ -38,6 +38,13 @@ export class Runtime {
     this.workspace = workspace;
   }
 
+  /** Move the edit head without rewinding the session's originals or ID allocator. */
+  checkout(commit: string | undefined) {
+    if (this.state.commit === commit) return;
+    this.storage.activate(commit);
+    this.state = this.storage.load(this.state.session);
+  }
+
   /** Host supplies its current messages, with stable message identities. */
   sync(messages: Message[]): Node[] {
     const excluded = new Set(this.state.origin?.excludedParts ?? []);
