@@ -1,4 +1,4 @@
-import { applyEdit, currentIds, type Edit, type State } from './messages.ts';
+import { applyEdit, currentIds, type Edit, type Node, type State } from './messages.ts';
 import type { Storage } from './storage.ts';
 
 export interface HistoryPoint {
@@ -60,7 +60,7 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   const last = state.base.findLastIndex((source) => needed.has(source));
   state.base = state.base.slice(0, last + 1);
   state.edits = state.edits.filter((edit) => !edit.insertAfter || (edit.replacement && needed.has(edit.replacement)));
-  const selected = retainedState(state);
+  const selected = retainedState(state, (id) => state.nodes[id]);
   const replay = currentIds(selected);
   if (replay.length !== prefix.length || replay.some((node, i) => node !== prefix[i]))
     throw Error('Cannot isolate the selected historical prefix.');
@@ -68,7 +68,7 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
 }
 
 /** Copy only the selected past and its sources; the parent's future stays there. */
-export function retainedState(state: State): State {
+export function retainedState(state: Omit<State, 'nodes'>, lookup: (id: string) => Node): State {
   let flow = [...state.base];
   const edits: Edit[] = [];
   for (const edit of state.edits) {
@@ -77,18 +77,17 @@ export function retainedState(state: State): State {
     flow = next;
     edits.push(edit);
   }
-  const keep = new Set<string>();
+  const nodes: State['nodes'] = {};
   function include(id: string): void {
-    if (keep.has(id)) return;
-    keep.add(id);
-    state.nodes[id].sources.forEach(include);
+    if (Object.hasOwn(nodes, id)) return;
+    nodes[id] = lookup(id);
+    nodes[id].sources.forEach(include);
   }
   state.base.forEach(include);
   edits.forEach((edit) => {
     edit.sources.forEach(include);
     if (edit.replacement) include(edit.replacement);
   });
-  const nodes = Object.fromEntries([...keep].map((id) => [id, state.nodes[id]]));
   const calls = new Set(
     Object.values(nodes).flatMap((node) => node.messages?.flatMap((message) => message.calls ?? []) ?? []),
   );

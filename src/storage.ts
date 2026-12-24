@@ -1,7 +1,8 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { currentIds, type Node, type State } from './messages.ts';
+import { applyEdit, type Node, type State } from './messages.ts';
+import { retainedState } from './history.ts';
 
 type Meta = Omit<State, 'nodes' | 'commit'>;
 type Version = { id: string; parent?: string; meta: Meta; refs: Record<string, string> };
@@ -20,6 +21,7 @@ export class Storage {
   private saved = new Map<string, Version>();
   readonly hosted = new Map<string, { version: string; call: string }>();
   private live: Live | undefined;
+  private origin?: State['origin'];
   private liveHistory: Live[] = [];
   private active: string | undefined;
   private sequence = 0;
@@ -36,7 +38,7 @@ export class Storage {
         if (line) this.accept(JSON.parse(line));
       }
     }
-    if (this.live && !existsSync(join(this.directory, 'active.json'))) this.publishCache(this.live.session);
+    if (this.live && !existsSync(join(this.directory, 'active.json'))) this.publishCache();
   }
 
   private accept(event: Event): void {
@@ -45,6 +47,7 @@ export class Storage {
     else if (event.kind === 'original') this.originals.set(event.id, event.key);
     else if (event.kind === 'version') {
       this.saved.set(event.value.id, event.value);
+      if (event.value.meta.session === this.live?.session) this.origin ??= event.value.meta.origin;
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
     } else if (event.kind === 'adopt') {
       this.active = event.version;
@@ -74,19 +77,19 @@ export class Storage {
     return key;
   }
 
-  private originalNodes(): Record<string, Node> {
-    return Object.fromEntries(
-      [...this.originals].map(([id, key]) => [id, structuredClone(this.facts.get(key)!)]),
-    );
-  }
-
   load(session: string): State {
     if (this.live && this.live.session !== session)
       throw new Error('Use a separate Penro Loop directory for each conversation.');
-    const state: State = this.active
-      ? this.readVersion(this.active)
-      : { session, nextId: 1, base: [], edits: [], nodes: {} };
-    Object.assign(state.nodes, this.originalNodes());
+    const version = this.active ? this.saved.get(this.active) : undefined;
+    const state: State = version
+      ? this.readVersion(version.id)
+      : { session, origin: structuredClone(this.origin), nextId: 1, base: [], edits: [], nodes: {} };
+    for (const [id, key] of this.originals) {
+      if (version?.refs[id] === key) continue;
+      // A pending group consumed here can have completed on a different branch.
+      if (state.nodes[id] && state.edits.some((edit) => !edit.insertAfter && edit.sources.includes(id))) continue;
+      state.nodes[id] = structuredClone(this.facts.get(key)!);
+    }
     if (this.live) {
       state.base = [...this.live.base];
       state.nextId = Math.max(state.nextId, this.live.nextId);
@@ -103,20 +106,29 @@ export class Storage {
   }
 
   publish(state: State): void {
-    const value = { session: state.session, nextId: state.nextId, base: [...state.base] };
-    if (JSON.stringify(value) !== JSON.stringify(this.live)) this.appendEvent({ kind: 'live', value });
-    this.publishCache(state.session);
+    this.updateLive(state);
+    this.publishCache();
   }
 
-  private publishCache(session: string): void {
-    const state = this.load(session);
+  private updateLive(state: Live): void {
+    const value = {
+      session: this.live?.session ?? state.session,
+      nextId: Math.max(this.live?.nextId ?? 1, state.nextId),
+      base: state.base,
+    };
+    if (JSON.stringify(value) !== JSON.stringify(this.live)) this.appendEvent({ kind: 'live', value });
+  }
+
+  private publishCache(): void {
+    const { session, nextId, base } = this.live!;
+    const meta = this.active ? this.saved.get(this.active)!.meta : undefined;
     const value = {
       schema_version: 1,
       session,
       through_sequence: this.sequence,
       adopted_version: this.active ?? null,
-      next_id: state.nextId,
-      active_ids: currentIds(state),
+      next_id: nextId,
+      active_ids: meta ? meta.edits.reduce(applyEdit, base) : base,
     };
     const text = JSON.stringify(value, null, 2) + '\n',
       file = join(this.directory, 'active.json');
@@ -143,10 +155,11 @@ export class Storage {
   }
 
   activate(commit: string | undefined): void {
-    const session = commit === undefined ? this.live?.session : this.saved.get(commit)?.meta.session;
-    if (!session) throw new Error(`Unknown saved version: ${commit}`);
+    const meta = commit === undefined ? undefined : this.saved.get(commit)?.meta;
+    if (commit === undefined ? !this.live : !meta) throw new Error(`Unknown saved version: ${commit}`);
+    if (meta) this.updateLive(meta);
     this.appendEvent({ kind: 'adopt', version: commit });
-    this.publishCache(session);
+    this.publishCache();
   }
 
   readVersion(commit: string): State {
@@ -156,7 +169,9 @@ export class Storage {
     const nodes = Object.fromEntries(
       Object.entries(version.refs).map(([id, key]) => [id, structuredClone(this.facts.get(key)!)]),
     );
-    return { ...structuredClone(version.meta), nodes, commit };
+    const session = this.live?.session ?? version.meta.session;
+    const origin = this.origin ?? version.meta.origin;
+    return { ...structuredClone({ ...version.meta, session, origin }), nodes, commit };
   }
 
   private chain(commit?: string): string[] {
@@ -196,12 +211,17 @@ export class Storage {
     if (this.sequence || existsSync(join(this.directory, 'history.txt')))
       throw Error('Fork destination is not empty');
     // A fact in the log is readable even when no visible version refers to it.
-    // Write only selected revisions, then retain ancestors wholly contained in them.
+    // Ancestors may also index unrelated originals. Check exact revisions of the projection and its sources.
     for (const node of Object.values(state.nodes)) this.remember(node);
     for (const id of parent.chain(state.origin?.commit)) {
       const version = parent.saved.get(id)!;
-      if (!Object.values(version.refs).every((key) => this.facts.has(key))) continue;
-      this.appendEvent({ kind: 'version', value: { ...version, parent: this.active } });
+      const { nodes, ...meta } = retainedState(version.meta, (node) => parent.facts.get(version.refs[node])!);
+      const needed = Object.keys(nodes);
+      if (!needed.every((node) => this.facts.has(version.refs[node]))) continue;
+      const refs = Object.fromEntries(needed.map((node) => [node, version.refs[node]]));
+      meta.session = state.session;
+      meta.origin = state.origin;
+      this.appendEvent({ kind: 'version', value: { id, parent: this.active, meta, refs } });
       this.appendEvent({ kind: 'adopt', version: id });
     }
     this.append(

@@ -33,7 +33,9 @@ Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/
 
 The model uses `penro_context` to find completed groups and calls `replace` **alone** to condense them. The next request carries a summary and receipt instead of the old messages. OMP keeps the original conversation; its own compaction can still run. Avoid enabling a second history-rewriting extension in the same session.
 
-Penro follows the selected branch on rewind, restart and fork. `/clear` starts a fresh context without deleting the archive. Live steering passes through unchanged. Sessions without `penro_context` still see existing summaries but receive no prompts to use the tool. Penro uses OMP's model-specific compaction threshold when enabled, otherwise OMP's default budget.
+Penro follows the selected branch on rewind, restart and fork. `/clear` starts a fresh context without deleting the archive. Live steering and side requests (`/btw`, `/aside`) pass through without changing the main archive. Only messages sent back to the main conversation become part of it. OMP messages excluded from model context are skipped.
+
+Cursor Direct and sessions without `penro_context` still see existing summaries but cannot create new ones. Penro uses OMP's model-specific compaction threshold when enabled, otherwise OMP's default budget.
 
 Penro writes a separate archive under the active OMP agent directory (normally `~/.omp/agent/.penro/<session-id>/`), even when OMP transcript persistence is off. It can contain sensitive prompts and tool results. Read the indexed lines in `history.txt` to recover evidence. Uninstalling does not erase these files.
 

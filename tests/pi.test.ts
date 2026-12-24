@@ -442,6 +442,18 @@ for (const preset of ['latest', 'paper-v1'] as const)
     assert.deepEqual(invoke('grep', { path: history, pattern: 'fact' }), paper ? [3, 1] : [1, 1]);
   });
 
+test('Pi rejects an invalid explicit window instead of silently enabling a one-token budget', t => {
+  const o = session(t);
+  for (const usableWindow of [-1, 0]) {
+    const hooks: Record<string, Function> = {};
+    createPiExtension({ agentDir: o.workspace, usableWindow })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+    });
+    assert.throws(() => hooks.session_start({}, {}), /Invalid usable window/);
+  }
+});
+
 test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOverrides, and disk fallback)', async (t) => {
   const { mkdirSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { Runtime, PenroLoop, type Message } from '../src/index.ts';
 import { session } from './session.ts';
 
@@ -112,4 +112,125 @@ test('a later rewritten correction cannot follow its anchor into a prefix fork',
   const child = new PenroLoop(opts);
   assert.deepEqual(child.view().map(n => n.id), [summary.id, anchor.id]);
   assert.doesNotMatch(readFileSync(join(opts.directory, 'history.jsonl'), 'utf8'), /private-/);
+});
+
+test('a fork can reopen an earlier edit after a reset without inheriting unrelated facts or metadata', (t) => {
+  const o = session(t);
+  const root = new Runtime('private-root', join(o.workspace, 'private-root'), o.workspace);
+  const call = (id: string): Message => ({ id, role: 'assistant', calls: [id], content: id });
+  const [stale] = root.sync([call('private-call')]);
+  root.replace([{ start_id: stale.id, end_id: '@end', replacement_markdown: 'private-note' }],
+    'private-call', 'private-call', 'private-receipt');
+  root.fork({ ...o, point: {} });
+  const parent = new Runtime(o.session, o.directory, o.workspace);
+  parent.sync([]);
+  const [a] = parent.sync([call('a')]);
+  const first = parent.replace([{ start_id: a.id, end_id: '@end', replacement_markdown: 'first' }], undefined, 'a');
+  parent.sync([call('a'), call('b')]);
+  const second = parent.replace([
+    { start_id: first.messages[0].id, end_id: '@end', replacement_markdown: 'second' },
+  ], undefined, 'b');
+  parent.checkout(undefined);
+  parent.sync([call('private-future')]);
+  const before = readFileSync(join(o.directory, 'history.jsonl'), 'utf8');
+
+  const directory = join(o.workspace, 'child');
+  parent.fork({ session: 'child', directory, point: { commit: second.commit } });
+  const open = () => new Runtime('child', directory, o.workspace);
+  const child = open();
+  const rollback = child.storage.hostedVersion(['a']);
+  assert.equal(rollback, first.commit);
+  child.checkout(rollback);
+  assert.deepEqual(child.view(), first.messages);
+  assert.deepEqual(child.history(), [first.commit]);
+  assert.deepEqual(Object.keys(child.receipts), ['a']);
+  assert.deepEqual(child.omittedCalls, []);
+  assert.equal(child.storage.readVersion(first.commit).origin?.session, o.session);
+  const cache = join(directory, 'active.json');
+  unlinkSync(cache);
+  const reopened = open();
+  assert.deepEqual(reopened.view(), first.messages);
+  assert.equal(JSON.parse(readFileSync(cache, 'utf8')).session, 'child');
+  const [, next] = reopened.sync([call('a'), { id: 'next', role: 'user', content: 'new' }]);
+  assert.ok(Number(next.id.slice(1)) > Number(second.messages[0].id.slice(1)));
+  assert.deepEqual(open().view(), reopened.view());
+  assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-/);
+  assert.equal(readFileSync(join(o.directory, 'history.jsonl'), 'utf8'), before);
+});
+
+test('a fork excludes an ancestor with a different revision of a retained raw ID', (t) => {
+  const o = session(t);
+  const parent = new Runtime(o.session, o.directory, o.workspace);
+  const prompt = { id: 'prompt', role: 'user', content: 'question' };
+  const call = { id: 'call', role: 'assistant', calls: ['tool'], content: 'private-draft' };
+  const [a, pending] = parent.sync([prompt, call]);
+  const draft = parent.replace([{ start_id: a.id, end_id: a.id, replacement_markdown: 'summary' }]);
+  const [, completed] = parent.sync([
+    prompt, { ...call, content: 'published' }, { id: 'result', role: 'toolResult', resultFor: 'tool', content: 'ok' },
+  ]);
+  assert.equal(completed.id, pending.id);
+  const final = parent.replace([{ start_id: completed.id, end_id: completed.id, replacement_markdown: 'done' }]);
+  const directory = join(o.workspace, 'child');
+  parent.fork({ session: 'child', directory, point: { commit: final.commit } });
+  const child = new Runtime('child', directory, o.workspace);
+  assert.throws(() => child.checkout(draft.commit), /Unknown saved version/);
+  assert.equal(child.sources(pending.id)[0].content, 'published');
+  assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-draft/);
+});
+
+test('hidden revisions win over changed content and exact matches on other branches', (t) => {
+  const o = session(t);
+  const original: Message[] = [
+    { id: 'photo', role: 'user', content: [{ type: 'image', data: 'original' }] },
+    { id: 'removed', role: 'assistant', content: 'deleted' },
+  ];
+  const changed = original.map((m) => ({ ...m, content: 'changed-' + m.id }));
+  const runtime = new Runtime(o.session, o.directory, o.workspace);
+  const [image, removed] = runtime.sync(original);
+  const first = runtime.replace([
+    { start_id: image.id, end_id: image.id, replacement_markdown: 'description' },
+    { start_id: removed.id, end_id: removed.id, replacement_file: null },
+  ]);
+  runtime.checkout(undefined);
+  runtime.sync([]);
+  runtime.checkout(first.commit);
+  assert.deepEqual(runtime.sync(changed), first.messages);
+  runtime.checkout(undefined);
+  const [other] = runtime.sync(changed);
+  const alternative = runtime.replace([{ start_id: other.id, end_id: other.id, replacement_markdown: 'other' }]);
+
+  const reopened = new Runtime(o.session, o.directory, o.workspace);
+  reopened.checkout(first.commit);
+  assert.deepEqual(reopened.sync(changed), first.messages);
+  assert.deepEqual(reopened.sources(first.messages[0].id), original.slice(0, 1));
+  assert.deepEqual(reopened.sources(removed.id), original.slice(1));
+  assert.deepEqual(reopened.sources(other.id), changed.slice(0, 1));
+  const [, next] = reopened.sync([...changed, { id: 'later', role: 'user', content: 'later' }]);
+  assert.ok(Number(next.id.slice(1)) > Number(alternative.messages[0].id.slice(1)));
+  const directory = join(o.workspace, 'child');
+  reopened.fork({ session: 'child', directory, point: { commit: first.commit } });
+  const child = new Runtime('child', directory, o.workspace);
+  child.sync([]);
+  assert.deepEqual(child.sync(changed).map((node) => node.text), ['description']);
+  assert.deepEqual(child.sources(image.id), original.slice(0, 1));
+  assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /changed-|later/);
+});
+
+test('a call consumed by an edit retains its revision when another branch completes it', (t) => {
+  const o = session(t);
+  const runtime = new Runtime(o.session, o.directory, o.workspace);
+  const call = { id: 'call', role: 'assistant', calls: ['c'], content: 'edit' };
+  const [pending] = runtime.sync([call]);
+  const edit = runtime.replace([
+    { start_id: pending.id, end_id: '@end', replacement_markdown: 'accepted' },
+  ], undefined, 'c');
+  runtime.checkout(undefined);
+  const completed = [call, { id: 'result', role: 'toolResult', resultFor: 'c', content: 'other' }];
+  const [other] = runtime.sync(completed);
+  const reopened = new Runtime(o.session, o.directory, o.workspace);
+  reopened.checkout(edit.commit);
+  assert.deepEqual(reopened.sync([call]), edit.messages);
+  assert.deepEqual(reopened.sources(edit.messages[0].id), [call]);
+  reopened.checkout(undefined);
+  assert.deepEqual(reopened.sources(other.id), completed);
 });

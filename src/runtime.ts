@@ -65,23 +65,15 @@ export class Runtime {
         .filter((node) => node.messages)
         .map((node) => [JSON.stringify(node.messages), node.id]),
     );
-    const hidden = new Set(
-      this.view()
-        .filter((node) => node.text !== undefined)
-        .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
-    );
-    this.state.edits
-      .filter((edit) => edit.replacement === null)
-      .forEach((edit) => {
-        edit.sources.forEach((id) =>
-          sourceMessages(this.state, id).forEach((message) => hidden.add(messageIdentity(message))),
-        );
-      });
-    const hiddenGroups = new Map(
-      Object.values(this.state.nodes)
-        .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
-        .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
-    );
+    // Only the selected edits identify hidden revisions; another branch may have the same host IDs.
+    const hidden = new Map<string, string>();
+    for (const edit of this.state.edits) {
+      if (edit.insertAfter) continue;
+      for (const id of edit.sources) {
+        const group = this.state.nodes[id].messages;
+        if (group) hidden.set(JSON.stringify(group.map(messageIdentity)), id);
+      }
+    }
     const base: string[] = [];
     const added: Node[] = [];
     const covered = new Set(
@@ -97,8 +89,8 @@ export class Runtime {
         base.push(group[0].replacement);
         continue;
       }
-      const key = JSON.stringify(group);
-      let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
+      let id = hidden.size ? hidden.get(JSON.stringify(group.map(messageIdentity))) : undefined;
+      id ??= known.get(JSON.stringify(group));
       if (!id) {
         const prefix = this.state.base
           .map((key) => this.state.nodes[key])
@@ -406,7 +398,8 @@ export class Runtime {
   }
 
   fork(options: { session: string; directory: string; point: HistoryPoint }): void {
-    const selected = retainedState(readPoint(this.state, this.storage, options.point));
+    const point = readPoint(this.state, this.storage, options.point);
+    const selected = options.point.through ? point : retainedState(point, (id) => point.nodes[id]);
     const retained = Object.values(selected.nodes).flatMap((node) => node.messages ?? []);
     const sharedEnvelopes = new Set(retained.map((message) => message.id));
     const retainedParts = new Set(retained.map(messageIdentity));

@@ -20,6 +20,10 @@ function counters(cache: SessionCache) {
 // Pi owns its persisted baseline, just as DSH owns its own persisted telemetry.
 // The shared SPI continues to report only events observed by this instance.
 export class PiSession extends PenroLoop {
+  newTurn = false;
+  noticeKind: '' | 'notice' | 'urgent' = '';
+  action = '';
+
   private readonly cache: SessionCache;
   private readonly base: ReturnType<typeof counters>;
 
