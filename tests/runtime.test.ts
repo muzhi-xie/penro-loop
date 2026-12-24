@@ -114,6 +114,57 @@ test('a later rewritten correction cannot follow its anchor into a prefix fork',
   assert.doesNotMatch(readFileSync(join(opts.directory, 'history.jsonl'), 'utf8'), /private-/);
 });
 
+for (const hosted of [false, true]) {
+  test(`projected forks require the target of a ${hosted ? 'hosted' : 'plain'} correction`, (t) => {
+    const o = { ...session(t), preset: 'experimental' as const };
+    const parent = new PenroLoop(o);
+    const source = { id: 'source', role: 'assistant', content: 'private-source' };
+    const tail = { id: 'tail', role: 'user', content: 'tail' };
+    const [a] = parent.sync([source, tail]);
+    const summary = parent.replace([{ start_id: a.id, text: 'private-summary' }]).messages[0];
+    const rows: Message[] = [source, tail];
+    if (hosted) {
+      rows.push({ id: 'invocation', role: 'assistant', content: 'private-arguments', calls: ['c'] });
+      parent.sync(rows);
+    }
+    const correction = parent.replace(
+      [{ start_id: summary.id, text: 'private-note', correction: true }],
+      hosted ? 'c' : undefined,
+    );
+    const note = correction.messages.at(-1)!;
+    if (hosted) {
+      rows.push({ id: 'receipt', role: 'user', content: `<penro_receipt>${correction.receipt}</penro_receipt>` });
+      parent.sync(rows);
+    }
+    const folded = parent.replace([{ start_id: note.id, text: 'private-fold', override: true }]);
+    for (const legacy of [false, true]) {
+      if (legacy) {
+        const file = join(o.directory, 'history.jsonl');
+        writeFileSync(file, readFileSync(file, 'utf8').replaceAll(`,"correctionTarget":"${summary.id}"`, ''));
+      }
+      const reopened = new PenroLoop(o);
+      const fork = (name: string, messages: Message[]) => {
+        const session = name + (legacy ? '-old' : '');
+        const options = { ...o, session, directory: join(o.workspace, session) };
+        reopened.fork({ ...options, point: { commit: folded.commit }, messages });
+        return new PenroLoop(options);
+      };
+      const kept = fork('kept', rows);
+      assert.match(kept.historicalNode(note.id)!.text!, /private-note/);
+      assert.ok(kept.view().some((node) => node.text?.startsWith('private-fold')));
+      const nested = kept.fork({
+        ...o, session: 'nested', directory: join(kept.archive, 'nested'), point: {}, messages: rows.slice(1),
+      });
+      assert.deepEqual(nested.view().map((node) => node.messages?.[0].id), ['tail']);
+      const dropped = fork('dropped', rows.slice(1));
+      assert.deepEqual(dropped.view().map((node) => node.messages?.[0].id), ['tail']);
+      assert.equal(dropped.historicalNode(note.id), undefined);
+      assert.deepEqual(dropped.receipts, {});
+      assert.doesNotMatch(readFileSync(join(dropped.archive, 'history.jsonl'), 'utf8'), /private-|penro_receipt/);
+    }
+  });
+}
+
 test('a fork can reopen an earlier edit after a reset without inheriting unrelated facts or metadata', (t) => {
   const o = session(t);
   const root = new Runtime('private-root', join(o.workspace, 'private-root'), o.workspace);
@@ -177,6 +228,29 @@ test('a fork excludes an ancestor with a different revision of a retained raw ID
   assert.throws(() => child.checkout(draft.commit), /Unknown saved version/);
   assert.equal(child.sources(pending.id)[0].content, 'published');
   assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-draft/);
+});
+
+test('an explicit active commit excludes later originals and pending group completions', (t) => {
+  const o = session(t);
+  const open = () => new Runtime(o.session, o.directory, o.workspace);
+  const parent = open();
+  const prompt = { id: 'prompt', role: 'user', content: 'question' };
+  const call = { id: 'call', role: 'assistant', calls: ['c'], content: 'pending' };
+  const [first, pending] = parent.sync([prompt, call]);
+  const { commit } = parent.replace([{ start_id: first.id, end_id: first.id, replacement_markdown: 'X' }]);
+  const rows = [
+    prompt, call, { id: 'result', role: 'toolResult', resultFor: 'c', content: 'result' },
+    { id: 'late', role: 'user', content: 'later' },
+  ];
+  const live = parent.sync(rows);
+  assert.equal(live[1].id, pending.id);
+  for (const runtime of [parent, open()]) {
+    assert.deepEqual(runtime.sources(pending.id, commit), [call]);
+    assert.throws(() => runtime.sources(live[2].id, commit), /Unknown message node/);
+    assert.deepEqual(runtime.sources(pending.id), rows.slice(1, 3));
+    assert.deepEqual(runtime.preview(rows, commit), live);
+    assert.deepEqual(runtime.sync(rows), live);
+  }
 });
 
 test('hidden revisions win over changed content and exact matches on other branches', (t) => {
@@ -259,6 +333,60 @@ test('through a raw message uses the head at first appearance, not the current b
   const child = new Runtime('child', directory, o.workspace);
   assert.deepEqual(child.view(), [a, b]);
   assert.equal(child.historicalNode(first.messages[0].id), undefined);
+});
+
+test('native replacements remain resolvable through an older raw boundary in a fork', (t) => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b, future] = ['a', 'b', 'private-future'].map((id) => ({ id, role: 'user', content: id }));
+  const [, boundary] = parent.sync([a, b]);
+  parent.nativeCompacted({ key: 'native', summary: 'X', prefixIds: [a.id] });
+  const id = parent.replacementFor('native')!;
+  const replay = [{ id: 'native', role: 'user', content: 'X', replacement: id }, b];
+  parent.sync(replay);
+  const child = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  parent.fork({ ...child, point: {} });
+  parent.sync([...replay, future]);
+  const projected = { ...o, session: 'projected', directory: join(o.workspace, 'projected') };
+  parent.fork({ ...projected, point: { commit: parent.history().at(-1) }, messages: replay });
+  for (const options of [child, projected]) {
+    const reopened = new PenroLoop(options);
+    const prefix = reopened.at({ through: boundary.id });
+    assert.deepEqual(prefix.map((node) => node.id), [id, boundary.id]);
+    assert.deepEqual(reopened.sources(id, prefix[0].commit), [a]);
+    assert.equal(prefix[0].text, 'X');
+    assert.equal(reopened.replacementFor('native'), id);
+    reopened.sync([...replay, { ...future, id: 'late' }]);
+    const nested = { ...o, session: options.session + '-nested', directory: options.directory + '-nested' };
+    reopened.fork({ ...nested, point: { through: b.id } });
+    const grandchild = new PenroLoop(nested);
+    assert.deepEqual(grandchild.view().map((node) => node.id), [id, boundary.id]);
+    assert.deepEqual(grandchild.sources(id), [a]);
+    assert.doesNotMatch(readFileSync(join(nested.directory, 'history.jsonl'), 'utf8'), /private-/);
+  }
+});
+
+test('storage exposes historical positions and seeds only the selected revisions', (t) => {
+  const o = session(t);
+  const parent = new Runtime(o.session, o.directory, o.workspace);
+  const [a, b, other] = ['a', 'b', 'private'].map((id) => ({ id, role: 'user', content: id }));
+  const [first] = parent.sync([a]);
+  const x = parent.replace([{ start_id: first.id, end_id: first.id, replacement_markdown: 'X' }]);
+  const [, second] = parent.sync([a, b, other]);
+  assert.deepEqual(parent.storage.baseThrough(second.id), [first.id, second.id]);
+  assert.equal(parent.storage.versionAtNode(first.id, false), undefined);
+  assert.equal(parent.storage.versionAtNode(second.id, false), x.commit);
+  assert.equal(parent.storage.versionAtNode(x.messages[0].id, true), x.commit);
+  const state = parent.storage.load(o.session);
+  state.base = parent.storage.baseThrough(second.id);
+  state.session = 'child';
+  const directory = join(o.workspace, state.session);
+  const open = () => new Runtime(state.session, directory, o.workspace);
+  const child = open();
+  const commit = child.storage.seed(state, parent.storage);
+  assert.deepEqual(open().at({ commit }).map((node) => node.id), [x.messages[0].id, second.id]);
+  assert.throws(() => child.storage.seed(state, parent.storage), /not empty/);
+  assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private/);
 });
 
 test('reset expands nested host replacement IDs before publication and on old journal replay', (t) => {

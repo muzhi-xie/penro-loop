@@ -38,10 +38,11 @@ function prose(m: Host) {
   return assistant;
 }
 
-export function canonical(sdk: Host, ctx: Host, callKey: (id: string, wire: string) => string,
-  receipts: Readonly<Record<string, string>>, callId?: string) {
+export function canonical(
+  sdk: Host, ctx: Host, callKey: (id: string, wire: string) => string,
+  receipts: Readonly<Record<string, string>>, callId?: string, branch: Host[] = ctx.sessionManager.getModelBranchView(),
+) {
   const sm = ctx.sessionManager;
-  const branch: Host[] = sm.getModelBranchView();
   // Replay strips unpaired calls. Keep the whole pending batch for the solo-edit guard.
   let inFlightToolCallIds: Set<string> | undefined;
   if (callId) {
@@ -72,7 +73,7 @@ export function canonical(sdk: Host, ctx: Host, callKey: (id: string, wire: stri
 
   const records: Message[] = [];
   const originals = new Map<string, Host>();
-  const calls = new Map<string, string>();
+  const calls = new Map<string, { key: string; block: Host; contents: Record<string, string> }>();
   let unmatched: { call: string; index: number } | undefined;
   for (const [i, original] of messages.entries()) {
     if (transient(original, messages[i + 1]) || original.role === 'system' || original.role === 'compactionSummary') continue;
@@ -80,7 +81,14 @@ export function canonical(sdk: Host, ctx: Host, callKey: (id: string, wire: stri
       ? ids.get(identity(original))?.pop() : undefined);
     if (!id) continue;
     originals.set(id, original);
-    const result = original.role === 'toolResult' && calls.get(original.toolCallId);
+    const call = original.role === 'toolResult' ? calls.get(original.toolCallId) : undefined;
+    const result = call?.key;
+    if (call) {
+      const { key, block, contents } = call;
+      const args = ompArguments(block.name, block.arguments, original.details);
+      if (args !== block.arguments) contents[key] = `${block.name} ${JSON.stringify(args)}`;
+      calls.delete(original.toolCallId);
+    }
     if (unmatched && result === unmatched.call) {
       const index = unmatched.index;
       unmatched = undefined;
@@ -106,13 +114,14 @@ export function canonical(sdk: Host, ctx: Host, callKey: (id: string, wire: stri
       for (const block of blocks(original)) {
         if (block.type !== 'toolCall') continue;
         const key = callKey(id, block.id);
-        calls.set(block.id, key);
+        calls.set(block.id, { key, block, contents });
         record.calls[index++] = key;
         if (record.calls.length === 1 && block.name === 'penro_context' && block.arguments?.action === 'replace' &&
             !Object.hasOwn(receipts, key)) unmatched = { call: key, index: records.length };
-        const args = ompArguments(block.name, block.arguments, ctx.cwd);
-        contents[key] = args === block.arguments ? contents[block.id] : `${block.name} ${JSON.stringify(args)}`;
-        if (key !== block.id) delete contents[block.id];
+        if (key !== block.id) {
+          contents[key] = contents[block.id];
+          delete contents[block.id];
+        }
       }
     }
     records.push(record);

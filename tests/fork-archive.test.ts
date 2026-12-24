@@ -102,18 +102,62 @@ test('a fork retains text and JSON previews and their files, not unrelated offlo
   assert.equal(readdirSync(join(child.archive, 'tool-out')).length, 2);
   const archived = evidence(child.archive, child.view()[0].text!).join('\n');
   assert.ok(archived.includes(localA) && archived.includes(localB));
+
+  const third = child.fork({ ...o, session: 'third', directory: join(o.workspace, 'third'), point: {} });
+  rmSync(child.archive, { recursive: true });
+  const again = localB.replace(child.archive, third.archive);
+  assert.equal(third.recover(saved.messages[0].id)[2].content, b.preview.replace(b.file, again));
+  assert.equal(readFileSync(again, 'utf8'), json);
+});
+
+test('a legacy preview cannot claim a later attachment with the same JSON summary', (t) => {
+  const o = { ...session(t), tokenEstimator: tokens }, parent = new PenroLoop(o);
+  const original = JSON.stringify({ data: 'a'.repeat(50000) });
+  const future = JSON.stringify({ data: 'b'.repeat(50000) });
+  const file = join(o.directory, 'tool-out', 't01.json');
+  const legacy = buildToolIngressPreview(original, file, original.length);
+  assert.equal(legacy, buildToolIngressPreview(future, file, future.length));
+  parent.sync([
+    { ...assistant('call'), calls: ['a'] },
+    { id: 'a', role: 'toolResult', resultFor: 'a', content: legacy },
+  ]);
+  assert.equal(parent.maybeOffloadToolOutput({ toolName: 'read', text: future })!.file, file);
+  const child = parent.fork({ ...o, session: 'child', directory: join(o.workspace, 'child'), point: {} });
+  assert.equal(child.view()[0].messages![1].content, legacy);
+  assert.deepEqual(readdirSync(join(child.archive, 'tool-out')), []);
+});
+
+test('a fork rejects changed attachment bytes even when the visible preview is unchanged', (t) => {
+  const o = { ...session(t), tokenEstimator: tokens }, parent = new PenroLoop(o);
+  const json = JSON.stringify({ data: 'a'.repeat(50000) });
+  const text = '\uFFFD' + 'public\n'.repeat(7000);
+  const a = parent.maybeOffloadToolOutput({ toolName: 'read', text: json })!;
+  const b = parent.maybeOffloadToolOutput({ toolName: 'read', text })!;
+  parent.sync([
+    { ...assistant('call'), calls: ['a', 'b'] },
+    { id: 'a', role: 'toolResult', resultFor: 'a', content: a.preview },
+    { id: 'b', role: 'toolResult', resultFor: 'b', content: b.preview },
+  ]);
+  writeFileSync(a.file, JSON.stringify({ data: 'b'.repeat(50000) }));
+  // Decoding before checking the digest would turn this invalid byte back into U+FFFD.
+  writeFileSync(b.file, Buffer.concat([Buffer.from([0xff]), Buffer.from(text.slice(1))]));
+  const child = parent.fork({ ...o, session: 'child', directory: join(o.workspace, 'child'), point: {} });
+  assert.deepEqual(readdirSync(join(child.archive, 'tool-out')), []);
+  assert.deepEqual(child.view()[0].messages, parent.view()[0].messages);
 });
 
 test('untrusted preview references cannot import future files, arbitrary paths or symlinks', (t) => {
   const o = { ...session(t), tokenEstimator: tokens }, parent = new PenroLoop(o);
   const text = 'public\n'.repeat(7000), future = 'private\n'.repeat(7000);
+  const issued = parent.maybeOffloadToolOutput({ toolName: 'read', text })!;
+  rmSync(issued.file);
   const file = join(o.directory, 'tool-out', 't01.txt'), link = join(o.directory, 'tool-out', 't02.txt');
   const outside = join(o.workspace, 't03.txt');
   writeFileSync(outside, text);
   symlinkSync(outside, link);
   const refs = [file, link, outside, `${o.directory}/tool-out/../../../t03.txt`];
   const rows: Message[] = refs.map((ref, i) => ({ id: 'r' + i, role: 'toolResult', resultFor: String(i),
-    content: buildToolIngressPreview(text, ref, text.length) }));
+    content: issued.preview.replace(issued.file, ref) }));
   parent.sync([{ ...assistant('call'), calls: refs.map((_, i) => String(i)) }, ...rows,
     assistant('mention', buildToolIngressPreview(future, file, future.length))]);
   const saved = parent.maybeOffloadToolOutput({ toolName: 'read', text: future })!;

@@ -6,6 +6,21 @@ import { PenroLoop, type Message } from '../src/spi.ts';
 import { recoverBody, readable } from '../src/structure-view.ts';
 import { session } from './session.ts';
 
+test('fork rejects ambiguous host IDs before creating the child archive', (t) => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const prompt = { id: 'a', role: 'user', content: 'first' };
+  const before = parent.sync([prompt]);
+  const directory = join(o.workspace, 'child');
+  for (const id of ['', prompt.id]) {
+    const messages = [prompt, { id, role: 'assistant', content: 'different' }];
+    assert.throws(() => parent.fork({ ...o, session: 'child', directory, point: {}, messages }),
+      /unique stable message IDs/);
+    assert.equal(existsSync(directory), false);
+    assert.deepEqual(parent.view(), before);
+  }
+});
+
 test('inline spans survive mixed deletion, fold and reopen', (t) => {
   const o = session(t);
   const core = new PenroLoop({ ...o, preset: 'paper-v1' });

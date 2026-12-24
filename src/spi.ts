@@ -111,9 +111,12 @@ export class PenroLoop {
   private measured<T>(fn: () => T) {
     return estimators.run(this.options.tokenEstimator, fn);
   }
-  private validate(messages: Message[]) {
-    if (new Set(messages.map((m) => m.id)).size !== messages.length || messages.some((m) => !m.id))
-      throw Error('Expected unique stable message IDs');
+  private validate(messages: readonly Message[]) {
+    const ids = new Set<string>();
+    for (const { id } of messages) {
+      if (!id || ids.has(id)) throw Error('Expected unique stable message IDs');
+      ids.add(id);
+    }
   }
   /** Render a host projection without changing the archive, live branch or policy. */
   preview(messages: Message[], commit: string | undefined) {
@@ -296,6 +299,7 @@ export class PenroLoop {
     /** When supplied, inherit only facts still allowed by the destination transcript. */
     messages?: readonly Message[];
   }) {
+    if (options.messages) this.validate(options.messages);
     return this.measured(() => {
       this.runtime.fork(options);
       const { session, directory, workspace } = options;

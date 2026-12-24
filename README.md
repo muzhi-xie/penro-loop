@@ -29,7 +29,7 @@ Penro Loop requires two host capabilities to deliver its verified economics and 
 omp plugin install github:xiongyang/penro-loop
 ```
 
-Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/penro panel off` to hide it, or `/penro preset experimental` to change the policy. The adapter targets OMP 19.8.11–19.8.12. For local development, run `npm ci` in the checkout and `omp plugin link .` instead of installing from GitHub.
+Restart OMP and run `/penro status`. Use `/penro panel on` for the dashboard, `/penro panel off` to hide it, or `/penro preset experimental` to change the policy. The adapter targets OMP 19.8.11–19.8.13. For local development, run `npm ci` in the checkout and `omp plugin link .` instead of installing from GitHub.
 
 The model uses `penro_context` to find completed groups and calls `replace` **alone** to condense them. The next request carries a summary and receipt instead of the old messages. OMP keeps the original conversation; its own compaction can still run. Avoid enabling a second history-rewriting extension in the same session.
 
@@ -103,7 +103,7 @@ loop.recordUsage(reply.usage);
 
 Keep one writer per private session directory. Supply stable IDs and the full ordered history on every request. Report total input including cached tokens and output once per response, before executing tools. Use `find`, `replace` and `recover` for inspection, edits and retrieval. See the [host interface](src/spi.ts) and [security boundaries](SECURITY.md).
 
-For a branching host, use `appliedEdit(messageId)` to resolve a completed edit and `checkout(commit, rewind)` before syncing its transcript. Set `rewind` when the transcript moved even if the edit did not. `preview(messages, commit)` renders without adopting a version or writing history. Pass the child’s allowed `messages` to `fork` when the host has excluded or rewritten earlier content.
+For a branching host, use `appliedEdit(messageId)` to resolve a completed edit and `checkout(commit, rewind)` before syncing its transcript. Set `rewind` when the transcript moved even if the edit did not. `preview(messages, commit)` renders without adopting a version or writing history. `sources(id, commit)` reads the saved revision; omit `commit` for live sources. Pass the child’s allowed `messages` with unique, nonempty IDs to `fork` when the host has excluded or rewritten earlier content.
 
 ### Reporting reads on latest and experimental
 

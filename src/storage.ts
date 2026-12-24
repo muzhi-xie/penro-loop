@@ -2,12 +2,12 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFile
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { applyEdit, type Node, type State } from './messages.ts';
-import { retainedState } from './history.ts';
+import { historyIndex, retainedState, type HistoryIndex } from './history.ts';
+import { rehomeArchive } from './fork-archive.ts';
 
 type Meta = Omit<State, 'nodes' | 'commit'>;
 type Version = { id: string; parent?: string; meta: Meta; refs: Record<string, string> };
 type Live = { session: string; nextId: number; base: string[] };
-type OnAdopt = (commit: string, meta: Meta, lookup: (id: string) => Node, parent?: Meta) => void;
 type Event =
   | { kind: 'fact'; key: string; node: Node }
   | { kind: 'original'; id: string; key: string }
@@ -26,7 +26,7 @@ export class Storage {
   private facts = new Map<string, Node>();
   private originals = new Map<string, string>();
   private saved = new Map<string, Version>();
-  private readonly onAdopt?: OnAdopt;
+  private readonly index: HistoryIndex;
   private live: Live | undefined;
   private origin?: State['origin'];
   private liveHistory: { base: string[]; commit?: string }[] = [];
@@ -34,8 +34,8 @@ export class Storage {
   private sequence = 0;
   private lastVersion = 0;
 
-  constructor(directory: string, onAdopt?: OnAdopt) {
-    this.onAdopt = onAdopt;
+  constructor(directory: string, index = historyIndex()) {
+    this.index = index;
     this.directory = resolve(directory);
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const file = join(this.directory, 'history.jsonl');
@@ -62,10 +62,10 @@ export class Storage {
       // Older journals could reset the head without expanding host replacements.
       if (!event.version && this.live) this.live = this.rawLive();
       this.active = event.version;
-      if (this.active && this.onAdopt) {
+      if (this.active) {
         const { meta, refs, parent } = this.saved.get(this.active)!;
         const previous = parent ? this.saved.get(parent)?.meta : undefined;
-        this.onAdopt(this.active, meta, (id) => this.facts.get(refs[id])!, previous);
+        this.index.adopt(this.active, meta, (id) => this.facts.get(refs[id])!, previous);
       }
     } else {
       this.live = event.value;
@@ -203,35 +203,69 @@ export class Storage {
     return this.chain(this.active);
   }
 
-  versionAtNode(id: string): string | undefined {
-    return this.versions().find((version) => {
-      const key = this.saved.get(version)!.refs[id];
-      return key && this.facts.get(key)?.text !== undefined;
-    });
+  versionAtNode(id: string, summary: boolean): string | undefined {
+    const versions = this.versions();
+    if (summary)
+      return versions.find((version) => {
+        const key = this.saved.get(version)!.refs[id];
+        return key && this.facts.get(key)?.text !== undefined;
+      });
+    let prior: string | undefined;
+    for (const version of versions) {
+      if (this.saved.get(version)!.meta.nextId > Number(id.slice(1))) break;
+      prior = version;
+    }
+    return prior;
   }
 
-  baseThrough(id: string): { base: string[]; commit?: string } {
+  private position(id: string) {
     for (const live of this.liveHistory) {
       const position = live.base.indexOf(id);
-      if (position < 0) continue;
-      let commit = live.commit;
-      // A fork can import ancestors before its first live record. Ignore edits made after this raw ID.
-      if (live === this.liveHistory[0])
-        while (commit && this.saved.get(commit)!.refs[id]) commit = this.saved.get(commit)!.parent;
-      return { base: live.base.slice(0, position + 1), commit };
+      if (position >= 0) return { live, base: live.base.slice(0, position + 1) };
     }
     throw new Error(`No historical message position: ${id}`);
   }
 
-  seed(state: State, parent: Storage, rehome: (node: Node) => Node): string {
+  baseThrough(id: string): string[] {
+    return this.position(id).base;
+  }
+
+  loadThrough(session: string, id: string): State {
+    const { live, base } = this.position(id);
+    let commit = live.commit;
+    // A fork can import ancestors before its first live record. Ignore edits made after this raw ID.
+    if (live === this.liveHistory[0]) {
+      while (commit && this.saved.get(commit)!.refs[id]) commit = this.saved.get(commit)!.parent;
+      // A native replacement may postdate the raw ID but already be in the child's first base.
+      const summaries = base.filter((node) => !this.originals.has(node));
+      if (summaries.some((node) => !commit || !this.saved.get(commit)!.refs[node])) {
+        for (const version of this.saved.values()) {
+          if (!summaries.every((node) => version.refs[node])) continue;
+          const state = this.load(session, { base, commit: version.id });
+          state.edits = state.edits.filter((edit) => edit.order < Number(id.slice(1)));
+          return state;
+        }
+        throw Error(`No version contains the historical replacements through ${id}`);
+      }
+    }
+    return this.load(session, { base, commit });
+  }
+
+  seed(state: State, parent: Storage): string {
     if (this.sequence || existsSync(join(this.directory, 'history.txt')))
       throw Error('Fork destination is not empty');
+    state = retainedState(state, (id) => state.nodes[id]);
+    const rehome = rehomeArchive(state, parent.directory, this.directory, parent.index.transfers);
     // A fact in the log is readable even when no visible version refers to it.
     // Ancestors may also index unrelated originals. Check exact revisions of the projection and its sources.
     const rewritten = new Map<string, string>();
-    for (const original of Object.values(state.nodes)) {
+    // Rehome sources and transferred evidence before their dependent summaries.
+    const ordered = Object.values(state.nodes).sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
+    const originals: Node[] = [];
+    for (const original of ordered) {
       const copy = rehome(original);
       const key = this.remember(copy);
+      if (copy.messages) originals.push(copy);
       rewritten.set(copy === original ? key : fact(original).key, key);
       state.nodes[original.id] = copy;
     }
@@ -246,13 +280,22 @@ export class Storage {
       this.appendEvent({ kind: 'version', value: { id, parent: this.active, meta, refs } });
       this.appendEvent({ kind: 'adopt', version: id });
     }
-    this.append(
-      state,
-      Object.values(state.nodes).filter((node) => node.messages),
-    );
+    const live = state;
+    // A filtered ancestor may be missing. Seed at the adopted call, then publish later shared originals.
+    if (state.origin?.commit && !state.origin.through && !this.saved.has(state.origin.commit)) {
+      const tail = state.base.findLastIndex((id) => {
+        const node = state.nodes[id];
+        const call = node.messages?.[0].calls?.[0];
+        return !node.complete && call && Object.hasOwn(state.receipts ?? {}, call);
+      });
+      if (tail >= 0 && tail + 1 < state.base.length)
+        state = retainedState({ ...state, base: state.base.slice(0, tail + 1) }, (id) => live.nodes[id]);
+    }
+    this.append(state, originals);
     this.lastVersion = parent.lastVersion;
     const commit = this.commit(state, [], 'Start historical conversation');
     this.activate(commit);
+    if (live !== state) this.publish(live);
     return commit;
   }
 }

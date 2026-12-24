@@ -1,3 +1,6 @@
+import { hash } from 'node:crypto';
+import { basename, join } from 'node:path';
+
 type PreviewDetails = { preview: string; contentPreview: string };
 
 function textIngressPreview(
@@ -5,6 +8,7 @@ function textIngressPreview(
   relPath: string,
   totalTokens: number,
   label: string,
+  identity = '',
 ): PreviewDetails {
   const lines = fullText.split('\n');
   const headLines = lines.slice(0, 25);
@@ -36,7 +40,7 @@ function textIngressPreview(
         : `\n--- [omitted lines ${omitStart}-${omitEnd} (${omitted} lines)] ---\n`;
   const contentPreview = head + midErr + omitMarker + tail;
   const omitNote = omitted ? `; ${omitted} middle lines omitted` : '';
-  const footer = `[Penro Loop ${label} preview: ${lines.length} lines / ${fullText.length} chars / ~${totalTokens} tokens total${omitNote}. Full verbatim output saved at ${relPath} — search or read this file directly for omitted lines.]`;
+  const footer = `[Penro Loop ${label} preview: ${lines.length} lines / ${fullText.length} chars / ~${totalTokens} tokens total${omitNote}. Full verbatim output saved at ${relPath} — search or read this file directly for omitted lines.${identity}]`;
   return { contentPreview, preview: `${contentPreview}\n\n${footer}` };
 }
 
@@ -87,14 +91,21 @@ function summarizeJsonValue(value: unknown): string {
     return 'bigint-like';
   return String(value).slice(0, 40);
 }
+
+export function toolOutputDigest(body: string | Uint8Array) {
+  return hash('sha256', body, 'base64url');
+}
+
 export function buildToolIngressPreviewDetails(
   fullText: string,
   relPath: string,
   totalTokens: number,
   formatHint: string | ToolOutput = '',
+  digest?: string,
 ): PreviewDetails {
   const output = typeof formatHint === 'string' ? classifyToolOutput(fullText, formatHint) : formatHint;
-  if (output.format === 'txt') return textIngressPreview(fullText, relPath, totalTokens, 'tool');
+  const identity = digest ? ` sha256:${digest}` : '';
+  if (output.format === 'txt') return textIngressPreview(fullText, relPath, totalTokens, 'tool', identity);
   const sample = (value: unknown) => JSON.stringify(value).slice(0, 400);
   const keys = (value: object) => {
     const names = Object.keys(value);
@@ -127,7 +138,7 @@ export function buildToolIngressPreviewDetails(
   } else detail = `JSON value: ${sample(output.value)}`;
   return {
     contentPreview: detail,
-    preview: `${detail}\n[Penro Loop tool ingress preview: ~${totalTokens} tokens. Read ${relPath} with offset/limit for details.]`,
+    preview: `${detail}\n[Penro Loop tool ingress preview: ~${totalTokens} tokens. Read ${relPath} with offset/limit for details.${identity}]`,
   };
 }
 
@@ -138,4 +149,17 @@ export function buildToolIngressPreview(
   formatHint: string | ToolOutput = '',
 ): string {
   return buildToolIngressPreviewDetails(fullText, relPath, totalTokens, formatHint).preview;
+}
+
+// Legacy previews describe only a sample, not the bytes that belonged to that result.
+export function previewPath(text: string, childRoot: string) {
+  const match =
+    /\n\[Penro Loop tool preview: \d+ lines \/ \d+ chars \/ ~(\d+) tokens total(?:; \d+ middle lines omitted)?\. Full verbatim output saved at (.+) — search or read this file directly for omitted lines\. sha256:([\w-]{43})\]$/.exec(text) ??
+    /\n\[Penro Loop tool ingress preview: ~(\d+) tokens\. Read (.+) with offset\/limit for details\. sha256:([\w-]{43})\]$/.exec(text);
+  if (!match) return;
+  const [, tokens, ref, digest] = match, name = basename(ref);
+  if (!/^t\d{2,}\.(?:txt|jsonl?)$/.test(name)) return;
+  const file = join(childRoot, 'tool-out', name), start = text.lastIndexOf(ref);
+  const preview = text.slice(0, start) + file + text.slice(start + ref.length);
+  return { name, ref, file, tokens: Number(tokens), digest, preview };
 }
