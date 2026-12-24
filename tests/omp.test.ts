@@ -120,7 +120,8 @@ test('OMP applies a solo replacement and counts the assistant usage once across 
 });
 
 test('OMP dispatches only the selected Codex action when both arrays are populated', async t => {
-  const { lookup, replace, view } = await host(t);
+  const { ctx, lookup, replace, view } = await host(t);
+  ctx.model.api = 'openai-codex-responses';
   const before = await view();
   const id = await lookup();
   const flags = { correction: false, override: false };
@@ -130,10 +131,20 @@ test('OMP dispatches only the selected Codex action when both arrays are populat
   assert.match((await view())[1].content, /<penro_summary[^>]*>.*condensed facts/s);
 });
 
-test('OMP still rejects enabled experimental flags on latest', async t => {
-  const { replace, view } = await host(t);
+test('OMP Codex still rejects enabled experimental flags on latest', async t => {
+  const { ctx, replace, view } = await host(t);
+  ctx.model.api = 'openai-codex-responses';
   const before = await view();
   await assert.rejects(replace(false, { correction: true, override: false }), /Invalid range/);
+  assert.deepEqual(await view(), before);
+});
+
+test('OMP preserves strict validation outside Codex even for empty arrays and false flags', async t => {
+  const { lookup, execute, replace, view } = await host(t);
+  const before = await view();
+  await assert.rejects(lookup({ changes: [] }), /omit "changes"/);
+  await assert.rejects(execute('edit', { action: 'replace', queries: [], changes: [] }), /omit "queries"/);
+  await assert.rejects(replace(false, { correction: false, override: false }), /Invalid range/);
   assert.deepEqual(await view(), before);
 });
 
@@ -286,7 +297,9 @@ test('OMP restricted tools suppress instructions and pressure notices without lo
   assert.match((await view()).at(-1).content, /Context space is low \(~1\.0K/);
 });
 
-for (const [window, budget] of [[400000, 340000], [1000000, 690000]]) {
+for (const [window, budget] of [
+  [8192, 6964], [19275, 16384], [32768, 16384], [128000, 108800], [400000, 340000], [1000000, 690000],
+]) {
   test(`OMP uses its ${window} window budget when native compaction is disabled, not Pi settings`, async t => {
     const { ctx, branch, fire, view } = await host(t);
     mkdirSync(join(ctx.cwd, '.pi'));
@@ -420,7 +433,7 @@ test('OMP Cursor Direct projects prior edits, disables only Penro, and respects 
   assert.equal(await fire('before_agent_start', start), undefined);
   assert.deepEqual(tools, ['read']);
   assert.match((await view())[1].content, /condensed facts/);
-  await assert.rejects(execute('edit', { action: 'replace', changes: [] }), /unavailable/);
+  await assert.rejects(execute('edit', { action: 'replace', changes: [] }), /unavailable on Cursor Direct.*switch models/);
   ctx.model.api = 'openai-responses';
   assert.match((await fire('before_agent_start', start)).systemPrompt[1], /penro_context/);
   tools.push('video_read');
@@ -437,6 +450,55 @@ test('OMP Cursor Direct projects prior edits, disables only Penro, and respects 
   ctx.model.api = 'openai-responses';
   assert.equal(await fire('before_agent_start', start), undefined);
   assert.deepEqual(tools, []);
+});
+
+for (const changed of ['session', 'agent', 'grants']) {
+  test(`OMP does not restore a suspended grant after a change of ${changed}`, async t => {
+    const { ctx, header, tools, fire, lookup } = await host(t);
+    const start = { systemPrompt: [] };
+    tools.push('read');
+    ctx.model.api = 'cursor-agent';
+    await fire('before_agent_start', start);
+    assert.deepEqual(tools, ['read']);
+    if (changed === 'session') {
+      header.id = 'another';
+      ctx.model.api = 'openai-responses';
+      await fire('session_switch', { reason: 'resume' });
+    } else if (changed === 'agent') {
+      ctx.agent = { ...ctx.agent };
+    } else {
+      tools.push('grep');
+      await fire('before_agent_start', start);
+      tools.pop();
+    }
+    ctx.model.api = 'openai-responses';
+    assert.equal(await fire('before_agent_start', start), undefined);
+    assert.deepEqual(tools, ['read']);
+    await assert.rejects(lookup(), /OMP has not enabled.*without retrying/);
+  });
+}
+
+test('OMP does not treat a previous model at session switch as authority to restore a tool', async t => {
+  const { ctx, header, tools, fire } = await host(t);
+  ctx.model.api = 'cursor-agent';
+  tools.push('read');
+  header.id = 'restricted';
+  await fire('session_switch', { reason: 'resume' });
+  assert.deepEqual(tools, ['penro_context', 'read']);
+  tools.shift();
+  ctx.model.api = 'openai-responses';
+  assert.equal(await fire('before_agent_start', { systemPrompt: [] }), undefined);
+  assert.deepEqual(tools, ['read']);
+});
+
+test('OMP never enables a tool that was absent before Cursor Direct', async t => {
+  const { ctx, tools, fire } = await host(t);
+  tools.splice(0, 1, 'read');
+  for (const api of ['cursor-agent', 'openai-responses']) {
+    ctx.model.api = api;
+    assert.equal(await fire('before_agent_start', { systemPrompt: [] }), undefined);
+    assert.deepEqual(tools, ['read']);
+  }
 });
 
 test('OMP offloads only model-facing results owned by the current agent', async t => {
@@ -576,4 +638,47 @@ test('a fork excludes unrelated hidden rows without dropping retained edits or o
   assert.ok(messages.at(-1).content[0].text.includes(file));
   assert.equal(readFileSync(file, 'utf8'), text);
   assert.ok(!archive('history.txt').includes(join(parent, 'tool-out')));
+});
+
+test('OMP invalidates the last projection on an in-place result rewrite or a same-length branch change', async t => {
+  const { ctx, branch, replace, view, fire, archive } = await host(t);
+  const sm = Object.assign(ctx.sessionManager, { bodyRevision: 0 });
+  await replace();
+  const success = branch.at(-1)!;
+  assert.ok('message' in success);
+  const saved = archive();
+  assert.match((await view())[1].content, /condensed facts/);
+  success.message.isError = true;
+  sm.bodyRevision++;
+  assert.doesNotMatch(JSON.stringify((await view())[1]), /penro_summary/);
+  assert.equal(archive(), saved);
+  await fire('agent_end');
+  const alternate = branch.with(-1, { ...success, id: 'retry', message: { ...success.message, isError: false } });
+  sm.getModelBranchView = () => alternate;
+  branch.splice(0, branch.length, ...alternate);
+  assert.match((await view())[1].content, /condensed facts/);
+});
+
+test('OMP long-session sync and request projections stay within the scenario latency budget', async t => {
+  const { branch, ctx, fire, replace, view } = await host(t);
+  Object.assign(ctx.sessionManager, { bodyRevision: 0 });
+  await replace();
+  const append = (i: number) => branch.push({
+    type: 'message', id: `long-${i}`,
+    message: { role: i % 2 ? 'assistant' : 'user', timestamp: 100 + i, content: `entry ${i}: ${'detail '.repeat(40)}` },
+  });
+  for (let i = 0; i < 220; i++) append(i);
+  await fire('agent_end');
+  const start = performance.now();
+  for (let i = 220; i < 240; i++) {
+    append(i);
+    await fire('agent_end');
+    const current = await view();
+    assert.match(current[1].content, /condensed facts/);
+    assert.ok(current.at(-1).content.startsWith(`entry ${i}:`));
+    const prefix = current.slice(-5);
+    assert.deepEqual((await fire('context', { messages: prefix })).messages, prefix);
+  }
+  const average = (performance.now() - start) / 20;
+  assert.ok(average < 50, `OMP sync and projection regressed: ${average.toFixed(2)} ms/step`);
 });

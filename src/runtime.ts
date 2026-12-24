@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { receiptMessage, replacementReceipt } from './prompts.ts';
+import { replacementReceipt } from './prompts.ts';
 import { resolve } from 'node:path';
 import {
   currentIds,
@@ -15,14 +15,15 @@ import {
   type State,
 } from './messages.ts';
 import { Storage } from './storage.ts';
-import { projectedState, readPoint, retainedState, type HistoryPoint } from './history.ts';
-import { movedPreview, rehomeArchive } from './fork-archive.ts';
+import { forkState, historyIndex, readPoint, type HistoryPoint } from './history.ts';
+import { movedPreview } from './fork-archive.ts';
 
 export interface Change {
   start_id: string;
   end_id: string;
   replacement_file?: string | null;
   replacement_markdown?: string;
+  correctionTarget?: string;
 }
 
 function resultText({ role, content }: Message): string | undefined {
@@ -64,45 +65,22 @@ export class Runtime {
   }
   private state: State;
   private alternate?: { saved: State; live?: State };
-  private readonly applied = new Map<string, { commit: string; call: string; sources: string[] }>();
-  private readonly transfers = new Map<string, string[]>();
+  private readonly index = historyIndex();
   private readonly workspace: string;
 
   constructor(session: string, directory: string, workspace: string) {
-    this.storage = new Storage(directory, (commit, meta, lookup, parent) => {
-      const previous = parent?.edits.at(-1)?.order;
-      const start = previous ? meta.edits.findLastIndex((edit) => edit.order <= previous) + 1 : 0;
-      const batch = meta.edits.slice(start);
-      // In a multi-range fold the first summary also indexes the deleted ranges.
-      const primary = batch.find((edit) => edit.replacement)?.replacement;
-      const summary = primary && lookup(primary);
-      if (primary && summary && !summary.evidence && summary.text?.endsWith('</penro_directory>')) {
-        const deleted = batch.flatMap((edit) =>
-          edit.replacement ? [] : edit.sources.filter((id) => lookup(id).complete),
-        );
-        if (deleted.length) this.transfers.set(primary, deleted);
-      }
-      const id = meta.base.at(-1);
-      if (!id) return;
-      const tail = lookup(id);
-      if (tail.complete || tail.messages?.length !== 1) return;
-      const [message] = tail.messages;
-      if (message.calls?.length !== 1 || !Object.hasOwn(meta.receipts ?? {}, message.calls[0])) return;
-      if (!batch.some((edit) => !edit.insertAfter && edit.sources.includes(id))) return;
-      const sources = batch.flatMap((edit) => edit.sources).filter((source) => source !== id);
-      this.applied.set(message.id, { commit, call: message.calls[0], sources });
-    });
+    this.storage = new Storage(directory, this.index);
     this.state = this.storage.load(session);
     this.workspace = workspace;
   }
 
   appliedEdit(messageId: string): { commit: string; call: string } | undefined {
-    const edit = this.applied.get(messageId);
+    const edit = this.index.applied.get(messageId);
     return edit && { commit: edit.commit, call: edit.call };
   }
 
   private head(commit: string | undefined, exact = false): State {
-    if (commit === this.state.commit) return this.state;
+    if (!exact && commit === this.state.commit) return this.state;
     if (!this.alternate || this.alternate.saved.commit !== commit) {
       const saved = commit ? this.storage.readVersion(commit) : this.storage.load(this.state.session, { commit });
       this.alternate = { saved };
@@ -113,7 +91,8 @@ export class Runtime {
   }
 
   receiptsAt(commit: string | undefined): Readonly<Record<string, string>> {
-    return commit ? { ...this.head(commit, true).receipts } : {};
+    if (!commit) return {};
+    return { ...(commit === this.state.commit ? this.state : this.head(commit, true)).receipts };
   }
 
   /** Move the edit head without rewinding the session's originals or ID allocator. */
@@ -133,7 +112,8 @@ export class Runtime {
 
   /** Host supplies its current messages, with stable message identities. */
   sync(messages: Message[]): Node[] {
-    this.alternate = undefined;
+    if (this.alternate?.saved.commit) this.alternate.live = undefined;
+    else this.alternate = undefined;
     return this.synchronize(this.state, messages);
   }
 
@@ -177,6 +157,7 @@ export class Runtime {
     }
     const base: string[] = [];
     const added: Node[] = [];
+    let pending: Map<string, Node> | undefined;
     for (const group of groups) {
       if (group[0].replacement) {
         base.push(group[0].replacement);
@@ -185,28 +166,18 @@ export class Runtime {
       let id = hidden.size ? hidden.get(JSON.stringify(group.map(messageIdentity))) : undefined;
       id ??= known.get(JSON.stringify(group));
       if (!id) {
-        const prefix = state.base
-          .map((key) => state.nodes[key])
-          .find(
-            (node) =>
-              node.messages &&
-              !node.complete &&
-              node.messages.length < group.length &&
-              node.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i])),
-          );
-        if (prefix) {
-          id = prefix.id;
-          state.nodes[id] = {
-            id,
-            messages: structuredClone(group),
-            sources: [],
-            complete: isComplete(group),
-          };
-          added.push(state.nodes[id]);
+        if (!pending && group.length > 1) {
+          pending = new Map();
+          for (const key of state.base) {
+            const node = state.nodes[key];
+            if (!node.complete && node.messages) pending.set(node.messages[0].id, node);
+          }
         }
-      }
-      if (!id) {
-        id = `r${String(state.nextId++).padStart(6, '0')}`;
+        const prefix = pending?.get(group[0].id);
+        id = prefix?.messages && prefix.messages.length < group.length &&
+          prefix.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i]))
+          ? prefix.id
+          : `r${String(state.nextId++).padStart(6, '0')}`;
         state.nodes[id] = {
           id,
           messages: structuredClone(group),
@@ -229,12 +200,12 @@ export class Runtime {
     const body = `Correction to ${target}: ${text}`;
     // A hosted correction consumes only its own pending call.
     if (callId) return this.replace([
-      { start_id: tail.id, end_id: '@end', replacement_markdown: body },
+      { start_id: tail.id, end_id: '@end', replacement_markdown: body, correctionTarget: target },
     ], undefined, callId);
     if (!tail.complete) throw Error('Finish pending tools before correcting a summary');
     const candidate = structuredClone(this.state);
     const id = this.nextSummaryId(0);
-    const node: Node = { id, text: body, complete: true, sources: [] };
+    const node: Node = { id, text: body, complete: true, sources: [], correctionTarget: target };
     candidate.nodes[id] = node;
     const edit = { sources: [tail.id], replacement: id, order: candidate.nextId++, insertAfter: true };
     candidate.edits.push(edit);
@@ -355,7 +326,7 @@ export class Runtime {
             `${input} is empty. Write a nonempty summary, or use replacement_file=null to delete.`,
           );
         }
-        return { sources, text };
+        return { sources, text, correctionTarget: change.correctionTarget };
       } catch (error) {
         // Only preparation failures are known to leave the active context unchanged.
         const reason = error instanceof Error ? error.message : String(error);
@@ -378,12 +349,13 @@ export class Runtime {
     const candidate = structuredClone(this.state);
     if (omittedCall) candidate.omittedCalls = [...(candidate.omittedCalls ?? []), omittedCall];
     const summaries: Node[] = [];
-    for (const { sources, text } of prepared) {
+    for (const { sources, text, correctionTarget } of prepared) {
       const order = candidate.nextId++;
       let replacement: string | null = null;
       if (text !== null) {
         replacement = `x${String(order).padStart(6, '0')}`;
         candidate.nodes[replacement] = { id: replacement, text, sources, complete: true, hostKey };
+        if (correctionTarget) candidate.nodes[replacement].correctionTarget = correctionTarget;
         summaries.push(candidate.nodes[replacement]);
       }
       candidate.edits.push({ sources, replacement, order });
@@ -487,7 +459,7 @@ export class Runtime {
   }
 
   versionOf(id: string): string | undefined {
-    return this.storage.versionAtNode(id);
+    return this.storage.versionAtNode(id, true);
   }
 
   at(point: HistoryPoint): Node[] {
@@ -496,78 +468,9 @@ export class Runtime {
   }
 
   fork(options: { session: string; directory: string; point: HistoryPoint; messages?: readonly Message[] }): void {
-    const through = !!options.point.through;
-    const point = options.messages && !through
-      ? this.head(options.point.commit)
-      : readPoint(this.state, this.storage, options.point);
-    let selected: State;
-    if (options.messages) {
-      // Later originals may be shared, but neither new rows nor stale revisions cross the fork.
-      const { groups, known } = this.hostGroups(point, options.messages);
-      const ids: string[] = [];
-      // The original call can contain the summary verbatim. Its receipt follows the same selection.
-      const dependencies = new Map(this.transfers), receipts = new Map<string, string>();
-      for (const group of groups) {
-        const id = known.get(JSON.stringify(group));
-        if (!id) continue;
-        ids.push(id);
-        const message = group[0];
-        const applied = this.applied.get(message.id);
-        if (applied && !point.nodes[id].complete && Object.hasOwn(point.receipts ?? {}, applied.call)) {
-          dependencies.set(id, applied.sources);
-          receipts.set(receiptMessage(point.receipts![applied.call]), id);
-        } else if (typeof message.content === 'string') {
-          const invocation = receipts.get(message.content);
-          if (invocation) dependencies.set(id, [invocation]);
-        }
-      }
-      selected = projectedState(point, ids, through, dependencies);
-    } else selected = through ? point : retainedState(point, (id) => point.nodes[id]);
-    const retained = Object.values(selected.nodes).flatMap((node) => node.messages ?? []);
-    const sharedEnvelopes = new Set(retained.map((message) => message.id));
-    const retainedParts = new Set(retained.map(messageIdentity));
-    const excludedParts = new Set(this.state.origin?.excludedParts ?? []);
-    for (const node of Object.values(this.state.nodes))
-      for (const message of node.messages ?? []) {
-        if (
-          sharedEnvelopes.has(message.id) &&
-          message.calls?.length &&
-          !retainedParts.has(messageIdentity(message))
-        ) {
-          excludedParts.add(messageIdentity(message));
-        }
-      }
-    const child: State = {
-      ...selected,
-      // Rehome sources and transferred evidence before their dependent summaries.
-      nodes: Object.fromEntries(Object.entries(selected.nodes).sort(
-        ([a], [b]) => Number(a.slice(1)) - Number(b.slice(1)),
-      )),
-      session: options.session,
-      origin: {
-        directory: this.storage.directory,
-        session: this.state.session,
-        commit: selected.commit,
-        through: options.point.through,
-        excludedParts: [...excludedParts],
-      },
-    };
-    const storage = new Storage(options.directory);
-    const rehome = rehomeArchive(child, this.storage.directory, storage.directory, this.transfers);
-    if (options.messages && point.commit && !through) {
-      // A filtered snapshot may lose its original ancestor. Preserve the adopted tail
-      // in the seed version, and publish later shared originals as live rows.
-      const tail = child.base.findLastIndex((id) => {
-        const node = child.nodes[id];
-        const call = node.messages?.[0].calls?.[0];
-        return !node.complete && call && Object.hasOwn(child.receipts ?? {}, call);
-      });
-      if (tail >= 0 && tail + 1 < child.base.length) {
-        storage.seed({ ...child, base: child.base.slice(0, tail + 1) }, this.storage, rehome);
-        storage.publish(child);
-        return;
-      }
-    }
-    storage.seed(child, this.storage, rehome);
+    const child = forkState(this.state, this.storage, this.index, options, (state, messages) =>
+      this.hostGroups(state, messages),
+    );
+    new Storage(options.directory).seed(child, this.storage);
   }
 }

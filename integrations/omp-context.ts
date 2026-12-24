@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { PenroLoop } from '../src/spi.ts';
+import { PenroLoop, type Node } from '../src/spi.ts';
 import { canonical, render } from './omp-messages.ts';
 import { blocks, type Host } from './pi-common.ts';
 
@@ -28,22 +28,39 @@ function selectedEdit(core: PenroLoop, branch: Host[]) {
   }
 }
 
-function transcript(sdk: Host, ctx: Host, core: PenroLoop, callId?: string) {
-  const commit = selectedEdit(core, ctx.sessionManager.getModelBranchView());
+function transcript(sdk: Host, ctx: Host, core: PenroLoop, branch: Host[], callId?: string) {
+  const commit = selectedEdit(core, branch);
   const key = (id: string, wire: string) => core.appliedEdit(id)?.call ?? `${id}:${wire}`;
-  return { commit, ...canonical(sdk, ctx, key, core.receiptsAt(commit), callId) };
+  return { commit, ...canonical(sdk, ctx, key, core.receiptsAt(commit), callId, branch) };
 }
 
+// OMP extends a live branch on append, replaces it on navigation and bumps bodyRevision on in-place edits.
+const synced = new WeakMap<PenroLoop, {
+  branch: Host[]; length: number; revision: number; model: Host;
+  commit?: string; originals: Map<string, Host>; nodes: Node[];
+}>();
+
 export function sync(sdk: Host, ctx: Host, core: PenroLoop, callId?: string, rewind = false) {
-  const data = transcript(sdk, ctx, core, callId);
+  synced.delete(core);
+  const branch = ctx.sessionManager.getModelBranchView();
+  const data = transcript(sdk, ctx, core, branch, callId);
   core.checkout(data.commit, rewind);
-  core.sync(data.records);
+  const nodes = core.sync(data.records);
+  const revision = ctx.sessionManager.bodyRevision;
+  if (!callId && revision !== undefined) synced.set(core, {
+    branch, length: branch.length, revision, model: ctx.model, commit: data.commit, originals: data.originals, nodes,
+  });
   return data.callId;
 }
 
 // OMP also requests partial projections for compaction and full ones for request export.
 export function project(sdk: Host, ctx: Host, core: PenroLoop, request: Host[]) {
-  const { commit, records, originals } = transcript(sdk, ctx, core);
+  const branch = ctx.sessionManager.getModelBranchView();
+  const last = synced.get(core);
+  if (last && last.branch === branch && last.length === branch.length &&
+      last.revision === ctx.sessionManager.bodyRevision && last.model === ctx.model)
+    return render(request, last.originals, last.nodes, id => core.sources(id, last.commit));
+  const { commit, records, originals } = transcript(sdk, ctx, core, branch);
   const nodes = core.preview(records, commit);
   return render(request, originals, nodes, id => core.sources(id, commit));
 }
@@ -63,6 +80,6 @@ export async function inherit(
   if (!existsSync(join(dirFor(id), 'history.jsonl'))) return;
   const workspace = ctx.cwd;
   const source = new PenroLoop({ session: id, directory: dirFor(id), workspace, workspaceLink: false });
-  const { commit, records } = transcript(sdk, ctx, source);
+  const { commit, records } = transcript(sdk, ctx, source, sm.getModelBranchView());
   source.fork({ session, directory, workspace, point: { commit }, messages: records });
 }

@@ -2,7 +2,7 @@ import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { estimateTextTokens as tokens } from './measure.ts';
 import { POLICY_PRIORS, measuredPreviewFloorBase } from './context-policy.ts';
-import { buildToolIngressPreviewDetails, classifyToolOutput } from './tool-ingress.ts';
+import { buildToolIngressPreviewDetails, classifyToolOutput, toolOutputDigest } from './tool-ingress.ts';
 import type { UnifiedExpectedValueEngine } from './engine.ts';
 
 export interface ToolOutput {
@@ -40,12 +40,13 @@ export function offload(
     large = text.length > 200000;
   if (!large && total <= threshold) return;
   const output = classifyToolOutput(text, path);
+  const digest = toolOutputDigest(text);
   for (let i = 1; ; i++) {
     const name = join('tool-out', 't' + String(i).padStart(2, '0') + '.' + output.format);
     const file = join(root, name),
       ref = join(prefix, name);
     if (existsSync(file)) continue;
-    const { preview, contentPreview } = buildToolIngressPreviewDetails(text, ref, total, output);
+    const { preview, contentPreview } = buildToolIngressPreviewDetails(text, ref, total, output, digest);
     const size = tokens(preview),
       body = tokens(contentPreview);
     if (size >= total) return;

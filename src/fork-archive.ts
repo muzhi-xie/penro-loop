@@ -1,21 +1,10 @@
 import { lstatSync, readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { archiveSpans } from './archive.ts';
 import { catalog, fixed, type Entry } from './catalog.ts';
 import type { Message, Node, State } from './messages.ts';
 import { readableBody } from './readable.ts';
-import { buildToolIngressPreviewDetails } from './tool-ingress.ts';
-
-function previewPath(text: string, childRoot: string) {
-  const match =
-    /\n\[Penro Loop tool preview: \d+ lines \/ \d+ chars \/ ~(\d+) tokens total(?:; \d+ middle lines omitted)?\. Full verbatim output saved at (.+) — search or read this file directly for omitted lines\.\]$/.exec(text) ??
-    /\n\[Penro Loop tool ingress preview: ~(\d+) tokens\. Read (.+) with offset\/limit for details\.\]$/.exec(text);
-  if (!match) return;
-  const [, tokens, ref] = match, name = basename(ref);
-  if (!/^t\d{2,}\.(?:txt|jsonl?)$/.test(name)) return;
-  const file = join(childRoot, 'tool-out', name), start = text.lastIndexOf(ref);
-  return { name, ref, file, tokens: Number(tokens), preview: text.slice(0, start) + file + text.slice(start + ref.length) };
-}
+import { buildToolIngressPreviewDetails, previewPath, toolOutputDigest } from './tool-ingress.ts';
 
 /** Compare a host replay with the already verified result retained under the same message ID. */
 export function movedPreview(original: string, retained: string, childRoot: string) {
@@ -41,8 +30,10 @@ function rehomeResult(message: Message, parentRoot: string, childRoot: string): 
   if (!lstatSync(parentRoot).isDirectory() || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return message;
   const stat = lstatSync(source, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink !== 1) return message;
-  const body = readFileSync(source, 'utf8');
-  if (buildToolIngressPreviewDetails(body, info.ref, info.tokens, info.name).preview !== text) return message;
+  const bytes = readFileSync(source);
+  if (toolOutputDigest(bytes) !== info.digest) return message;
+  const body = bytes.toString('utf8');
+  if (buildToolIngressPreviewDetails(body, info.ref, info.tokens, info.name, info.digest).preview !== text) return message;
   publish(info.file, body);
   return { ...message, content: typeof content === 'string' ? info.preview
     : content.with(0, { ...content[0], text: info.preview }) };

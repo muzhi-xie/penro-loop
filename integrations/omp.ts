@@ -1,23 +1,21 @@
 import { sessionDirectory } from '../src/spi.ts';
-import { ompToolArgs } from './omp-compat.ts';
+import { ompToolArgs, ompTools } from './omp-compat.ts';
 import { detached, inherit, project, sync } from './omp-context.ts';
 import { instructions, nativeCompaction, registerPiTools, type Host } from './pi-common.ts';
 import { PiSession } from './pi-session.ts';
 
+// Match OMP v19.8.12 packages/agent/src/compaction/compaction.ts defaults when no host threshold is available.
 function budget(window: number) {
   const proportional = Math.max(1, Math.floor(window * 0.15));
   const reserve = 16384 >= window - proportional ? proportional : Math.max(16384, proportional);
   return Math.max(1, Math.min(690000, window - reserve));
 }
 
-// OMP reconciles these two tools when the model changes, independently of user grants.
-const grants = (tools: string[]) => tools.filter(name => name !== 'think' && name !== 'video_read');
-
 export default function omp(pi: Host) {
   const sdk = pi.pi;
   const dirFor = (id: string) => sessionDirectory(sdk.getAgentDir(), id);
   let active: PiSession | undefined, owner: Host, memoryParent: string | undefined;
-  let budgetModel: string | undefined, suspended: string[] | undefined;
+  let budgetModel: string | undefined;
   let notice: string | undefined, prepared = false, response: string | undefined;
   const pending = new Map<string, number>();
 
@@ -33,29 +31,13 @@ export default function omp(pi: Host) {
     return active;
   }
 
-  const enabled = (ctx: Host) => ctx.model?.api !== 'cursor-agent' && pi.getActiveTools().includes('penro_context');
-
-  // Cursor Direct executes MCP calls during streaming, before a solo pending call can be verified.
-  async function reconcile(ctx: Host) {
-    const tools: string[] = pi.getActiveTools();
-    if (ctx.model?.api === 'cursor-agent') {
-      if (tools.includes('penro_context')) {
-        const rest = tools.filter(name => name !== 'penro_context');
-        await pi.setActiveTools(rest);
-        suspended = grants(rest);
-      }
-    } else if (suspended) {
-      const previous = suspended, current = grants(tools);
-      suspended = undefined;
-      if (!tools.includes('penro_context') && current.length === previous.length && current.every(t => previous.includes(t)))
-        await pi.setActiveTools([...tools, 'penro_context']);
-    }
-  }
+  const { unavailable, reconcile } = ompTools(pi);
 
   const { refresh, shutdown, toolResult } = registerPiTools(pi, coreFor,
     { loadMode: 'essential', approval: 'write', strict: true }, (ctx, core, callId, args) => {
-      if (!enabled(ctx)) throw Error('penro_context is unavailable in this session');
-      return { callId: sync(sdk, ctx, core, callId)!, args: ompToolArgs(args) };
+      const reason = unavailable(ctx);
+      if (reason) throw Error(reason);
+      return { callId: sync(sdk, ctx, core, callId)!, args: ompToolArgs(ctx.model?.api, args) };
     });
   pi.on('session_shutdown', shutdown);
   pi.on('tool_result', (event: Host, ctx: Host) => {
@@ -76,7 +58,7 @@ export default function omp(pi: Host) {
     const rewind = event.type === 'session_tree' || event.type === 'session_clear';
     sync(sdk, ctx, core, undefined, rewind);
     core.noticeKind = '';
-    await reconcile(ctx);
+    await reconcile(ctx, event.type);
     refresh(ctx, core);
   }
   for (const name of ['session_start', 'session_switch', 'session_branch', 'session_tree', 'session_clear'])
@@ -93,7 +75,7 @@ export default function omp(pi: Host) {
     }
     await reconcile(ctx);
     sync(sdk, ctx, core);
-    notice = core.buildTransientNotice(newTurn, enabled(ctx));
+    notice = core.buildTransientNotice(newTurn, !unavailable(ctx));
     core.noticeKind = !notice ? '' : /\burgent\b/i.test(notice) ? 'urgent' : 'notice';
     refresh(ctx, core);
   }
@@ -101,7 +83,7 @@ export default function omp(pi: Host) {
     if (event.reason === 'revive') return;
     await advance(ctx, true);
     prepared = true;
-    if (enabled(ctx)) return { systemPrompt: [...event.systemPrompt, instructions(coreFor(ctx))] };
+    if (!unavailable(ctx)) return { systemPrompt: [...event.systemPrompt, instructions(coreFor(ctx))] };
   });
   pi.on('agent_start', async (_: Host, ctx: Host) => {
     if (!prepared) await advance(ctx);
@@ -110,7 +92,7 @@ export default function omp(pi: Host) {
   pi.on('context', (event: Host, ctx: Host) => {
     if (!active || detached(event.messages)) return;
     const messages = project(sdk, ctx, active, event.messages);
-    if (!notice || ctx.isIdle() || !enabled(ctx)) return { messages };
+    if (!notice || ctx.isIdle() || unavailable(ctx)) return { messages };
     const reminder = { role: 'user', attribution: 'agent', synthetic: true, content: notice, timestamp: 0 };
     return { messages: messages.concat(reminder) };
   });

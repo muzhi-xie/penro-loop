@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { canonical, render } from '../integrations/omp-messages.ts';
 import type { Host } from '../integrations/pi-common.ts';
 import type { Message, Node } from '../src/spi.ts';
+import { session } from './session.ts';
 
 const sdk = {
   isUserWrittenPrompt: (m: Host) => m.role === 'user' ? !m.synthetic && m.attribution !== 'agent' : m.attribution === 'user',
@@ -69,6 +72,24 @@ test('OMP keeps the pending batch, scopes reused wire IDs and retains the origin
   assert.equal(records[3].role, 'user');
   assert.equal(records[3].content, '<penro_receipt>edited</penro_receipt>');
   assert.equal(originals.get(records[3].id), success);
+});
+
+test('OMP replay keeps each read target stable when a selector becomes a literal file', (t) => {
+  if (process.platform === 'win32') return t.skip('colon is not a valid filename character');
+  const { workspace } = session(t);
+  const path = 'history.txt:12';
+  const read = { type: 'toolCall', name: 'read', id: 'read', arguments: { path } };
+  const messages = ['history.txt', path].flatMap(file => [
+    { role: 'assistant', content: [read] },
+    { role: 'toolResult', toolCallId: read.id, content: 'ok', details: { resolvedPath: join(workspace, file) } },
+  ]);
+  const ctx = { ...context(messages), cwd: workspace };
+  const before = canonical(sdk, ctx, scope, {}).records;
+  assert.equal(before[0].callContents?.['m0:0/read'], 'read {"path":"history.txt"}');
+  assert.equal(before[2].callContents?.['m2:0/read'], 'read {"path":"history.txt:12"}');
+  writeFileSync(join(workspace, path), 'literal');
+  assert.deepEqual(canonical(sdk, ctx, scope, {}).records, before);
+  assert.equal(read.arguments.path, path);
 });
 
 test('OMP renders a folded group at its first matched occurrence, preserving native and transient envelopes', () => {
