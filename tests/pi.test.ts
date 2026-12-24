@@ -742,3 +742,94 @@ test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOv
   const out = hooks.context({ messages }, ctx).messages;
   assert.match(out.at(-1).content, /Context space is low/i);
 });
+
+test('Pi thinking redaction keeps a consumed replacement call out of the receipt projection', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop, tool: any;
+  const messages: any[] = [
+    { role: 'assistant', content: 'Evidence' },
+    { role: 'user', content: 'Continue' },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => o.session,
+      buildSessionProjection: () => ({
+        messages,
+        entries: messages.map((message, i) => ({ sourceEntry: { id: 'entry' + i }, messages: [message] })),
+      }),
+    },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => core = c })({
+    on: (name: string, handler: Function) => hooks[name] = handler,
+    registerTool: (value: unknown) => tool = value,
+  });
+  const project = () => hooks.context({ messages }, ctx).messages;
+  project();
+  const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: 'Saved' }] };
+  const call = { type: 'toolCall', name: tool.name, id: 'replace', arguments: args };
+  messages.push({ role: 'assistant', content: [{ type: 'thinking', thinking: 'Review' }, call] });
+  const result = await tool.execute(call.id, args, null, null, ctx);
+  messages.push({ role: 'toolResult', toolCallId: call.id, content: result.content });
+  const original = project();
+  assert.match(original.at(-1).content, /<penro_receipt>/);
+  messages[2] = { role: 'assistant', content: [call] };
+  const redacted = project();
+  assert.deepEqual(redacted, original);
+  assert.deepEqual(redacted.map((m: any) => m.role), ['user', 'user', 'user']);
+  assert.ok(core.view().every((node) => node.complete));
+});
+
+for (const mode of ['stored redaction', 'projection redaction', 'reordered keys']) {
+  test('M1 M3 Pi business pair and receipt survive ' + mode, async (t) => {
+    const o = session(t);
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop, tool: any;
+    const thinking = { type: 'thinking', thinking: 'Check evidence' };
+    const read = { type: 'toolCall', id: 'read', name: 'read', arguments: { path: 'file', offset: 2 } };
+    const messages: any[] = [
+      { role: 'assistant', content: [thinking, { type: 'text', text: 'Read' }, read] },
+      { role: 'toolResult', toolCallId: read.id, content: 'Evidence' },
+      { role: 'user', content: 'Continue' },
+    ];
+    const ctx = {
+      cwd: o.workspace,
+      sessionManager: {
+        getSessionId: () => o.session,
+        buildSessionProjection: () => ({
+          messages,
+          entries: messages.map((message, i) => ({ sourceEntry: { id: 'entry' + i }, messages: [message] })),
+        }),
+      },
+    };
+    createPiExtension({ agentDir: o.workspace, onCore: (c) => core = c })({
+      on: (name: string, handler: Function) => hooks[name] = handler,
+      registerTool: (value: unknown) => tool = value,
+    });
+    const project = (projection = messages) => hooks.context({ messages: projection }, ctx).messages;
+    project();
+    const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: 'Saved evidence' }] };
+    const replace = { type: 'toolCall', id: 'replace', name: tool.name, arguments: args };
+    messages.push({ role: 'assistant', content: [thinking, replace] });
+    const out = await tool.execute(replace.id, args, null, null, ctx);
+    messages.push({ role: 'toolResult', toolCallId: replace.id, content: out.content });
+    const before = project();
+    assert.match(before[0].content, /Saved evidence/);
+    assert.match(before.at(-1).content, /<penro_receipt>/);
+    const projection = structuredClone(messages);
+    if (mode === 'reordered keys') {
+      projection[0].content[1] = { text: 'Read', type: 'text' };
+      projection[0].content[2].arguments = { offset: 2, path: 'file' };
+    } else {
+      projection[0].content.shift();
+      projection[3].content.shift();
+      if (mode === 'stored redaction') messages.splice(0, messages.length, ...projection);
+    }
+    assert.deepEqual(project(projection), before);
+    assert.ok(core.view().every((node) => node.complete));
+    const changed = structuredClone(projection);
+    changed[0].content.at(-1).arguments.offset = 3;
+    assert.equal(project(changed)[0].role, 'assistant');
+  });
+}
