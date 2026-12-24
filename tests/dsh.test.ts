@@ -22,6 +22,7 @@ class FakeDshSession {
   private offloaded = new Map<number, Set<number>>();
   batchAppends = 0;
   rejectBatchAt?: number;
+  batchError?: Error;
   private reqContext: AnyObj | undefined;
   private readonly onAppend: (session: FakeDshSession, event: AnyObj) => void;
 
@@ -73,7 +74,7 @@ class FakeDshSession {
     let replaceGeneration = this.replaceGeneration;
     let contentGeneration = this.contentGeneration;
     const events = inputs.map(([kind, payload, options], i) => {
-      if (batch && this.rejectBatchAt === i) throw new Error('Injected batch validation failure');
+      if (batch && this.rejectBatchAt === i) throw this.batchError ?? new Error('Injected batch validation failure');
       if (kind === 'developer/message') {
         throw new Error('SessionFormatError: developer/message does not match an open turn and step');
       }
@@ -1098,6 +1099,7 @@ function rewriteFixture(t: Parameters<typeof tmpSession>[0], attach = true) {
   const stateFile = () => join(core.archive, 'dsh-state.json');
   return {
     session, agent, install, appendAssistant, appendResult, preStep, replace, stateFile,
+    pending: () => JSON.parse(readFileSync(stateFile(), 'utf8')).pendingCommit,
     get cordis() { return cordis; },
     get core() { return core; },
     restart() {
@@ -1108,6 +1110,17 @@ function rewriteFixture(t: Parameters<typeof tmpSession>[0], attach = true) {
     async status() {
       const route = cordis.routes.get('/api/penro-loop/status')!;
       return (await callRoute(route, 'GET', `/api/penro-loop/status?sessionId=${session.id}`)).json.status;
+    },
+    async learning() {
+      const status = await this.status();
+      return {
+        ratio: status.ewma_summary_ratio,
+        localCompactions: status.local_compaction_count,
+        savedTokens: status.savedTokens,
+        appendCount: status.append_count,
+        foldCount: status.fold_count,
+        deleteCount: status.delete_count,
+      };
     },
   };
 }
@@ -1132,6 +1145,8 @@ test('DSH same-ID parallel prunes after sync keep one raw group and readable evi
   assert.equal(f.core.view().length, 1);
   assert.equal(f.core.view()[0].id, original.id);
   assert.equal(f.core.view()[0].messages?.length, 3);
+  assert.equal(f.core.view()[0].messages?.[1].representationDowngrade, true);
+  assert.deepEqual(f.core.sources(original.id), original.messages);
   assert.equal(a3.data.message.id, a.data.message.id);
   assert.ok(f.core.find(['Pruned A again']).some(n => n.id === original.id));
   assert.equal(readFileSync(history, 'utf8'), text);
@@ -1163,6 +1178,7 @@ test('DSH image/offload revises the same seq and raw group without duplicating r
   assert.equal(after.id, before.id);
   assert.equal(after.messages?.[0].id, message.id);
   assert.match(JSON.stringify(after.messages), /"offloaded":true/);
+  assert.equal(after.messages?.[0].representationDowngrade, true);
   assert.equal(readFileSync(path, 'utf8'), history);
   f.restart();
   await f.preStep();
@@ -1186,6 +1202,8 @@ test('DSH pending endpoints follow consecutive host prunes across restart and co
   const persisted = readFileSync(pendingFile, 'utf8');
   const pending = JSON.parse(persisted).pendingCommit;
   assert.ok(pending.txId);
+  assert.ok(pending.policyCommit);
+  assert.equal((await f.status()).local_compaction_count, 0);
   assert.equal(pending.edits[0].endSeq, result.seq);
   assert.equal(pending.edits[0].expectedMessageIds.at(-1), result.data.message.id);
   assert.equal(typeof pending.replaceGeneration, 'number');
@@ -1197,6 +1215,7 @@ test('DSH pending endpoints follow consecutive host prunes across restart and co
   assert.ok(!f.session.surface.nodes.includes(last.seq));
   assert.equal(JSON.parse(readFileSync(pendingFile, 'utf8')).pendingCommit, undefined);
   assert.equal(f.session.batchAppends, 1);
+  assert.equal((await f.status()).local_compaction_count, 1);
 
   // Crash after the DSH batch committed but before clearing the persisted intent.
   const eventCount = f.session.rawEventCount;
@@ -1205,21 +1224,26 @@ test('DSH pending endpoints follow consecutive host prunes across restart and co
   await f.preStep();
   assert.equal(f.session.rawEventCount, eventCount);
   assert.equal(f.session.batchAppends, 1);
+  assert.equal((await f.status()).local_compaction_count, 1);
   assert.equal(JSON.parse(readFileSync(pendingFile, 'utf8')).pendingCommit, undefined);
 });
 
 test('DSH native checkpoint reconciles a shadowed pending member and restores unaffected raw ranges', async (t) => {
   const f = rewriteFixture(t);
-  const first = f.appendAssistant([{ type: 'text', text: 'First evidence' }]);
+  const first = f.appendAssistant([{ type: 'text', text: 'First evidence ' + 'word '.repeat(1200) }]);
   f.appendAssistant([{ type: 'text', text: 'Second evidence' }]);
   f.appendAssistant([{ type: 'text', text: 'Third evidence' }]);
   await f.preStep();
   const [a, b, c] = f.core.view();
+  const before = await f.learning();
   await f.replace('pc_stale', [
     { start_id: a.id, end_id: b.id, text: 'First planned summary' },
     { start_id: c.id, text: 'Second planned summary' },
   ]);
+  assert.ok(f.pending().policyCommit.savedTokens > 0);
+  assert.deepEqual(await f.learning(), before);
   checkpoint(f.session, first.seq, first.seq);
+  assert.deepEqual(await f.learning(), before);
   assert.equal(JSON.parse(readFileSync(f.stateFile(), 'utf8')).pendingCommit, undefined);
   assert.equal(f.core.status().native_compaction_count, 1);
   assert.equal((await f.status()).local_compaction_count, 0);
@@ -1277,6 +1301,7 @@ test('DSH pending multi-segment commits atomically before earlier compaction-bas
   const original = f.session.surface;
   const count = f.session.rawEventCount;
   f.session.rejectBatchAt = 1;
+  f.session.batchError = Object.assign(new Error('Busy'), { retryable: true });
   await f.preStep();
   assert.deepEqual(f.session.surface, original);
   assert.equal(f.session.rawEventCount, count);
@@ -1338,19 +1363,22 @@ test('DSH preflight rejects changed interior membership even when both endpoints
   assert.ok(f.core.view().some(n => n.id === c.id));
 });
 
-test('DSH legacy pending intent and single-append host remain compatible', async (t) => {
+test('DSH legacy pending intent can replay on a batch-capable host', async (t) => {
   const f = rewriteFixture(t);
   f.appendAssistant([{ type: 'text', text: 'Legacy evidence' }]);
   await f.preStep();
   await f.replace('pc_legacy', [{ start_id: f.core.view()[0].id, text: 'Legacy summary' }]);
   const state = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
-  for (const key of ['txId', 'commit', 'replaceGeneration', 'contentGeneration']) delete state.pendingCommit[key];
-  for (const edit of state.pendingCommit.edits) delete edit.expectedMessageIds;
+  for (const key of ['txId', 'commit', 'replaceGeneration', 'contentGeneration', 'policyCommit', 'originTurn', 'originStep'])
+    delete state.pendingCommit[key];
+  for (const edit of state.pendingCommit.edits) {
+    delete edit.expectedMessageIds;
+    delete edit.expectedSeqs;
+  }
   writeFileSync(f.stateFile(), JSON.stringify(state));
-  (f.session as AnyObj).supportsBatchAppend = false;
   f.restart();
   await f.preStep();
-  assert.equal(f.session.batchAppends, 0);
+  assert.equal(f.session.batchAppends, 1);
   assert.ok(f.session.deriveMessages().some(m => m.source?.isReceipt));
   assert.ok(f.session.deriveMessages().some(m => m.source?.replacementId));
   assert.equal(JSON.parse(readFileSync(f.stateFile(), 'utf8')).pendingCommit, undefined);
@@ -1387,33 +1415,247 @@ test('DSH native checkpoint cutting an observed tool block still records telemet
   assert.equal((await f.status()).native_compaction_count, 1);
 });
 
-test('DSH repeated batch append rejection self-reconciles and rolls back local telemetry', async (t) => {
+test('DSH rejects a legacy multi-operation plan before adoption or any host append', async (t) => {
   const f = rewriteFixture(t);
-  f.appendAssistant([{ type: 'text', text: 'Before anchor ' + 'word '.repeat(250) }]);
+  (f.session as AnyObj).supportsBatchAppend = false;
+  f.appendAssistant([{ type: 'text', text: 'Before' }]);
   f.session.append('user/message', {
     ...userMsg('Protected anchor'), source: { kind: 'runtime-context', form: 'snapshot' },
   }, { surfaceOp: 'append' });
-  f.appendAssistant([{ type: 'text', text: 'After anchor ' + 'word '.repeat(250) }]);
+  f.appendAssistant([{ type: 'text', text: 'After' }]);
+  const callId = 'pc_legacy';
+  f.appendAssistant([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: '{}' }]);
+  await f.preStep();
+  const before = f.core.view();
+  const surface = f.session.surface;
+  const count = f.session.rawEventCount;
+  const tool = f.cordis.tools.get('penro_context')!;
+  for (const change of [
+    { start_id: before[0].id, end_id: before[1].id, text: null },
+    { start_id: before[1].id, text: 'Requires a receipt too' },
+  ]) {
+    await assert.rejects(tool.execute({ action: 'replace', changes: [change] }, { callId, agent: f.agent }),
+      /does not support atomic multi-operation surface commits/);
+    assert.deepEqual(f.core.history(), []);
+    assert.deepEqual(f.core.view(), before);
+    assert.equal(f.pending(), undefined);
+    assert.deepEqual(f.session.surface, surface);
+    assert.equal(f.session.rawEventCount, count);
+  }
+});
+
+test('DSH legacy host can delete a contiguous tail and consume the call in one receipt', async (t) => {
+  const f = rewriteFixture(t);
+  (f.session as AnyObj).supportsBatchAppend = false;
+  f.appendAssistant([{ type: 'text', text: 'Obsolete tail' }]);
+  await f.preStep();
+  await f.replace('pc_single', [{ start_id: f.core.view()[0].id, text: null }]);
+  const count = f.session.rawEventCount;
+  await f.preStep();
+  assert.equal(f.session.rawEventCount, count + 1);
+  assert.equal(f.session.batchAppends, 0);
+  assert.deepEqual(f.session.deriveMessages().map((m) => m.source.isReceipt), [true]);
+  assert.equal(f.pending(), undefined);
+  assert.equal((await f.status()).delete_count, 1);
+});
+
+test('DSH fails closed when a persisted batch loses host support', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Before restart' }]);
+  await f.preStep();
+  await f.replace('pc_lost_batch', [{ start_id: f.core.view()[0].id, text: 'Summary' }]);
+  const surface = f.session.surface;
+  const count = f.session.rawEventCount;
+  (f.session as AnyObj).supportsBatchAppend = false;
+  f.restart();
+  await f.preStep();
+  assert.deepEqual(f.session.surface, surface);
+  assert.equal(f.session.rawEventCount, count);
+  assert.equal(f.pending(), undefined);
+  assert.equal((await f.status()).local_compaction_count, 0);
+  assert.ok(f.core.find(['Before restart']).length);
+});
+
+for (const scenario of ['listener', 'busy', 'rejected'] as const) {
+  test('DSH checks durable publication before learning or rolling back: ' + scenario, async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'Evidence ' + 'word '.repeat(4000) }]);
+    f.core.recordUsage({ input: 5000, output: 100 });
+    await f.preStep();
+    const [original] = f.core.view();
+    const before = await f.learning();
+    assert.equal(typeof before.ratio, 'number');
+    const engine = f.core['engine'];
+    const baseline = engine.baseline;
+    const band = engine.band;
+    await f.replace('pc_publish', [{ start_id: original.id, text: 'Condensed' }]);
+    const pending = f.pending();
+    assert.ok(pending.policyCommit.savedTokens > 0);
+    assert.deepEqual(await f.learning(), before);
+    assert.equal(engine.baseline, baseline);
+    assert.equal(engine.band, band);
+    const surface = f.session.surface;
+    if (scenario === 'listener') {
+      f.cordis.ctx.on('session/event', (_session: FakeDshSession, event: AnyObj) => {
+        if (event.data?.source?.replacementId) throw Error('Post-append listener failed');
+      });
+    } else {
+      f.session.rejectBatchAt = 1;
+      if (scenario === 'busy') {
+        f.session.batchError = Object.assign(Error('Busy'), { code: 'EBUSY' });
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          await f.preStep();
+          assert.equal(f.session.batchAppends, attempt);
+          assert.deepEqual(f.session.surface, surface);
+          assert.deepEqual(f.pending(), pending);
+          assert.deepEqual(await f.learning(), before);
+        }
+        f.session.rejectBatchAt = undefined;
+      }
+    }
+    await f.preStep();
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.session.batchAppends, scenario === 'busy' ? 3 : 1);
+    if (scenario === 'rejected') {
+      assert.deepEqual(f.session.surface, surface);
+      assert.deepEqual(await f.learning(), before);
+      assert.equal(engine.baseline, baseline);
+      assert.equal(engine.band, band);
+      assert.equal(f.core.view()[0].id, original.id);
+      assert.equal(f.core.receipts.pc_publish, undefined);
+      f.restart();
+      assert.deepEqual(await f.learning(), before);
+      return;
+    }
+    const confirmed = await f.learning();
+    assert.equal(confirmed.localCompactions, 1);
+    assert.equal(confirmed.appendCount, 1);
+    assert.equal(confirmed.savedTokens, pending.policyCommit.savedTokens);
+    assert.notEqual(confirmed.ratio, before.ratio);
+    assert.equal(engine.baseline, undefined);
+    assert.ok(f.session.deriveMessages().some(m => m.source?.txId === pending.txId));
+    assert.equal(f.core.view()[0].id, pending.edits[0].replacement);
+    await f.preStep();
+    assert.deepEqual(await f.learning(), confirmed);
+  });
+}
+
+test('DSH stops retrying a transient append when the host generation changed during publication', async (t) => {
+  const f = rewriteFixture(t);
+  const unrelated = f.appendAssistant([{ type: 'text', text: 'Unrelated' }]);
+  f.appendAssistant([{ type: 'text', text: 'Selected' }]);
+  await f.preStep();
+  const selected = f.core.view()[1];
+  const before = await f.learning();
+  await f.replace('pc_diverged', [{ start_id: selected.id, text: 'Planned' }]);
+  const append = f.session.append.bind(f.session);
+  (f.session as AnyObj).append = () => {
+    append('assistant/message', { message: assistantMsg([{ type: 'text', text: 'Rewritten' }]) }, {
+      surfaceOp: { op: 'replace', startSeq: unrelated.seq, endSeq: unrelated.seq },
+      sourceEventSeqs: [unrelated.seq],
+    });
+    throw Object.assign(Error('Busy'), { code: 'EBUSY' });
+  };
+  await f.preStep();
+  assert.equal(f.pending(), undefined);
+  assert.deepEqual(await f.learning(), before);
+  assert.ok(f.core.find(['Rewritten']).length);
+  assert.equal(f.core.view()[1].id, selected.id);
+});
+
+test('DSH aligns a partially published batch without learning or hiding unapplied ranges', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'First' }]);
+  f.appendAssistant([{ type: 'text', text: 'Second' }]);
   await f.preStep();
   const [a, b] = f.core.view();
-  await f.replace('pc_perm_fail', [{ start_id: a.id, end_id: b.id, text: 'Condensed' }]);
-  assert.equal((await f.status()).local_compaction_count, 1);
-  assert.ok((await f.status()).savedTokens > 0);
-  f.session.rejectBatchAt = 1;
-  // First failure keeps pendingCommit for one retry.
+  const before = await f.learning();
+  await f.replace('pc_partial', [{ start_id: a.id, text: 'Landed' }, { start_id: b.id, text: 'Unpublished' }]);
+  const pending = f.pending();
+  const append = f.session.append.bind(f.session);
+  (f.session as AnyObj).append = (ops: [string, AnyObj, AnyObj][]) => {
+    append(ops.slice(0, 1));
+    throw Error('Host stopped after the first event');
+  };
   await f.preStep();
-  assert.equal(JSON.parse(readFileSync(f.stateFile(), 'utf8')).pendingCommit.flushFailures, 1);
-  // Second consecutive failure reconciles, clears pendingCommit, and rolls back local telemetry.
-  await f.preStep();
-  assert.equal(JSON.parse(readFileSync(f.stateFile(), 'utf8')).pendingCommit, undefined);
-  assert.equal((await f.status()).local_compaction_count, 0);
-  assert.equal((await f.status()).savedTokens, 0);
-  assert.ok(f.core.view().some(n => n.id === a.id));
-  assert.ok(f.core.view().some(n => n.id === b.id));
-  f.restart();
-  assert.equal((await f.status()).local_compaction_count, 0);
-  assert.equal((await f.status()).savedTokens, 0);
+  assert.equal(f.pending(), undefined);
+  assert.deepEqual(await f.learning(), before);
+  assert.equal(f.core.view()[0].id, pending.edits[0].replacement);
+  assert.equal(f.core.view()[1].id, b.id);
+  assert.equal(f.core.receipts.pc_partial, undefined);
+  assert.ok(f.core.view().at(-1)?.complete);
 });
+
+test('DSH semantic rewrite after a prune invalidates a pending interior result', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'tool-call', id: 'lookup', name: 'read', arguments: '{}' }]);
+  const original = f.appendResult('lookup', 'Original result');
+  f.appendAssistant([{ type: 'text', text: 'End' }]);
+  await f.preStep();
+  const [a, end] = f.core.view();
+  const pruned = pruneResult(f.session, original.seq, 'Pruned result');
+  await f.preStep();
+  assert.equal(f.core.view()[0].id, a.id);
+  await f.replace('pc_semantic', [{ start_id: a.id, end_id: end.id, text: 'Stale' }]);
+  f.session.append('tool/result', {
+    ...pruned.data, message: { ...pruned.data.message, content: [{ type: 'text', text: 'Corrected result' }] },
+  }, { surfaceOp: { op: 'replace', startSeq: pruned.seq, endSeq: pruned.seq }, sourceEventSeqs: [pruned.seq] });
+  await f.preStep();
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.session.batchAppends, 0);
+  assert.notEqual(f.core.view()[0].id, a.id);
+  assert.ok(f.core.find(['Corrected result']).length);
+  assert.equal(f.core.view()[0].messages?.[1].representationDowngrade, undefined);
+  assert.deepEqual(f.core.sources(a.id), a.messages);
+});
+
+for (const evidence of ['turn', 'prompt', 'human', 'assistant', 'other result', 'incoming call', 'lost result']) {
+  test('DSH releases an abandoned call on durable evidence: ' + evidence, async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'Old evidence ' + 'data '.repeat(1000) }]);
+    await f.preStep();
+    const [old] = f.core.view();
+    const before = await f.learning();
+    await f.replace('pc_missing', [{ start_id: old.id, text: 'Abandoned' }], false);
+    assert.equal(f.pending().originTurn, 1);
+    assert.equal(f.pending().originStep, 1);
+    f.session.append('user/message', {
+      ...userMsg('Host snapshot'), source: { kind: 'runtime-context', form: 'snapshot' },
+    }, { surfaceOp: 'append' });
+    await f.cordis.runPreStep(f.agent, [], 1, 2);
+    assert.equal(f.pending().callId, 'pc_missing');
+    if (evidence === 'turn') {
+      f.restart();
+      await f.cordis.runPreStep(f.agent, [], 2, 1);
+    } else if (evidence === 'prompt') {
+      await f.cordis.runPreStep(f.agent, [userMsg('New prompt')], 1, 3);
+    } else if (evidence === 'incoming call') {
+      const out = await f.cordis.tools.get('penro_context')!.execute(
+        { action: 'find', queries: ['Old evidence'] }, { callId: 'pc_next', agent: f.agent });
+      assert.match(out.text, /r000001/);
+    } else {
+      if (evidence === 'human') f.session.append('user/message', userMsg('New prompt'), { surfaceOp: 'append' });
+      if (evidence === 'assistant') f.appendAssistant([{ type: 'text', text: 'Later response' }]);
+      if (evidence === 'other result') f.appendResult('other', 'Unrelated');
+      if (evidence === 'lost result') {
+        const result = f.appendResult('pc_missing', 'Arrived');
+        f.session.append('user/message', {
+          ...userMsg('Host snapshot'), source: { kind: 'runtime-context', form: 'snapshot' },
+        }, { surfaceOp: { op: 'replace', startSeq: result.seq, endSeq: result.seq }, sourceEventSeqs: [result.seq] });
+      }
+      await f.preStep();
+    }
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.core.receipts.pc_missing, undefined);
+    assert.equal(f.core.view()[0].id, old.id);
+    assert.deepEqual(await f.learning(), before);
+    assert.equal(f.session.batchAppends, 0);
+    await f.replace('pc_resume', [{ start_id: old.id, text: 'Recovered' }]);
+    await f.preStep();
+    assert.equal((await f.learning()).localCompactions, 1);
+    assert.equal(f.pending(), undefined);
+  });
+}
 
 test('DSH unmapped compact-checkpoint cannot steal latest human request protection', async (t) => {
   const f = rewriteFixture(t, false);
