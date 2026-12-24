@@ -2,6 +2,9 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv-2612.27532-b31b1b.svg)](https://arxiv.org/abs/2612.27532)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![Pi](https://img.shields.io/badge/Pi-Tier%201-2ea44f.svg)](#use-with-pi)
+[![DSH](https://img.shields.io/badge/DSH-Tier%201%20beta-2ea44f.svg)](#use-with-deepseek-harness-dsh)
+[![Claude Code](https://img.shields.io/badge/Claude%20Code-Tier%202%20beta-d97706.svg)](#use-with-claude-code)
 
 Penro Loop keeps long agent sessions within a finite context window. It estimates when summarizing old work will pay off, keeps the current request visible, and stores original messages and large tool outputs on disk for later recovery. Your host keeps its ordered message list and controls model calls.
 
@@ -19,7 +22,7 @@ Penro Loop requires two host capabilities to deliver its verified economics and 
 | **Tier 1 · Native extension (DeepSeek Harness)**<br>Open-hook Cordis harness (`@deepseek-ai/dsh` `>=0.3.0-rc.4`) | **Available (beta)** | `dsh plugin add penro-loop` (or add `https://github.com/muzhi-xie/penro-loop` in DSH Web UI **Plugins → Discover**). | Native Cordis bundle (`penro-loop`) using DSH’s own `surfaceOp` replacement log, `agent/pre-step`, `tools/post-execute`, `/penro` commands, and live Web UI footer status bar; zero proxy overhead and zero runtime host dependencies. | **Native freeze & uninstall**: run `/penro freeze` (or click **Freeze** in the Web UI bar) to keep existing summaries active while passing new turns through untouched, or `dsh plugin remove penro-loop` at any time—existing DSH surface summaries stay valid and raw logs remain append-only. |
 | **Tier 1 · Native extension (other open-hook hosts)**<br>Hosts with native pre-request message & usage hooks (e.g. OpenCode) | **In progress** | Native adapters built on `penro-loop/spi` (no proxy needed). | Uses each host’s native lifecycle hooks with zero protocol translation overhead. | Native disable/uninstall returns to host append-only logs; mid-session **freeze mode** planned alongside each adapter. |
 | **Tier 1 · Custom agent / SPI**<br>Any custom agent loop or SDK via `penro-loop/spi` | **Available** | Call `sync()` / `renderMessages()` before each provider request and `recordUsage()` after each response. | Host maintains stable message IDs, ordered history, and per-response `usage` reporting. | **Native freeze supported**: stop emitting notices and `replace` calls while keeping existing rendered summaries; remove SPI calls to return to raw history. |
-| **Tier 2 · Local API proxy + MCP**<br>External-API hosts accepting a custom `base_url` and MCP tools (e.g. Claude Code, Codex API / custom provider) | **In progress** | Point the host’s custom API `base_url` to the local Penro proxy paired with its MCP server. | Requires API key / BYOK / custom `base_url` (never intercepts closed OAuth subscription routes or mutates host databases); disable or raise host auto-compaction to avoid double compaction; Responses API runs in stateless `input[]` mode. | **Freeze pass-through (`freeze`, planned)**: keep existing fold mappings active (preventing full-history bounce-back) while passing all new turns through untouched; restore default `base_url` once the session finishes. |
+| **Tier 2 · Local API proxy + MCP**<br>External-API hosts accepting a custom `base_url` and MCP tools (Claude Code; Codex API / custom provider planned) | **Available (beta, Claude Code)** | Run `penro-claude run` for a single session, or `penro-claude proxy start --port <port>` with `penro-claude install --write-settings` for a persistent proxy. | Requires API key / BYOK / custom `base_url` (never intercepts closed OAuth subscription routes or mutates host databases); `PreCompact` hook blocks premature host auto-compaction; Responses API (planned) runs in stateless `input[]` mode. | **Freeze pass-through (`freeze`) & uninstall**: run `/penro freeze` (or `penro-claude proxy freeze`) to keep existing fold mappings active while passing new turns through untouched; run `penro-claude uninstall` to stop the proxy, remove the plugin, and restore the previous `ANTHROPIC_BASE_URL`. |
 | **Tier 3 · Append-only Skill / Plugin hosts**<br>Closed subscription routes whose Skill / MCP / Hook APIs cannot rewrite prior `messages[]` (e.g. Codex ChatGPT OAuth, Antigravity default quota) | **Not supported** | — | Host extension APIs are **append-only** and default subscription routes do not expose a user-controlled API endpoint. Full support awaits a host-level pre-request projection hook. | N/A |
 
 ## Use with Pi
@@ -64,6 +67,30 @@ Verify the bundle layer with `dsh --dump-config`. The adapter writes summaries d
 **Pi vs. DSH differences (current `dsh 0.3.0-rc.4` host boundaries)**:
 - **Compaction notices**: Pi attaches notices transiently to the outgoing request only; DSH `0.3.0-rc.4` deep-freezes `llm/stream` requests and persists `agent/pre-step` messages onto the surface, so notices remain on the surface until absorbed by a compaction replacement (core rent-reset cooldown still governs frequency).
 - **Explicit deletions**: DSH’s `surfaceOp: replace` replaces `N` events with `1` event, so explicit deletions leave a tiny `<penro_deleted/>` marker until absorbed by a surrounding compaction.
+
+## Use with Claude Code
+
+Penro Loop ships a zero-dependency Tier 2 integration for Claude Code combining a local IPv4 loopback Anthropic Messages chaining proxy (`penro-loop/anthropic-proxy`), a stdio MCP server (`penro-loop/mcp`), fail-open Claude Code hooks (`penro-loop/claude-hooks`), and the `penro-claude` CLI (`penro-loop/claude-cli`):
+
+```sh
+# Install globally (or build a local checkout with npm install)
+npm install -g penro-loop
+
+# Single-session launch (starts a temporary local proxy, loads the plugin, and cleans up on exit)
+penro-claude run
+```
+
+For a persistent background proxy across sessions, bind a fixed port and load the generated plugin directory:
+
+```sh
+penro-claude proxy start --port <port>
+penro-claude install --write-settings
+claude --plugin-dir ~/.claude/skills/penro-loop
+```
+
+(`penro-claude run` also reuses an already-running persistent proxy and supplies `--plugin-dir` automatically.)
+
+Inside Claude Code, `/penro status`, `/penro freeze`, `/penro unfreeze`, `/penro preset latest|paper-v1|experimental`, and `/penro doctor` inspect or control the active session; `PreCompact` blocks premature auto-compaction while projected context stays below budget, and `PostToolUse` offloads oversized MCP text outputs with disk previews. Run `penro-claude uninstall` to shut down the proxy, remove the plugin, and restore `ANTHROPIC_BASE_URL` if it still points to the proxy. Requires an API key or custom `ANTHROPIC_BASE_URL`—never intercepts closed OAuth subscription routes.
 
 ## Integrate a custom agent
 
@@ -140,7 +167,7 @@ Changes without direct live LLM validation are kept out of the default `latest` 
 - **Promoting `experimental` behaviors to `latest`**: tail summary corrections (`correction`/`override`), decaying archive-miss feedback with quiet-turn `tau` recovery, and compaction-interval offload carry with 256-entry live-session tracking are available opt-in under `preset: "experimental"` pending paired live evaluation.
 - **Fractional confidence weighting for inferred script reads**: deferred until labeled real-session shell/script traces quantify actual recall vs. noise.
 - **Paired live `latest` vs. `experimental` vs. `paper-v1` benchmark report**: planned on representative long-horizon coding and data-analysis sessions (including `lightModel` presets).
-- **Additional harness adapters, Tier 2 proxy & freeze exit**: mid-session freeze mode on Pi, migrating DSH notices to an ephemeral request-context hook once upstream `dsh` provides one, native Tier 1 adapters for additional open-hook harnesses (such as OpenCode), and a Tier 2 local API proxy + MCP integration with freeze pass-through exit for custom-`base_url` hosts, each promoted only after end-to-end validation against the target harness.
+- **Additional harness adapters & freeze exit**: mid-session freeze mode on Pi, migrating DSH notices to an ephemeral request-context hook once upstream `dsh` provides one, native Tier 1 adapters for additional open-hook harnesses (such as OpenCode), and additional Tier 2 adapters (such as Codex custom-provider Responses API), each promoted only after end-to-end validation against the target harness.
 
 ## Citation
 
