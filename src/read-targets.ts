@@ -210,11 +210,6 @@ export function isDirectRead(tool: string) {
   return directReads.has(tool);
 }
 
-const lineRange = String.raw`(?:-\d+|L?\d+(?:(?:-|\.\.)(?:L?\d+)?|\+L?\d+)?)`;
-const rangeList = `${lineRange}(?:,:?${lineRange})*`;
-const rawRange = `(?:raw:)?${lineRange}(?::raw)?`;
-const ompSelector = new RegExp(`:(?:raw|(?:raw:)?${rangeList}|${rangeList}:raw|${rawRange}(?:,${rawRange})+)$`, 'i');
-
 export function readTargets(tool: string, raw: string, root?: string) {
   let args: Record<string, unknown>;
   try {
@@ -235,10 +230,6 @@ export function readTargets(tool: string, raw: string, root?: string) {
     // Custom tools may nest paths or use their own argument names.
     for (const [key, value] of Object.entries(args)) {
       if (['search', 'grep', 'rg'].includes(tool) && ['query', 'pattern', 'regexp'].includes(key)) continue;
-      if ((tool === 'read' || tool === 'grep') && key === 'path' && typeof value === 'string') {
-        paths.push(value.replace(ompSelector, ''));
-        continue;
-      }
       paths.push(value);
     }
   }

@@ -251,16 +251,12 @@ test('shell reads preserve Windows drive, relative, and UNC paths while respecti
   assert.deepEqual(targets(`echo ok \\&\\& cat ${file}`), []);
 });
 
-test('OMP read and grep strip line selectors only from file paths', () => {
-  const root = String.raw`C:\repo\.penro\own`;
-  const file = root + String.raw`\tool-out\run:log.txt`;
-  for (const suffix of [':RAW', ':l8', ':L2..l4:Raw', ':RAW:L3+L5', ':L7-', ':L7..', ':-8',
-    ':L1-L5,9,:-3:raw', ':raw:L2,10..15:RAW']) {
-    for (const tool of ['read', 'grep'])
-      assert.deepEqual(readTargets(tool, JSON.stringify({ path: file + suffix }), root), ['tool-out/run:log.txt'], suffix);
+test('read and grep treat colon suffixes as literal filenames', () => {
+  for (const tool of ['read', 'grep']) {
+    const path = 'tool-out/run:2-5:raw';
+    assert.deepEqual(readTargets(tool, JSON.stringify({ path })), [path]);
+    assert.deepEqual(readTargets(tool, JSON.stringify({ path: '.penro/history.txt:20' })), []);
   }
-  assert.deepEqual(readTargets('read', JSON.stringify({ path: 'tool-out/run:2:L5' })), ['tool-out/run:2']);
-  assert.deepEqual(shellTargets('cat tool-out/run:L1..L3'), ['tool-out/run:L1..L3']);
 });
 
 test('shell reads resolve commands after leading environment assignments', () => {
@@ -326,12 +322,6 @@ test('latest learns only from input paths, leaving mentioned offloads pending wi
   for (const tool of ['read', 'read_file', 'view', 'view_file', 'grep', 'rg', 'search', 'unknown', 'read_lines', 'inspect_file', 'fetch_text'])
     check(tool, { path: catalog }, ++misses, 1);
   check('penro_context', { action: 'read' }, ++misses, 1);
-  const ranged = loop.maybeOffloadToolOutput({ toolName: 'bash', text: 'z'.repeat(50000) })!;
-  check('read', { path: ranged.file + ':raw:10+2' }, misses, 2);
-  check('read', { path: history + ':68-122:raw' }, ++misses, 2);
-  check('grep', { path: history + ':3-50', pattern: 'needle' }, ++misses, 2);
-  check('read', { path: history + '.bak:1' }, misses, 2);
-  check('bash', { command: 'cat ' + history + ':68-122:raw' }, misses, 2);
 });
 
 for (const preset of ['latest', 'paper-v1'] as const)
