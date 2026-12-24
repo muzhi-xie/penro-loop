@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { Runtime, PenroLoop, type Message } from '../src/index.ts';
+import * as indexModule from '../src/index.ts';
+import * as spiModule from '../src/spi.ts';
 import { session } from './session.ts';
+import { applyEdit, currentIds, type Edit } from '../src/messages.ts';
+import { hostInternals } from '../src/host-internals.ts';
 
 test('parallel tools stay indivisible and incomplete until the final result', (t) => {
   const loop = new PenroLoop(session(t));
@@ -301,3 +305,321 @@ for (const preset of ['paper-v1', 'latest'] as const) {
     assert.equal(loop.status().archive_miss_count, 1);
   });
 }
+
+test('repeated prunes follow the live corrected result even when an older prune is identical', (t) => {
+  const options = session(t);
+  const loop = new PenroLoop(options);
+  const call = { id: 'call', role: 'assistant', calls: ['read'], content: 'Read file' };
+  const result = { id: 'result', role: 'toolResult', resultFor: 'read', content: 'Original A' };
+  const pruned = [call, { ...result, content: '[pruned]', representationDowngrade: true }];
+  const [a] = loop.sync([call, result]);
+  assert.equal(loop.sync(pruned)[0].id, a.id);
+  const corrected = [call, { ...result, content: 'Corrected B' }];
+  const [b] = loop.sync(corrected);
+  assert.notEqual(b.id, a.id);
+  assert.equal(loop.sync(pruned)[0].id, b.id);
+  assert.deepEqual(loop.view()[0].messages, pruned);
+  assert.deepEqual(loop.sources(a.id), [call, result]);
+  assert.deepEqual(loop.sources(b.id), corrected);
+  const reopened = new PenroLoop(options);
+  const log = join(options.directory, 'history.jsonl');
+  const before = readFileSync(log, 'utf8');
+  assert.equal(reopened.sync(pruned)[0].id, b.id);
+  assert.equal(readFileSync(log, 'utf8'), before);
+});
+
+test('reordering message and nested argument keys preserves summarized and deleted revisions', (t) => {
+  const loop = new PenroLoop(session(t));
+  const raw: Message[] = [
+    { id: 'a', role: 'assistant', calls: ['read'], content: [
+      { type: 'tool_call', name: 'read', arguments: { path: 'file', range: { start: 1, end: 2 } } },
+    ] },
+    { id: 'b', role: 'toolResult', content: 'Evidence', resultFor: 'read' },
+    { id: 'c', role: 'assistant', content: [{ type: 'text', text: 'Remove' }] },
+  ];
+  const [pair, other] = loop.sync(raw);
+  const [summary] = loop.replace([{ start_id: pair.id, text: 'Read file' }, { start_id: other.id, text: null }]).messages;
+  const reordered: Message[] = [
+    { role: 'assistant', content: [
+      { arguments: { range: { end: 2, start: 1 }, path: 'file' }, name: 'read', type: 'tool_call' },
+    ], calls: ['read'], id: 'a', bodyContent: undefined },
+    { role: 'toolResult', resultFor: 'read', content: 'Evidence', id: 'b' },
+    { role: 'assistant', content: [{ text: 'Remove', type: 'text' }], id: 'c' },
+  ];
+  assert.deepEqual(loop.sync(reordered).map((node) => node.id), [summary.id]);
+  assert.deepEqual(loop.sources(summary.id), raw.slice(0, 2));
+});
+
+test('a leftover call cannot absorb an explicit summary or the following user', (t) => {
+  const loop = new PenroLoop(session(t));
+  const call = { id: 'call', role: 'assistant', calls: ['lookup'], content: 'Lookup' };
+  const result = { id: 'result', role: 'toolResult', resultFor: 'lookup', content: 'Original' };
+  const user = { id: 'next', role: 'user', content: 'Continue' };
+  const [pair, latest] = loop.sync([call, result, user]);
+  const [summary] = loop.replace([{ start_id: pair.id, text: 'Found' }]).messages;
+  const host = { id: 'host', role: 'user', content: 'Found', replacement: summary.id };
+  assert.deepEqual(loop.sync([call, host, user]).map((n) => n.id), [summary.id, latest.id]);
+  const edited = { ...call, content: 'New lookup' };
+  const nodes = loop.sync([edited, host, user]);
+  assert.deepEqual(nodes[0].messages, [edited]);
+  assert.equal(nodes[0].complete, false);
+  assert.deepEqual(nodes.slice(1).map((n) => n.id), [summary.id, latest.id]);
+  assert.deepEqual(loop.sources(summary.id), [call, result]);
+});
+
+test('a fork recovers earlier summaries across a missing ancestor without replaying later edits', (t) => {
+  const options = session(t);
+  const parent = new PenroLoop(options);
+  const first = { id: 'first', role: 'assistant', content: 'Initial evidence' };
+  const removed = { id: 'removed', role: 'assistant', content: 'Unretained fact' };
+  const [a, unretained] = parent.sync([first, removed]);
+  const early = parent.replace([{ start_id: a.id, text: 'Earlier summary' }]);
+  const boundary = { id: 'boundary', role: 'assistant', content: 'After summary' };
+  const last = { id: 'last', role: 'assistant', content: 'Later work' };
+  const [summary, after, tail] = parent.sync([first, boundary, last]);
+  parent.replace([{ start_id: after.id, end_id: tail.id, text: 'Later summary' }]);
+  const child = parent.fork({
+    ...options, session: 'fork', directory: join(options.workspace, 'fork'), point: {},
+  });
+  assert.ok(!child.history().includes(early.commit));
+  assert.equal(child.historicalNode(unretained.id), undefined);
+  const prefix = child.at({ through: boundary.id });
+  assert.deepEqual(prefix.map((node) => node.id), [summary.id, after.id]);
+  assert.equal(prefix[0].text, summary.text);
+  assert.equal(prefix[0].commit, undefined);
+  assert.deepEqual(child.sources(summary.id), [first]);
+  assert.match(child.view().at(-1)!.text!, /Later summary/);
+});
+
+test('a fork can read through an explicit host summary without its parent snapshot', (t) => {
+  const options = session(t);
+  const parent = new PenroLoop(options);
+  const [first] = parent.sync(['first', 'removed'].map((id) => ({ id, role: 'assistant', content: id })));
+  const saved = parent.replace([{ start_id: first.id, text: 'Saved' }]);
+  const summary = saved.messages[0];
+  const boundary = { id: 'after', role: 'user', content: 'After summary' };
+  parent.sync([{ id: 'host', role: 'user', content: 'Saved', replacement: summary.id }, boundary]);
+  const child = parent.fork({
+    ...options, session: 'fork', directory: join(options.workspace, 'fork'), point: {},
+  });
+  assert.ok(!child.history().includes(saved.commit));
+  const prefix = child.at({ through: boundary.id });
+  assert.equal(prefix[0].text, summary.text);
+  assert.deepEqual(prefix[1].messages, [boundary]);
+});
+
+test('a fork of a live pruned group keeps its first complete evidence after reload', (t) => {
+  const options = session(t);
+  const parent = new PenroLoop(options);
+  const call = { id: 'call', role: 'assistant', calls: ['read'], content: 'Read' };
+  const result = { id: 'result', role: 'toolResult', resultFor: 'read', content: 'Complete evidence' };
+  const [pair] = parent.sync([call, result]);
+  const pruned = [call, { ...result, content: '[pruned]', representationDowngrade: true }];
+  parent.sync(pruned);
+  const fork = { ...options, session: 'fork', directory: join(options.workspace, 'fork') };
+  parent.fork({ ...fork, point: {} });
+  const child = new PenroLoop(fork);
+  assert.deepEqual(child.view()[0].messages, pruned);
+  assert.deepEqual(child.recover(pair.id), [call, result]);
+  assert.deepEqual(child.sources(pair.id), [call, result]);
+  const history = readFileSync(join(fork.directory, 'history.txt'), 'utf8');
+  assert.match(history, /Complete evidence/);
+  assert.doesNotMatch(history, /\[pruned\]/);
+});
+
+test('sync, legacy source lookup and reconciliation avoid full snapshot reads', (t) => {
+  const o = session(t);
+  const runtime = new Runtime(o.session, o.directory, o.workspace);
+  const raw = [
+    { id: 'first', role: 'assistant', content: 'First' },
+    { id: 'second', role: 'assistant', content: 'Second' },
+    { id: 'call', role: 'assistant', content: 'Replace', calls: ['pc'] },
+  ];
+  const [first, second, call] = runtime.sync(raw);
+  const prior = runtime.replace([{ start_id: first.id, end_id: first.id, replacement_markdown: 'Earlier' }]);
+  const staged = runtime.replace([
+    { start_id: second.id, end_id: second.id, replacement_file: null },
+    { start_id: call.id, end_id: '@end', replacement_file: null },
+  ], undefined, 'pc');
+  const storage = runtime.storage;
+  storage.readVersion = () => assert.fail('Unexpected full snapshot read');
+  storage.load = () => assert.fail('Unexpected archive reload');
+  runtime.sync(raw);
+  assert.deepEqual(runtime.pendingEditSources('pc'), [
+    { ids: ['second'], fingerprints: ['"Second"'] },
+    { ids: ['call'], fingerprints: ['"Replace"'] },
+  ]);
+  const subset = storage.versionNodes(staged.commit, [prior.messages[0].id]);
+  assert.deepEqual(Object.keys(subset).sort(), [first.id, prior.messages[0].id].sort());
+  runtime.alignPublished('pc', undefined, new Set());
+  const ids = [prior.messages[0].id, second.id, call.id];
+  assert.deepEqual(runtime.view().map((node) => node.id), ids);
+  assert.deepEqual(JSON.parse(readFileSync(join(o.directory, 'active.json'), 'utf8')).active_ids, ids);
+  assert.equal(runtime.receipts.pc, undefined);
+});
+
+test('host publication internals stay outside public entry points', () => {
+  for (const entry of [spiModule, indexModule]) {
+    assert.equal('hostInternals' in entry, false);
+    assert.equal('PendingPolicyCommit' in entry, false);
+    assert.equal('StageReplaceOptions' in entry, false);
+    assert.equal('canonicalJson' in entry, false);
+  }
+});
+
+test('B4 fork at a version with an incomplete call excludes its future result', (t) => {
+  const options = session(t);
+  const parent = new PenroLoop(options);
+  const first = { id: 'first', role: 'assistant', content: 'Earlier work' };
+  const call = { id: 'call', role: 'assistant', content: 'Read', calls: ['read'] };
+  const [earlier, pending] = parent.sync([first, call]);
+  const { commit } = parent.replace([{ start_id: earlier.id, text: 'Earlier summary' }]);
+  const result = { id: 'result', role: 'toolResult', resultFor: 'read', content: 'PRIVATE_FUTURE_RESULT' };
+  parent.sync([first, call, result]);
+  assert.deepEqual(parent.recover(pending.id), [call, result]);
+  const fork = { ...options, session: 'child', directory: join(options.workspace, 'child') };
+  const child = parent.fork({ ...fork, point: { commit } });
+  assert.equal(child.view().at(-1)?.complete, false);
+  assert.deepEqual(child.recover(pending.id), [call]);
+  assert.deepEqual(new PenroLoop(fork).recover(pending.id), [call]);
+  for (const file of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(join(fork.directory, file), 'utf8'), /PRIVATE_FUTURE_RESULT/);
+});
+
+test('B5 raw boundary unwinds a future explicit summary in a fork seed', (t) => {
+  const options = session(t);
+  const parent = new PenroLoop(options);
+  const [first] = parent.sync(['A', 'omitted'].map((id) => ({ id, role: 'assistant', content: id })));
+  const [s1] = parent.replace([{ start_id: first.id, text: 'S1' }]).messages;
+  const boundary = { id: 'B', role: 'user', content: 'Earlier request' };
+  const explicit = (replacement: string) => ({ id: 'host', role: 'user', content: replacement, replacement });
+  const [, b] = parent.sync([explicit(s1.id), boundary, { id: 'later', role: 'assistant', content: 'Later' }]);
+  const [s2] = parent.replace([{ start_id: s1.id, text: 'FUTURE_CORRECTION' }]).messages;
+  parent.sync([explicit(s2.id), boundary]);
+  const child = parent.fork({ ...options, session: 'child', directory: join(options.workspace, 'child'), point: {} });
+  assert.deepEqual(child.view().map((n) => n.id), ['x000006', 'r000004']);
+  const past = child.at({ through: b.id });
+  assert.deepEqual(past.map((n) => n.id), [s1.id, b.id]);
+  assert.equal(past[0].text, s1.text);
+  assert.doesNotMatch(JSON.stringify(past), /FUTURE_CORRECTION/);
+  const prefix = child.fork({
+    ...options, session: 'past', directory: join(options.workspace, 'past'), point: { through: b.id },
+  });
+  assert.deepEqual(prefix.recover(s1.id), parent.recover(s1.id));
+  assert.doesNotMatch(readFileSync(join(prefix.archive, 'history.jsonl'), 'utf8'), /FUTURE_CORRECTION/);
+});
+
+test('M2 covered call stays paired with a corrected result through a later prune', (t) => {
+  const loop = new PenroLoop(session(t));
+  const call = { id: 'call', role: 'assistant', content: 'Read', calls: ['read'] };
+  const result = { id: 'result', role: 'toolResult', resultFor: 'read', content: 'Before' };
+  const user = { id: 'user', role: 'user', content: 'Continue' };
+  const [pair] = loop.sync([call, result, user]);
+  const [summary] = loop.replace([{ start_id: pair.id, text: 'Saved' }]).messages;
+  const explicit = { id: 'host', role: 'user', content: 'Saved', replacement: summary.id };
+  const corrected = { ...result, content: 'Corrected' };
+  const [live, saved] = loop.sync([call, corrected, explicit, user]);
+  assert.equal(live.complete, true);
+  assert.notEqual(live.id, pair.id);
+  assert.deepEqual(live.messages, [call, corrected]);
+  assert.equal(saved.id, summary.id);
+  const pruned = { ...result, content: '[pruned]', representationDowngrade: true };
+  const [current] = loop.sync([call, pruned, explicit, user]);
+  assert.equal(current.id, live.id);
+  assert.deepEqual(current.messages, [call, pruned]);
+  assert.deepEqual(loop.sources(live.id), [call, corrected]);
+  assert.deepEqual(loop.sources(summary.id), [call, result]);
+});
+
+test('M3 serialized SPI arguments and body keys preserve hidden revisions', (t) => {
+  const loop = new PenroLoop(session(t));
+  function pair(id: string, reorder: boolean): Message[] {
+    const args = reorder ? '{ "b":2, "a":1 }' : '{"a":1,"b":2}';
+    return [
+      { id, role: 'assistant', content: 'Read', calls: [id], callContents: { [id]: 'read ' + args },
+        bodyContent: reorder ? '[{"text":"Read","type":"text"}]' : '[{"type":"text","text":"Read"}]' },
+      { id: id + '-result', role: 'toolResult', resultFor: id, content: 'Output' },
+    ];
+  }
+  const [a, b] = loop.sync([...pair('a', false), ...pair('b', false)]);
+  const [saved] = loop.replace([{ start_id: a.id, text: 'Saved' }, { start_id: b.id, text: null }]).messages;
+  assert.deepEqual(loop.sync([...pair('a', true), ...pair('b', true)]).map((n) => n.id), [saved.id]);
+  const changed = pair('a', true);
+  changed[0].callContents = { a: 'read {"a":3,"b":2}' };
+  assert.deepEqual(loop.sync(changed)[0].messages, changed);
+});
+
+test('M7 disjoint core deletions scale linearly at 50, 100 and 200 edits', (t) => {
+  const samples: number[] = [];
+  for (const count of [50, 100, 200]) {
+    const loop = new PenroLoop({ ...session(t), tokenEstimator: (text) => text.length });
+    const nodes = loop.sync(Array.from({ length: 2 * count }, (_, i) => ({
+      id: String(i), role: 'assistant', content: 'Evidence ' + i,
+    })));
+    const changes = nodes.filter((_, i) => i % 2 === 0).map((n) => ({ start_id: n.id, text: null }));
+    const indexOf = Array.prototype.indexOf;
+    const has = Set.prototype.has;
+    let work = 0;
+    // Count range search distances and source membership probes, not elapsed time.
+    try {
+      Array.prototype.indexOf = function (this: unknown[], value: unknown, start?: number) {
+        const pos = indexOf.call(this, value, start);
+        if (typeof value === 'string' && /^r\d+$/.test(value)) work += pos < 0 ? this.length : pos + 1;
+        return pos;
+      };
+      Set.prototype.has = function (this: Set<unknown>, value: unknown) {
+        if (typeof value === 'string' && /^r\d+$/.test(value)) work++;
+        return has.call(this, value);
+      };
+      const result = loop.replace(changes);
+      assert.equal(result.messages.length, count);
+      assert.equal(loop.view().length, count);
+    } finally {
+      Array.prototype.indexOf = indexOf;
+      Set.prototype.has = has;
+    }
+    assert.ok(work >= count);
+    samples.push(work);
+  }
+  assert.equal(samples[2] - samples[1], 2 * (samples[1] - samples[0]));
+});
+
+test('M7 batched replay agrees with sequential folds, overlaps and insertions', () => {
+  const base = ['a', 'b', 'c', 'd', 'e'];
+  const edits: Edit[] = [
+    { order: 1, sources: ['a', 'c'], replacement: 'x1' },
+    { order: 2, sources: ['b'], replacement: 'x2' },
+    { order: 3, sources: ['c', 'd'], replacement: 'x3' },
+    { order: 4, sources: ['x1', 'x2'], replacement: 'x4' },
+    { order: 5, sources: ['x4'], replacement: 'x5', insertAfter: true },
+    { order: 6, sources: ['x5', 'e'], replacement: null },
+  ];
+  for (let i = 1; i <= edits.length; i++) {
+    const prefix = edits.slice(0, i);
+    assert.deepEqual(currentIds({ session: 'test', nextId: 7, base, nodes: {}, edits: prefix }),
+      prefix.reduce(applyEdit, base));
+  }
+});
+
+test('B2 hosted correction remains inactive until explicit adoption', (t) => {
+  const options = { ...session(t), preset: 'experimental' as const };
+  const loop = new PenroLoop(options);
+  const source = { id: 'work', role: 'assistant', content: 'Old evidence' };
+  const [raw] = loop.sync([source]);
+  const [summary] = loop.replace([{ start_id: raw.id, text: 'Summary' }]).messages;
+  const call = { id: 'call', role: 'assistant', calls: ['fix'], content: 'Correction' };
+  const before = loop.sync([source, call]);
+  const internal = hostInternals.get(loop)!;
+  const { result, policyCommit } = internal.prepareReplace([
+    { start_id: summary.id, text: 'Updated evidence', correction: true },
+  ], 'fix');
+  assert.equal(policyCommit, undefined);
+  assert.ok(result.receipt);
+  assert.equal(loop.receipts.fix, undefined);
+  assert.deepEqual(loop.view(), before);
+  assert.deepEqual(new PenroLoop(options).view(), before);
+  internal.adoptPrepared(result.commit);
+  assert.equal(loop.receipts.fix, result.receipt);
+  assert.match(loop.view().at(-1)!.text!, /Updated evidence/);
+  assert.equal(loop.view()[0].text, summary.text);
+});

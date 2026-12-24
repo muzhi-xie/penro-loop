@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { hostInternals, type PendingPolicyCommit } from '../src/host-internals.ts';
+import { canonicalJson } from '../src/runtime.ts';
 import {
   PenroLoop,
-  hostInternals,
   sessionDirectory,
-  type PendingPolicyCommit,
   type ContentBlock,
   type HostOptions,
   type Message,
@@ -41,9 +41,12 @@ interface PendingEdit {
   summaryNode?: Node;
   expectedMessageIds?: string[];
   expectedSeqs?: number[];
+  expectedFingerprints?: string[];
+  preservedSeqs?: number[];
 }
 
 interface PendingSurfaceCommit {
+  phase?: 'prepared' | 'adopted';
   callId: string;
   edits: PendingEdit[];
   receipt: string;
@@ -53,6 +56,7 @@ interface PendingSurfaceCommit {
   contentGeneration?: number;
   originTurn?: number;
   originStep?: number;
+  originSeq?: number;
   policyCommit?: PendingPolicyCommit;
 }
 
@@ -70,6 +74,8 @@ interface PersistedTelemetry {
 interface PersistedDshState {
   frozen: boolean;
   abandonedCalls?: string[];
+  publishedSummaryTxByReplacement?: Record<string, string>;
+  publishedSummaryMsgByReplacement?: Record<string, string>;
   preset?: Preset;
   pendingCommit?: PendingSurfaceCommit;
   telemetry?: PersistedTelemetry;
@@ -77,6 +83,13 @@ interface PersistedDshState {
 }
 
 interface SessionState {
+  sessionId: string;
+  disposed: boolean;
+  isActive: () => boolean;
+  maxSeenSeq: number;
+  contiguousIndexedSeq: number;
+  publishedSummaryTxByReplacement: Map<string, string>;
+  publishedSummaryMsgByReplacement: Map<string, string>;
   core: PenroLoop;
   abandonedCalls: Set<string>;
   directory: string;
@@ -95,8 +108,11 @@ interface SessionState {
   messageIdBySeq: Map<number, string>;
   replacedBySeq: Map<number, number>;
   prunedSourceSeqs: Set<number>;
-  downgradedSeqs: Set<number>;
-  downgradedMessageIds: Set<string>;
+  syncedNonImageDigestByMessageId: Map<string, string>;
+  imageOffloadedSeqs: Set<number>;
+  imageOffloadedMessageIds: Set<string>;
+  prunedResultSeqs: Set<number>;
+  prunedResultDigestBySeq: Map<number, string>;
   toolCallBySeq: Map<number, string>;
   resultSeqByCall: Map<string, number>;
   lastTurn?: number;
@@ -164,6 +180,15 @@ function dshBlocks(message: Host | undefined): Host[] {
   return Array.isArray(message?.content) ? message.content : [];
 }
 
+function nonImageFingerprint(message: Host): string {
+  return typeof message.content === 'string' ? JSON.stringify(message.content) :
+    canonicalJson(dshBlocks(message).filter((block) => block?.type !== 'image'));
+}
+
+function hasOffloadedImage(message: Host): boolean {
+  return dshBlocks(message).some((block) => block?.type === 'image' && block.offloaded === true);
+}
+
 function isPenroNotice(message: Host): boolean {
   return (
     message?.source?.kind === PLUGIN_SOURCE_KIND &&
@@ -206,6 +231,36 @@ function isProtectedHostContext(message: Host): boolean {
 
 function isPenroSummary(message: Host): boolean {
   return message?.source?.kind === PLUGIN_SOURCE_KIND && typeof message?.source?.replacementId === 'string';
+}
+
+const pendingByReplacement = new WeakMap<PendingSurfaceCommit, Map<string, PendingEdit>>();
+
+function editsByReplacement(pending: PendingSurfaceCommit): Map<string, PendingEdit> {
+  let edits = pendingByReplacement.get(pending);
+  if (!edits) {
+    edits = new Map();
+    for (const edit of pending.edits) if (edit.replacement) edits.set(edit.replacement, edit);
+    pendingByReplacement.set(pending, edits);
+  }
+  return edits;
+}
+
+function isOwnedPenroSummary(
+  msg: Host, seq: number | undefined, session: Host, state: SessionState, seen?: Set<string>,
+): boolean {
+  if (!isPenroSummary(msg)) return false;
+  const { sessionId, replacementId, txId } = msg.source;
+  if (typeof sessionId === 'string' ? sessionId !== state.sessionId :
+      seq === undefined || seq < inheritedEventCutoff(session)) return false;
+  const owner = state.publishedSummaryTxByReplacement.get(replacementId);
+  const messageId = state.publishedSummaryMsgByReplacement.get(replacementId);
+  if ((owner !== undefined && txId !== owner) || (messageId !== undefined && String(msg.id) !== messageId))
+    return false;
+  const pending = state.pendingCommit;
+  if (pending?.txId && editsByReplacement(pending).has(replacementId) && txId !== pending.txId) return false;
+  if (seen?.has(replacementId)) return false;
+  seen?.add(replacementId);
+  return true;
 }
 
 function isDshCompactionCheckpoint(message: Host): boolean {
@@ -255,11 +310,13 @@ function readPersistedState(directory: string): PersistedDshState {
       typeof parsed.pendingCommit === 'object' &&
       typeof parsed.pendingCommit.callId === 'string' &&
       Array.isArray(parsed.pendingCommit.edits)
-        ? parsed.pendingCommit
+        ? { phase: 'adopted', ...parsed.pendingCommit }
         : undefined;
     return {
       frozen: Boolean(parsed?.frozen),
       abandonedCalls: Array.isArray(parsed.abandonedCalls) ? parsed.abandonedCalls : undefined,
+      publishedSummaryTxByReplacement: parsed.publishedSummaryTxByReplacement,
+      publishedSummaryMsgByReplacement: parsed.publishedSummaryMsgByReplacement,
       preset: normalizePreset(parsed?.preset),
       pendingCommit,
       telemetry,
@@ -275,8 +332,13 @@ function writePersistedState(directory: string, data: PersistedDshState): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const target = join(directory, STATE_FILE);
   const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data) + '\n', { mode: 0o600 });
-  renameSync(tmp, target);
+  try {
+    writeFileSync(tmp, JSON.stringify(data) + '\n', { mode: 0o600 });
+    renameSync(tmp, target);
+  } catch (error) {
+    safeRead(() => rmSync(tmp, { force: true }));
+    throw error;
+  }
 }
 
 function buildPersistedPayload(state: SessionState): PersistedDshState {
@@ -294,6 +356,8 @@ function buildPersistedPayload(state: SessionState): PersistedDshState {
   };
   return {
     frozen: state.frozen,
+    publishedSummaryTxByReplacement: Object.fromEntries(state.publishedSummaryTxByReplacement),
+    publishedSummaryMsgByReplacement: Object.fromEntries(state.publishedSummaryMsgByReplacement),
     ...(state.abandonedCalls.size ? { abandonedCalls: [...state.abandonedCalls] } : {}),
     ...(state.preset ? { preset: state.preset } : {}),
     ...(state.pendingCommit ? { pendingCommit: state.pendingCommit } : {}),
@@ -304,6 +368,7 @@ function buildPersistedPayload(state: SessionState): PersistedDshState {
 }
 
 function persistStateBestEffort(state: SessionState): void {
+  if (state.disposed || state.isActive?.() === false) return;
   try {
     writePersistedState(state.directory, buildPersistedPayload(state));
   } catch {
@@ -326,15 +391,16 @@ function extractMessageFromEvent(event: Host): Host | undefined {
 }
 
 function recordEventIndex(state: SessionState, event: Host): void {
+  if (Number.isSafeInteger(event.seq)) state.maxSeenSeq = Math.max(state.maxSeenSeq, event.seq);
   if (event.type === 'compaction/prune' && Array.isArray(event.data?.shadowedSeqs)) {
     for (const seq of event.data.shadowedSeqs) if (Number.isSafeInteger(seq)) state.prunedSourceSeqs.add(seq);
   }
   if (event.type === 'image/offload' && Array.isArray(event.data?.targets)) {
     for (const target of event.data.targets) {
       if (!Number.isSafeInteger(target?.seq)) continue;
-      state.downgradedSeqs.add(target.seq);
+      state.imageOffloadedSeqs.add(target.seq);
       const id = state.messageIdBySeq.get(target.seq);
-      if (id && state.seqByMessageId.get(id) === target.seq) state.downgradedMessageIds.add(id);
+      if (id && state.seqByMessageId.get(id) === target.seq) state.imageOffloadedMessageIds.add(id);
     }
   }
   const msg = extractMessageFromEvent(event);
@@ -343,19 +409,19 @@ function recordEventIndex(state: SessionState, event: Host): void {
       Number.isSafeInteger(event.seq)) {
     const source = event.sourceEventSeqs[0];
     state.replacedBySeq.set(source, event.seq);
-    if (event.type === 'tool/result' && state.prunedSourceSeqs.has(source) &&
-        state.messageIdBySeq.get(source) === String(msg?.id) &&
-        state.toolCallBySeq.get(source) === String(msg?.toolCallId)) {
-      state.downgradedSeqs.add(event.seq);
+    if (event.type === 'tool/result' && msg?.role === 'tool' && state.prunedSourceSeqs.has(source) &&
+        state.messageIdBySeq.get(source) === String(msg.id) &&
+        state.toolCallBySeq.get(source) === String(msg.toolCallId) && !state.prunedResultSeqs.has(event.seq)) {
+      state.prunedResultSeqs.add(event.seq);
+      state.prunedResultDigestBySeq.set(event.seq, canonicalJson(msg.content));
     }
   }
   if (msg?.id !== undefined && Number.isSafeInteger(event.seq)) {
     const id = String(msg.id);
     if (event.seq >= (state.seqByMessageId.get(id) ?? -1)) {
       state.seqByMessageId.set(id, event.seq);
-      // A later semantic rewrite must not inherit a previous prune marker.
-      if (state.downgradedSeqs.has(event.seq)) state.downgradedMessageIds.add(id);
-      else state.downgradedMessageIds.delete(id);
+      if (state.imageOffloadedSeqs.has(event.seq)) state.imageOffloadedMessageIds.add(id);
+      else state.imageOffloadedMessageIds.delete(id);
     }
     state.messageIdBySeq.set(event.seq, id);
     if (msg.role === 'tool' && msg.toolCallId !== undefined) {
@@ -372,7 +438,7 @@ function resolveCurrentSeq(state: SessionState, seq: number, surfacePosBySeq: Ma
   for (let hops = 0; hops <= maxHops; hops++) {
     if (surfacePosBySeq.has(seq)) return seq;
     const replacement = state.replacedBySeq.get(seq);
-    if (replacement === undefined || replacement <= seq || !state.downgradedSeqs.has(replacement) ||
+    if (replacement === undefined || replacement <= seq || !state.prunedResultSeqs.has(replacement) ||
         !id || state.messageIdBySeq.get(replacement) !== id) return undefined;
     seq = replacement;
   }
@@ -384,11 +450,12 @@ function inheritedEventCutoff(session: Host | undefined): number {
   return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
 
-function hydrateFromEvents(state: SessionState, events: Host[], session?: Host, complete = true): void {
+function hydrateFromEvents(state: SessionState, events: Host[], session?: Host, complete = true, fullLog = true): void {
   const inheritedCutoff = inheritedEventCutoff(session);
   for (const event of events) {
     recordEventIndex(state, event);
     const seq = Number.isSafeInteger(event?.seq) ? (event.seq as number) : -1;
+    if (fullLog && seq === state.contiguousIndexedSeq + 1) state.contiguousIndexedSeq = seq;
     if (event?.type === 'assistant/message' && seq >= inheritedCutoff && seq > state.lastObservedUsageSeq) {
       if (observeUsage(state.core, event.data?.usage)) {
         state.lastObservedUsageSeq = seq;
@@ -414,7 +481,7 @@ function hydrateFromEvents(state: SessionState, events: Host[], session?: Host, 
     state.unhydratedCheckpoints.clear();
     state.liveCountedCheckpoints.clear();
     state.hydrated = true;
-    persistStateBestEffort(state);
+    if (state.isActive()) persistStateBestEffort(state);
   }
 }
 
@@ -434,7 +501,7 @@ function hydrateSyncFromSession(state: SessionState, session: Host): void {
       if (event) events.push(event);
     }
     // Surface-only fallback cannot see compacted-away assistant events; leave hydrated=false if readEvents exists.
-    hydrateFromEvents(state, events, session, typeof session?.readEvents !== 'function');
+    hydrateFromEvents(state, events, session, typeof session?.readEvents !== 'function', false);
   }
 }
 
@@ -444,9 +511,11 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
     if (!state.hydrating) {
       state.hydrating = Promise.resolve(session.readEvents())
         .then((events: Host[]) => {
+          if (!state.isActive()) return;
           hydrateFromEvents(state, Array.isArray(events) ? events : [], session, true);
         })
         .catch((err) => {
+          if (!state.isActive()) return;
           state.hydrating = undefined;
           throw err;
         });
@@ -458,7 +527,7 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
 }
 
 /** Translate one DSH surface message into the canonical Penro Loop SPI Message. */
-export function publicMessage(message: Host, core: PenroLoop): Message {
+export function publicMessage(message: Host, core: PenroLoop, ownedSummary = true): Message {
   const id = String(message.id);
   const blocks = dshBlocks(message);
   const content: MessageContent =
@@ -485,22 +554,23 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
     ? Object.fromEntries(
         blocks
           .filter((b) => b.type === 'tool-call')
-          .map((b) => [
-            String(b.id),
-            `${b.name} ${typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments ?? {})}`,
-          ]),
+          .map((b) => {
+            const args = safeParseJson(b.arguments ?? {});
+            const serialized = typeof args === 'string' ? b.arguments : canonicalJson(args);
+            return [String(b.id), `${b.name} ${serialized}`];
+          }),
       )
     : undefined;
   const bodyContent =
     isAssistant && calls.length && blocks.some((b) => b.type !== 'tool-call' && b.type !== 'reasoning')
-      ? JSON.stringify(blocks.filter((b) => b.type !== 'tool-call' && b.type !== 'reasoning'))
+      ? canonicalJson(blocks.filter((b) => b.type !== 'tool-call' && b.type !== 'reasoning'))
       : undefined;
 
   let replacement: string | undefined;
   if (isPenroSummary(message)) {
     const candidate = String(message.source.replacementId);
     // Guard forked/inherited summaries whose parent archive does not belong to this session.
-    if (core.historicalNode(candidate)) {
+    if (ownedSummary && core.historicalNode(candidate)?.text !== undefined) {
       replacement = candidate;
     }
   } else if (isDshCompactionCheckpoint(message)) {
@@ -517,7 +587,6 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
   const isHostInjectedUserNotice =
     message.role === 'user' &&
     !replacement &&
-    !isPenroSummary(message) &&
     typeof sourceKind === 'string' &&
     sourceKind !== 'user';
   const role =
@@ -532,7 +601,6 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
     role,
     content,
     calls,
-    ...(blocks.some((b) => b.type === 'image' && b.offloaded === true) ? { representationDowngrade: true } : {}),
     ...(bodyContent !== undefined ? { bodyContent } : {}),
     ...(callContents !== undefined ? { callContents } : {}),
     ...(replacement !== undefined ? { replacement } : {}),
@@ -602,25 +670,64 @@ function updateNodeCounts(state: SessionState, nodes: readonly Node[]): void {
 function syncSessionMessages(session: Host, state: SessionState): Node[] {
   hydrateSyncFromSession(state, session);
   const derived: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
-  // A stranded call must not open a tool block around all subsequent turns.
-  // Include it again if its matching result eventually becomes visible.
-  const abandoned = new Set(state.abandonedCalls);
-  if (abandoned.size) {
-    for (const msg of derived) if (msg.role === 'tool') abandoned.delete(String(msg.toolCallId));
+  const liveResults = new Set<string>();
+  const open = new Set<string>();
+  for (const msg of derived) {
+    if (msg.role === 'assistant') {
+      for (const block of dshBlocks(msg)) if (block.type === 'tool-call') open.add(String(block.id));
+    } else if (msg.role === 'tool') {
+      liveResults.add(String(msg.toolCallId));
+      open.delete(String(msg.toolCallId));
+    } else if (isDshCompactionCheckpoint(msg) && !publicMessage(msg, state.core).replacement) {
+      // The checkpoint may have landed while this adapter was detached.
+      for (const call of open) state.abandonedCalls.add(call);
+      open.clear();
+    }
   }
+  const abandoned = new Set(state.abandonedCalls);
+  for (const call of liveResults) abandoned.delete(call);
   const records: Message[] = [];
+  const digests = new Map<string, string>();
+  const seenOwnedReplacements = new Set<string>();
   for (const msg of derived) {
     if (isPenroNotice(msg) || isPenroDeleted(msg) || isProtectedHostContext(msg)) continue;
-    const record = publicMessage(msg, state.core);
-    if (record.calls?.length === 1 && abandoned.has(record.calls[0])) continue;
-    const seq = state.seqByMessageId.get(record.id);
-    if ((seq !== undefined && state.downgradedSeqs.has(seq)) || state.downgradedMessageIds.has(record.id))
+    const seq = state.seqByMessageId.get(String(msg.id));
+    const ownedSummary = isOwnedPenroSummary(msg, seq, session, state, seenOwnedReplacements);
+    let projected = msg;
+    if (abandoned.size && msg.role === 'assistant' &&
+        dshBlocks(msg).some((b) => b.type === 'tool-call' && abandoned.has(String(b.id)))) {
+      const content = dshBlocks(msg).filter((b) => b.type !== 'tool-call' || !abandoned.has(String(b.id)));
+      if (!content.length) continue;
+      projected = { ...msg, content };
+    }
+    const record = publicMessage(projected, state.core, ownedSummary);
+    const digest = nonImageFingerprint(msg);
+    const previous = state.syncedNonImageDigestByMessageId.get(record.id);
+    const pruned = seq !== undefined && state.prunedResultSeqs.has(seq) && msg.role === 'tool' &&
+      state.prunedResultDigestBySeq.get(seq) === canonicalJson(msg.content);
+    const offloaded = (seq !== undefined ? state.imageOffloadedSeqs.has(seq) :
+      state.imageOffloadedMessageIds.has(record.id)) || hasOffloadedImage(msg);
+    if (offloaded && previous === digest) {
+      if (seq !== undefined) state.imageOffloadedSeqs.add(seq);
+      state.imageOffloadedMessageIds.add(record.id);
       record.representationDowngrade = true;
+    } else if (pruned) {
+      record.representationDowngrade = true;
+    }
+    digests.set(record.id, digest);
     records.push(record);
   }
   const nodes = state.core.sync(records);
+  for (const [id, digest] of digests) state.syncedNonImageDigestByMessageId.set(id, digest);
   updateNodeCounts(state, nodes);
   return nodes;
+}
+
+interface SummaryEntry {
+  seq: number;
+  txId?: string;
+  callId?: string;
+  sessionId?: string;
 }
 
 interface SurfaceIndex {
@@ -629,40 +736,58 @@ interface SurfaceIndex {
   msgs: Host[];
   msgBySeq: Map<number, Host>;
   summarySeqByReplacement: Map<string, number>;
+  summaryEntriesByReplacement: Map<string, SummaryEntry[]>;
+  callsAtPos: Map<number, string[]>;
+  resultCallAtPos: Map<number, string>;
+  resultPositionsByCallId: Map<string, number[]>;
 }
 
 function buildSurfaceIndex(session: Host, state: SessionState): SurfaceIndex {
-  const order: number[] = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : [];
+  const nodes = session.surface?.nodes;
+  const order: number[] = Array.isArray(nodes) ? [...nodes] : [];
   const posBySeq = new Map<number, number>();
   const msgBySeq = new Map<number, Host>();
-  for (let i = 0; i < order.length; i++) posBySeq.set(order[i], i);
-  // The live surface is authoritative even when a host rewrite was missed during attach.
-  if (typeof session.eventAt === 'function') {
-    for (const seq of order) {
-      const event = session.eventAt(seq);
-      if (event) {
-        recordEventIndex(state, event);
-        const msg = extractMessageFromEvent(event);
-        if (msg) msgBySeq.set(seq, msg);
-      }
-    }
-  }
-
   const msgs: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
+  const derivedById = new Map(msgs.map((msg) => [String(msg.id), msg]));
+  const seenOwnedReplacements = new Set<string>();
   const summarySeqByReplacement = new Map<string, number>();
-  for (const msg of msgs) {
-    const seq = state.seqByMessageId.get(String(msg.id));
-    if (seq === undefined || !posBySeq.has(seq)) continue;
-    msgBySeq.set(seq!, msg);
-    if (isPenroSummary(msg)) {
-      summarySeqByReplacement.set(String(msg.source.replacementId), seq!);
+  const summaryEntriesByReplacement = new Map<string, SummaryEntry[]>();
+  const callsAtPos = new Map<number, string[]>();
+  const resultCallAtPos = new Map<number, string>();
+  const resultPositionsByCallId = new Map<string, number[]>();
+  for (const [pos, seq] of order.entries()) {
+    posBySeq.set(seq, pos);
+    // Recover missed events on attach, preferring the live rendering of each message.
+    const event = typeof session.eventAt === 'function' ? session.eventAt(seq) : undefined;
+    if (event) recordEventIndex(state, event);
+    const id = state.messageIdBySeq.get(seq);
+    const msg = (id === undefined ? undefined : derivedById.get(id)) ?? (event && extractMessageFromEvent(event));
+    if (!msg) continue;
+    msgBySeq.set(seq, msg);
+    if (msg.role === 'assistant') {
+      const calls = dshBlocks(msg).filter((b) => b.type === 'tool-call' && b.id !== undefined)
+        .map((b) => String(b.id));
+      if (calls.length) callsAtPos.set(pos, calls);
+    } else if (msg.role === 'tool' && msg.toolCallId !== undefined) {
+      const callId = String(msg.toolCallId);
+      resultCallAtPos.set(pos, callId);
+      const positions = resultPositionsByCallId.get(callId) ?? [];
+      positions.push(pos);
+      resultPositionsByCallId.set(callId, positions);
+    } else if (isOwnedPenroSummary(msg, seq, session, state, seenOwnedReplacements)) {
+      const { replacementId, txId, callId, sessionId } = msg.source;
+      summarySeqByReplacement.set(replacementId, seq);
+      const entries = summaryEntriesByReplacement.get(replacementId) ?? [];
+      entries.push({ seq, txId, callId, sessionId });
+      summaryEntriesByReplacement.set(replacementId, entries);
     } else if (isDshCompactionCheckpoint(msg)) {
       const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
       const repl = state.core.replacementFor(key);
-      if (repl) summarySeqByReplacement.set(repl, seq!);
+      if (repl) summarySeqByReplacement.set(repl, seq);
     }
   }
-  return { order, posBySeq, msgs, msgBySeq, summarySeqByReplacement };
+  return { order, posBySeq, msgs, msgBySeq, summarySeqByReplacement, summaryEntriesByReplacement,
+    callsAtPos, resultCallAtPos, resultPositionsByCallId };
 }
 
 function nodeSurfacePositions(node: Node, state: SessionState, index: SurfaceIndex): number[] {
@@ -699,15 +824,9 @@ function validateToolClosure(
   const callsInside = new Set<string>();
   const resultsInside = new Set<string>();
   for (let p = minPos; p <= maxPos; p++) {
-    const msg = index.msgBySeq.get(index.order[p]);
-    if (!msg) continue;
-    if (msg.role === 'assistant') {
-      for (const b of dshBlocks(msg)) {
-        if (b.type === 'tool-call' && b.id !== undefined) callsInside.add(String(b.id));
-      }
-    } else if (msg.role === 'tool' && msg.toolCallId !== undefined) {
-      resultsInside.add(String(msg.toolCallId));
-    }
+    for (const callId of index.callsAtPos.get(p) ?? []) callsInside.add(callId);
+    const result = index.resultCallAtPos.get(p);
+    if (result !== undefined) resultsInside.add(result);
   }
   // Ensure no tool/result inside the span loses its owning assistant call outside, and no call inside strands a result outside.
   for (const callId of resultsInside) {
@@ -716,18 +835,13 @@ function validateToolClosure(
     }
   }
   for (const callId of callsInside) {
-    if (callId !== activeCallId && !resultsInside.has(callId)) {
+    if (callId === activeCallId) continue;
+    if (!resultsInside.has(callId)) {
       throw Error(`Cannot replace partial tool pair: call ${callId} has no result inside the selected span.`);
     }
-  }
-  for (let p = 0; p < index.order.length; p++) {
-    if (p >= minPos && p <= maxPos) continue;
-    const msg = index.msgBySeq.get(index.order[p]);
-    if (msg?.role === 'tool' && msg.toolCallId !== undefined) {
-      const cid = String(msg.toolCallId);
-      if (callsInside.has(cid) && cid !== activeCallId) {
-        throw Error(`Cannot replace partial tool pair: call ${cid} has a surviving result outside the selected span.`);
-      }
+    const positions = index.resultPositionsByCallId.get(callId) ?? [];
+    if (positions.some((pos) => pos < minPos || pos > maxPos)) {
+      throw Error(`Cannot replace partial tool pair: call ${callId} has a surviving result outside the selected span.`);
     }
   }
 }
@@ -754,9 +868,16 @@ function requireAtomicAppend(session: Host, count: number): void {
   }
 }
 
+function isPreservableBootstrapPrompt(index: SurfaceIndex, segment: number[]): boolean {
+  const prompt = segment.length === 1 ? index.msgBySeq.get(segment[0]) : undefined;
+  return prompt?.role === 'user' && (!prompt.source?.kind || prompt.source.kind === 'user') &&
+    textBlocks(prompt.content).length <= 2000;
+}
+
 // Preflight and publication must agree on protected anchors, notices and receipts.
-function planSurfaceOperations(index: SurfaceIndex, spans: SurfaceSpan[], receipt: boolean): SurfacePart[] {
+function planSurfaceOperations(index: SurfaceIndex, spans: SurfaceSpan[], receipt: boolean) {
   const parts: SurfacePart[] = [];
+  const preservedSeqs = new Set<number>();
   const claimed = new Set<number>();
   for (const span of spans) {
     if (span.start < 0) continue;
@@ -785,12 +906,17 @@ function planSurfaceOperations(index: SurfaceIndex, spans: SurfaceSpan[], receip
         continue;
       }
       // Preserve a tiny prompt ahead of bootstrap anchors to keep their KV prefix warm.
-      const prompt = segment.length === 1 ? index.msgBySeq.get(segment[0]) : undefined;
-      if (segment.length && !(prompt?.role === 'user' && (!prompt.source?.kind || prompt.source.kind === 'user') &&
-          textBlocks(prompt.content).length <= 2000)) parts.push({ seqs: segment, kind: 'delete' });
+      if (isPreservableBootstrapPrompt(index, segment)) preservedSeqs.add(segment[0]);
+      else if (segment.length) parts.push({ seqs: segment, kind: 'delete' });
       segment = [];
     }
     if (!segment.length) continue;
+    const next = index.msgBySeq.get(index.order[span.end + 1]);
+    if (!span.self && next && isProtectedHostContext(next) && isPreservableBootstrapPrompt(index, segment)) {
+      preservedSeqs.add(segment[0]);
+      if (span.summary) parts.push({ seqs: [], kind: 'summary', summaryNode: span.summaryNode });
+      continue;
+    }
     if (span.summary) {
       parts.push({ seqs: segment, kind: 'summary', summaryNode: span.summaryNode });
     } else if (span.self && receipt) {
@@ -806,7 +932,7 @@ function planSurfaceOperations(index: SurfaceIndex, spans: SurfaceSpan[], receip
     } else parts.push({ seqs: segment, kind: 'delete' });
   }
   if (receipt) parts.push({ seqs: [], kind: 'receipt' });
-  return parts;
+  return { parts, preservedSeqs };
 }
 
 function spanMessageSeqs(index: SurfaceIndex, start: number, end: number): number[] {
@@ -822,9 +948,11 @@ function preflightRequestedChanges(
   session: Host,
   state: SessionState,
   activeCallId: string,
-): Omit<PendingEdit, 'replacement'>[] {
-  if (!Array.isArray(changes) || !changes.length) return [];
-  const ids = beforeNodes.map((n) => n.id);
+): { edits: Omit<PendingEdit, 'replacement'>[]; retainedNodeIds: Set<string> } {
+  const retainedNodeIds = new Set<string>();
+  const empty = { edits: [], retainedNodeIds };
+  if (!Array.isArray(changes) || !changes.length) return empty;
+  const positionsById = new Map(beforeNodes.map((n, i) => [n.id, i]));
   const index = buildSurfaceIndex(session, state);
   const spans: SurfaceSpan[] = [];
   function mapSpan(nodes: readonly Node[], self: boolean, summary: boolean) {
@@ -847,25 +975,37 @@ function preflightRequestedChanges(
   const correction = state.core.preset === 'experimental' && changes[0]?.correction === true;
   if (!correction) {
     for (const change of changes) {
-      const start = ids.indexOf(change?.start_id);
-      const end = ids.indexOf(change?.end_id ?? change?.start_id);
-      if (start < 0 || end < start) return []; // Core reports the canonical range error.
+      const start = positionsById.get(change?.start_id);
+      const end = positionsById.get(change?.end_id ?? change?.start_id);
+      if (start === undefined || end === undefined || end < start) return empty; // Core reports the range error.
       mapSpan(beforeNodes.slice(start, end + 1), false, change.text !== null);
     }
   }
   const tail = beforeNodes.at(-1);
-  if (!tail?.messages?.[0]?.calls?.includes(activeCallId)) return []; // Core rejects a missing self call.
+  if (!tail?.messages?.[0]?.calls?.includes(activeCallId)) return empty; // Core rejects a missing self call.
   mapSpan([tail], true, correction);
-  requireAtomicAppend(session, planSurfaceOperations(index, spans, true).length);
-  return spans.map(({ start, end, self }) => {
+  const { parts, preservedSeqs } = planSurfaceOperations(index, spans, true);
+  requireAtomicAppend(session, parts.length);
+  if (preservedSeqs.size) for (const node of beforeNodes) {
+    const positions = nodeSurfacePositions(node, state, index);
+    if (positions.length && positions.every((pos) => preservedSeqs.has(index.order[pos])))
+      retainedNodeIds.add(node.id);
+  }
+  const edits = spans.map(({ start, end, self }) => {
     const expectedSeqs = spanMessageSeqs(index, start, end);
     return {
       startSeq: index.order[start],
       endSeq: self ? -1 : index.order[end],
       expectedSeqs,
       expectedMessageIds: expectedSeqs.map((seq) => String(index.msgBySeq.get(seq)!.id)),
+      expectedFingerprints: expectedSeqs.map((seq) => {
+        const msg = index.msgBySeq.get(seq)!;
+        return canonicalJson(publicMessage(msg, state.core, isOwnedPenroSummary(msg, seq, session, state)).content);
+      }),
+      preservedSeqs: expectedSeqs.filter((seq) => preservedSeqs.has(seq)),
     };
   });
+  return { edits, retainedNodeIds };
 }
 
 type SurfaceOp = [type: string, data: Host, opts: Host];
@@ -904,19 +1044,52 @@ function callsTool(message: Host, callId: string): boolean {
     b.type === 'tool-call' && String(b.id) === callId);
 }
 
-function pendingApplied(pending: PendingSurfaceCommit, index: SurfaceIndex): boolean {
-  const receipt = index.msgs.some((msg) => msg.source?.kind === PLUGIN_SOURCE_KIND &&
-    msg.source?.isReceipt === true && (pending.txId
-      ? msg.source.txId === pending.txId
-      : msg.source.callId === pending.callId || textBlocks(msg.content) === receiptMessage(pending.receipt)));
-  if (receipt && pending.txId) return true;
-  // Legacy receipts lack transaction IDs; require the consuming call to be gone
-  // and every required summary to be present before accepting a replay.
-  const summaries = pending.edits.flatMap((edit) => edit.replacement ? [edit.replacement] : []);
-  return !index.msgs.some((msg) => callsTool(msg, pending.callId) ||
-    (msg.role === 'tool' && String(msg.toolCallId) === pending.callId)) &&
-    summaries.every((id) => index.summarySeqByReplacement.has(id)) &&
-    (receipt || summaries.length > 0);
+function pendingSpanStillLive(pending: PendingSurfaceCommit, replacementId: string, index: SurfaceIndex, state: SessionState) {
+  const edit = editsByReplacement(pending).get(replacementId);
+  if (!edit || edit.insertAfter) return false;
+  return resolveCurrentSeq(state, edit.startSeq, index.posBySeq) !== undefined &&
+    (edit.endSeq === -1 || resolveCurrentSeq(state, edit.endSeq, index.posBySeq) !== undefined);
+}
+
+function isSummaryPublishedForPending(
+  pending: PendingSurfaceCommit, replacementId: string, index: SurfaceIndex, session: Host, state: SessionState,
+): boolean {
+  const entries = index.summaryEntriesByReplacement.get(replacementId) ?? [];
+  return entries.some((entry) => {
+    if (pending.txId) return entry.txId === pending.txId;
+    if (entry.seq < inheritedEventCutoff(session)) return false;
+    return pending.originSeq === undefined ? !pendingSpanStillLive(pending, replacementId, index, state) :
+      entry.seq > pending.originSeq;
+  });
+}
+
+function hasPendingReceipt(pending: PendingSurfaceCommit, index: SurfaceIndex, session: Host, state: SessionState): boolean {
+  return index.msgs.some((msg) => {
+    if (msg.source?.kind !== PLUGIN_SOURCE_KIND || msg.source?.isReceipt !== true) return false;
+    if (pending.txId) return msg.source.txId === pending.txId;
+    const seq = state.seqByMessageId.get(String(msg.id));
+    return seq !== undefined && seq >= inheritedEventCutoff(session) &&
+      (msg.source.callId === pending.callId || textBlocks(msg.content) === receiptMessage(pending.receipt));
+  });
+}
+
+function pendingApplied(pending: PendingSurfaceCommit, index: SurfaceIndex, session: Host, state: SessionState): boolean {
+  const receipt = hasPendingReceipt(pending, index, session, state);
+  const summaries = [...editsByReplacement(pending).keys()];
+  const allSummariesPublished = summaries.every((id) =>
+    isSummaryPublishedForPending(pending, id, index, session, state));
+  if (!allSummariesPublished || index.msgs.some((msg) => callsTool(msg, pending.callId) ||
+      (msg.role === 'tool' && String(msg.toolCallId) === pending.callId))) return false;
+  if (pending.txId) {
+    if (!receipt) return false;
+    for (const edit of pending.edits) {
+      if (edit.insertAfter) continue;
+      const preserved = new Set(edit.preservedSeqs);
+      if ((edit.expectedSeqs ?? [edit.startSeq, edit.endSeq]).some((seq) => seq >= 0 &&
+          !preserved.has(seq) && resolveCurrentSeq(state, seq, index.posBySeq) !== undefined)) return false;
+    }
+  }
+  return receipt || summaries.length > 0;
 }
 
 type FlushPosition = { turn?: number; step?: number; hasUserPrompt?: boolean; incomingCallId?: string };
@@ -939,7 +1112,53 @@ function isAbandonedCall(state: SessionState, pending: PendingSurfaceCommit, ind
   });
 }
 
+/** Never derive legacy expectations from a possibly edited live interior. */
+function recoverPendingExpectations(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex): void {
+  if (pending.edits.every((edit) => edit.insertAfter ||
+      (edit.expectedMessageIds?.length && edit.expectedFingerprints?.length))) return;
+  const archived = safeRead(() => hostInternals.get(state.core)?.pendingEditSources(pending.callId, pending.commit));
+  const result = index.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
+  for (const [i, edit] of pending.edits.entries()) {
+    if (edit.insertAfter || (edit.expectedMessageIds?.length && edit.expectedFingerprints?.length)) continue;
+    let source = archived?.[i];
+    const replacement = edit.replacement;
+    if (!source && replacement) {
+      const messages = safeRead(() => state.core.sources(replacement));
+      if (messages) source = {
+        ids: messages.map((m) => m.id), fingerprints: messages.map((m) => canonicalJson(m.content)),
+      };
+    }
+    if (!source) continue;
+    const { ids, fingerprints } = source;
+    if (edit.endSeq === -1 && result && ids.at(-1) === String(result.id)) {
+      ids.pop();
+      fingerprints.pop();
+    }
+    edit.expectedMessageIds = ids;
+    edit.expectedFingerprints = fingerprints;
+    for (const [j, id] of ids.entries()) {
+      if (!state.syncedNonImageDigestByMessageId.has(id))
+        state.syncedNonImageDigestByMessageId.set(id, nonImageFingerprint({ content: safeParseJson(fingerprints[j]) }));
+    }
+  }
+}
+
+function matchesExpectedContent(
+  msg: Host, seq: number, expected: string, state: SessionState, session: Host,
+): boolean {
+  const live = publicMessage(msg, state.core, isOwnedPenroSummary(msg, seq, session, state));
+  if (canonicalJson(live.content) === expected) return true;
+  if (state.prunedResultSeqs.has(seq) && msg.role === 'tool' &&
+      state.prunedResultDigestBySeq.get(seq) === canonicalJson(msg.content)) return true;
+  if (!state.imageOffloadedSeqs.has(seq) && !hasOffloadedImage(msg)) return false;
+  const original = { content: safeParseJson(expected) };
+  return dshBlocks(original).some((block) => block.type === 'image') &&
+    nonImageFingerprint(live) === nonImageFingerprint(original) &&
+    nonImageFingerprint(msg) === state.syncedNonImageDigestByMessageId.get(live.id);
+}
+
 function resolvePendingSpans(
+  session: Host,
   state: SessionState,
   pending: PendingSurfaceCommit,
   index: SurfaceIndex,
@@ -956,10 +1175,12 @@ function resolvePendingSpans(
   }
 
   // Surface order can differ from log order after pruning.
+  recoverPendingExpectations(state, pending, index);
   const spans: SurfaceSpan[] = [];
   const claimed = new Set<number>();
   for (const edit of pending.edits) {
-    if (edit.insertAfter && edit.summaryNode) {
+    if (edit.insertAfter) {
+      if (!edit.summaryNode) return undefined;
       spans.push({ start: -1, end: -1, self: false, summary: true, summaryNode: edit.summaryNode });
       continue;
     }
@@ -970,12 +1191,17 @@ function resolvePendingSpans(
     const end = endSeq === undefined ? undefined : index.posBySeq.get(endSeq);
     if (start === undefined || end === undefined || end < start) return undefined;
     const expected = edit.expectedMessageIds;
-    if (expected?.length) {
-      const seqs = spanMessageSeqs(index, start, end);
-      const wanted = self ? [...expected, String(resultMsg?.id)] : expected;
-      if (seqs.length !== wanted.length ||
-          seqs.some((seq, i) => String(index.msgBySeq.get(seq)!.id) !== wanted[i]) ||
-          edit.expectedSeqs?.some((seq, i) => resolveCurrentSeq(state, seq, index.posBySeq) !== seqs[i])) return undefined;
+    const fingerprints = edit.expectedFingerprints;
+    if (!expected?.length || !fingerprints || fingerprints.length !== expected.length ||
+        (edit.expectedSeqs && edit.expectedSeqs.length !== expected.length)) return undefined;
+    const seqs = spanMessageSeqs(index, start, end);
+    const wanted = self ? [...expected, String(resultMsg?.id)] : expected;
+    if (seqs.length !== wanted.length ||
+        seqs.some((seq, i) => String(index.msgBySeq.get(seq)!.id) !== wanted[i]) ||
+        edit.expectedSeqs?.some((seq, i) => resolveCurrentSeq(state, seq, index.posBySeq) !== seqs[i])) return undefined;
+    for (const [i, fingerprint] of fingerprints.entries()) {
+      const seq = seqs[i];
+      if (!matchesExpectedContent(index.msgBySeq.get(seq)!, seq, fingerprint, state, session)) return undefined;
     }
     try {
       validateToolClosure(index, start, end);
@@ -991,7 +1217,7 @@ function resolvePendingSpans(
   return spans;
 }
 
-function surfaceOp(part: SurfacePart, pending: PendingSurfaceCommit): SurfaceOp {
+function surfaceOp(part: SurfacePart, pending: PendingSurfaceCommit, sessionId: string): SurfaceOp {
   const { seqs, kind, summaryNode } = part;
   const intent = seqs.length ? {
     surfaceOp: { op: 'replace', startSeq: seqs[0], endSeq: seqs.at(-1)! },
@@ -1002,6 +1228,9 @@ function surfaceOp(part: SurfacePart, pending: PendingSurfaceCommit): SurfaceOp 
     msg = makeUserMessage(summaryMessage(summaryNode), {
       kind: PLUGIN_SOURCE_KIND,
       replacementId: summaryNode.id,
+      sessionId,
+      callId: pending.callId,
+      ...(pending.txId ? { txId: pending.txId } : {}),
     });
   } else if (kind === 'receipt') {
     msg = makeUserMessage(receiptMessage(pending.receipt), {
@@ -1024,10 +1253,30 @@ function isTransientHostError(err: unknown): boolean {
 
 function refreshEventIndex(session: Host, state: SessionState): void {
   const events = session.snapshotEvents?.();
-  if (Array.isArray(events)) for (const event of events) recordEventIndex(state, event);
+  if (!Array.isArray(events)) return;
+  for (const event of events) {
+    const seq = event?.seq;
+    if (state.contiguousIndexedSeq >= 0 && seq <= state.contiguousIndexedSeq) continue;
+    recordEventIndex(state, event);
+    if (seq === state.contiguousIndexedSeq + 1) state.contiguousIndexedSeq = seq;
+  }
 }
 
-function finishPublished(state: SessionState, pending: PendingSurfaceCommit): true {
+function recordPublished(
+  state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex, replacements: Iterable<string>,
+) {
+  if (!pending.txId) return;
+  for (const id of replacements) {
+    const seq = index.summarySeqByReplacement.get(id);
+    const msg = seq === undefined ? undefined : index.msgBySeq.get(seq);
+    if (!msg || msg.source?.txId !== pending.txId) continue;
+    state.publishedSummaryTxByReplacement.set(id, pending.txId);
+    state.publishedSummaryMsgByReplacement.set(id, String(msg.id));
+  }
+}
+
+function finishPublished(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex): true {
+  recordPublished(state, pending, index, editsByReplacement(pending).keys());
   confirmPendingCommit(state, pending);
   clearPending(state);
   return true;
@@ -1035,11 +1284,12 @@ function finishPublished(state: SessionState, pending: PendingSurfaceCommit): tr
 
 // A partial batch must retain its published summaries without learning the
 // savings of the entire plan. This also covers a restart before error handling.
-function alignPartialPublication(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex): boolean {
-  const published = new Set(pending.edits.flatMap(({ replacement }) =>
-    replacement && index.summarySeqByReplacement.has(replacement) ? [replacement] : []));
-  if (!published.size) return false;
+function alignPartialPublication(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex, session: Host): boolean {
+  const published = new Set([...editsByReplacement(pending).keys()].filter((id) =>
+    isSummaryPublishedForPending(pending, id, index, session, state)));
+  if (!published.size && !(pending.txId && hasPendingReceipt(pending, index, session, state))) return false;
   hostInternals.get(state.core)?.alignPublished(pending.callId, pending.commit, published);
+  recordPublished(state, pending, index, published);
   clearPending(state);
   return true;
 }
@@ -1052,35 +1302,59 @@ export function flushPendingSurfaceCommit(
 ): boolean {
   const pending = state.pendingCommit;
   if (!pending) return false;
-
-  if (pending.replaceGeneration !== undefined && pending.replaceGeneration !== session.surface?.replaceGeneration)
-    refreshEventIndex(session, state);
-  const index = buildSurfaceIndex(session, state);
-  if (pendingApplied(pending, index)) return finishPublished(state, pending);
-  if (alignPartialPublication(state, pending, index)) {
-    syncSessionMessages(session, state);
+  // Adoption and cancellation are durable in the archive even if the last
+  // state file rename failed. Never publish an inactive transaction.
+  if (!Object.hasOwn(state.core.receipts, pending.callId)) {
+    clearPending(state);
     return false;
   }
-  const spans = resolvePendingSpans(state, pending, index, position);
-  if (!spans) return reconcileStaleCommit(session, state);
-  const batchOps = planSurfaceOperations(index, spans, !!pending.receipt).map((part) => surfaceOp(part, pending));
+
+  if ((pending.replaceGeneration !== undefined && pending.replaceGeneration !== session.surface?.replaceGeneration) ||
+      (pending.contentGeneration !== undefined && pending.contentGeneration !== session.surface?.contentGeneration)) {
+    refreshEventIndex(session, state);
+    pending.replaceGeneration = session.surface?.replaceGeneration;
+    pending.contentGeneration = session.surface?.contentGeneration;
+  }
+  const index = buildSurfaceIndex(session, state);
+  if (pendingApplied(pending, index, session, state)) return finishPublished(state, pending, index);
+  if (alignPartialPublication(state, pending, index, session)) {
+    if (!state.frozen) syncSessionMessages(session, state);
+    return false;
+  }
+  const spans = resolvePendingSpans(session, state, pending, index, position);
+  if (!spans) return reconcileStaleCommit(session, state, !state.frozen);
+  const { parts } = planSurfaceOperations(index, spans, !!pending.receipt);
+  const batchOps = parts.map((part) => surfaceOp(part, pending, state.sessionId));
   const replaceGenBefore = session.surface?.replaceGeneration;
+  const contentGenBefore = session.surface?.contentGeneration;
+  const orderLenBefore = index.order.length;
+  const tailSeqBefore = index.order.at(-1);
   try {
     appendSurfaceBatch(session, state, batchOps);
   } catch (err) {
     // A listener may have thrown after the host durably published the batch.
-    refreshEventIndex(session, state);
-    const freshIndex = buildSurfaceIndex(session, state);
-    if (pendingApplied(pending, freshIndex)) return finishPublished(state, pending);
-    if (alignPartialPublication(state, pending, freshIndex)) {
-      syncSessionMessages(session, state);
+    const surface = session.surface;
+    const unchanged = replaceGenBefore !== undefined && contentGenBefore !== undefined &&
+      surface?.replaceGeneration === replaceGenBefore && surface?.contentGeneration === contentGenBefore &&
+      (surface?.nodes?.length ?? 0) === orderLenBefore && surface?.nodes?.at(-1) === tailSeqBefore;
+    if (!unchanged) refreshEventIndex(session, state);
+    const freshIndex = unchanged ? index : buildSurfaceIndex(session, state);
+    if (pendingApplied(pending, freshIndex, session, state)) return finishPublished(state, pending, freshIndex);
+    if (alignPartialPublication(state, pending, freshIndex, session)) {
+      if (!state.frozen) syncSessionMessages(session, state);
       return false;
     }
     if (!isTransientHostError(err) || session.surface?.replaceGeneration !== replaceGenBefore ||
-        !resolvePendingSpans(state, pending, freshIndex, position)) return reconcileStaleCommit(session, state);
+        !resolvePendingSpans(session, state, pending, freshIndex, position)) return reconcileStaleCommit(session, state, !state.frozen);
     throw err;
   }
-  return finishPublished(state, pending);
+  const published = buildSurfaceIndex(session, state);
+  if (pendingApplied(pending, published, session, state)) return finishPublished(state, pending, published);
+  if (alignPartialPublication(state, pending, published, session)) {
+    if (!state.frozen) syncSessionMessages(session, state);
+    return false;
+  }
+  return reconcileStaleCommit(session, state, !state.frozen);
 }
 
 function alreadySpilledByHost(text: string): boolean {
@@ -1097,6 +1371,10 @@ export function createDshPlugin(defaults: DshOptions = {}) {
     const baseOptions: DshOptions = Object.freeze({ ...defaults, ...runtimeConfig });
     const sessions = new Map<string, SessionState>();
     const agentBySession = new Map<string, Host>();
+
+    function isActiveState(state: SessionState): boolean {
+      return !state.disposed && sessions.get(state.sessionId) === state;
+    }
 
     function resolveDirForSession(sessionId: string): string {
       if (!isSafeSessionId(sessionId)) {
@@ -1137,6 +1415,13 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         workspace,
       });
       const state: SessionState = {
+        sessionId,
+        disposed: false,
+        isActive: () => isActiveState(state),
+        maxSeenSeq: -1,
+        contiguousIndexedSeq: -1,
+        publishedSummaryTxByReplacement: new Map(Object.entries(persisted.publishedSummaryTxByReplacement ?? {})),
+        publishedSummaryMsgByReplacement: new Map(Object.entries(persisted.publishedSummaryMsgByReplacement ?? {})),
         core,
         abandonedCalls: new Set(persisted.abandonedCalls),
         directory,
@@ -1155,8 +1440,11 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         messageIdBySeq: new Map(),
         replacedBySeq: new Map(),
         prunedSourceSeqs: new Set(),
-        downgradedSeqs: new Set(),
-        downgradedMessageIds: new Set(),
+        syncedNonImageDigestByMessageId: new Map(),
+        imageOffloadedSeqs: new Set(),
+        imageOffloadedMessageIds: new Set(),
+        prunedResultSeqs: new Set(),
+        prunedResultDigestBySeq: new Map(),
         toolCallBySeq: new Map(),
         resultSeqByCall: new Map(),
         pendingCommit: persisted.pendingCommit,
@@ -1167,10 +1455,21 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         liveCountedCheckpoints: new Set(),
         hydrated: false,
       };
+      sessions.set(sessionId, state);
       hydrateSyncFromSession(state, session);
       // Initialize cached node/summary counts once on attach without calling view() on every poll.
-      updateNodeCounts(state, core.view());
-      sessions.set(sessionId, state);
+      const visible = core.view();
+      updateNodeCounts(state, visible);
+      for (const node of visible) for (const message of node.messages ?? [])
+        state.syncedNonImageDigestByMessageId.set(message.id, nonImageFingerprint(message));
+      // Pending sources may already be hidden by the adopted archive.
+      for (const edit of state.pendingCommit?.edits ?? []) {
+        edit.expectedFingerprints?.forEach((fp, i) => {
+          const id = edit.expectedMessageIds?.[i];
+          if (id && !state.syncedNonImageDigestByMessageId.has(id))
+            state.syncedNonImageDigestByMessageId.set(id, nonImageFingerprint({ content: safeParseJson(fp) }));
+        });
+      }
       baseOptions.onCore?.(core, sessionId);
       return state;
     }
@@ -1207,6 +1506,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       }
       if (state && liveSession) {
         await ensureHydrated(state, liveSession);
+        if (!isActiveState(state)) state = sessions.get(sessionId);
       }
       if (!state) {
         const dir = resolveDirForSession(sessionId);
@@ -1259,12 +1559,15 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const agent = payload?.agent;
       if (!agent?.session) return;
       const state = stateFor(agent.session, agent);
+      if (!isActiveState(state)) return;
       await ensureHydrated(state, agent.session);
     });
 
     const evictSession = (id: unknown) => {
       if (id === undefined || id === null) return;
       const key = String(id);
+      const state = sessions.get(key);
+      if (state) state.disposed = true;
       sessions.delete(key);
       agentBySession.delete(key);
     };
@@ -1302,40 +1605,57 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         const seq = Number.isSafeInteger(event.seq) ? event.seq as number : -1;
         const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
         const sourceSeqs: number[] = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [];
+        const cutResults = new Set<string>();
         const prefixIds = sourceSeqs.flatMap((sourceSeq) => {
           const source = safeRead(() => session.eventAt?.(sourceSeq));
           const original = source && extractMessageFromEvent(source);
+          if (original?.role === 'tool' && original.toolCallId !== undefined)
+            cutResults.add(String(original.toolCallId));
+          if (state.frozen) return [];
           const id = state.messageIdBySeq.get(sourceSeq) ?? original?.id;
-          if (original && isPenroSummary(original) && state.core.historicalNode(original.source.replacementId)) {
+          if (original && isOwnedPenroSummary(original, sourceSeq, session, state) &&
+              state.core.historicalNode(original.source.replacementId)) {
             return [String(id), ...state.core.sources(original.source.replacementId).map((m) => m.id)];
           }
           return id === undefined ? [] : [String(id)];
         });
 
+        if (cutResults.size) {
+          const visible: Host[] = session.deriveMessages?.() ?? [];
+          for (const m of visible) if (m.role === 'tool') cutResults.delete(String(m.toolCallId));
+          for (const m of visible) if (m.role === 'assistant') {
+            for (const block of dshBlocks(m)) if (block.type === 'tool-call' && cutResults.has(String(block.id)))
+              state.abandonedCalls.add(String(block.id));
+          }
+        }
+
         const pending = state.pendingCommit;
         let reconciled = false;
-        if (pending) {
+        if (pending && !Object.hasOwn(state.core.receipts, pending.callId)) {
+          clearPending(state);
+        } else if (pending) {
           const index = buildSurfaceIndex(session, state);
-          if (pendingApplied(pending, index)) finishPublished(state, pending);
-          else if (alignPartialPublication(state, pending, index)) reconciled = true;
+          if (pendingApplied(pending, index, session, state)) finishPublished(state, pending, index);
+          else if (alignPartialPublication(state, pending, index, session)) reconciled = true;
           else {
+            recoverPendingExpectations(state, pending, index);
+            const shadowedSeqs = new Set(sourceSeqs);
             const shadowed = new Set([...prefixIds, ...sourceSeqs.map((sourceSeq) => state.messageIdBySeq.get(sourceSeq))]);
             const liveIds = new Set([...index.msgBySeq.values()].map((m) => String(m.id)));
             const touchesPending = pending.edits.some((edit) => {
               if (edit.insertAfter) return false;
-              if (sourceSeqs.includes(edit.startSeq) || sourceSeqs.includes(edit.endSeq)) return true;
-              if (edit.expectedMessageIds?.length) {
-                return edit.expectedMessageIds.some((id) => shadowed.has(id) || !liveIds.has(id));
-              }
-              return state.hydrated && (resolveCurrentSeq(state, edit.startSeq, index.posBySeq) === undefined ||
-                (edit.endSeq !== -1 && resolveCurrentSeq(state, edit.endSeq, index.posBySeq) === undefined));
+              if (shadowedSeqs.has(edit.startSeq) || shadowedSeqs.has(edit.endSeq)) return true;
+              if (!edit.expectedMessageIds?.length || edit.expectedFingerprints?.length !== edit.expectedMessageIds.length ||
+                  (edit.expectedSeqs && (edit.expectedSeqs.length !== edit.expectedMessageIds.length ||
+                    edit.expectedSeqs.some((s) => resolveCurrentSeq(state, s, index.posBySeq) === undefined)))) return true;
+              return edit.expectedMessageIds.some((id) => shadowed.has(id) || !liveIds.has(id));
             });
             const shadowedResult = sourceSeqs.some((sourceSeq) => {
               const source = safeRead(() => session.eventAt?.(sourceSeq));
               const original = source && extractMessageFromEvent(source);
               return original?.role === 'tool' && String(original.toolCallId) === pending.callId;
             });
-            if (touchesPending || shadowedResult) {
+            if (state.frozen || touchesPending || shadowedResult) {
               if (index.msgs.some((m) => callsTool(m, pending.callId)) &&
                   !index.msgs.some((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId))
                 state.abandonedCalls.add(pending.callId);
@@ -1346,11 +1666,14 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         }
         if (seq >= inheritedEventCutoff(session) && seq > state.lastHydratedCheckpointSeq &&
             !state.liveCountedCheckpoints.has(seq)) {
-          try {
-            state.core.nativeCompacted(prefixIds.length ? { key, summary: textBlocks(msg.content), prefixIds } : undefined);
-          } catch {
-            // Host boundaries can cut a previously observed tool block.
-            state.core.nativeCompacted();
+          if (!prefixIds.length) state.core.nativeCompacted();
+          else {
+            try {
+              state.core.nativeCompacted({ key, summary: textBlocks(msg.content), prefixIds });
+            } catch {
+              // Host boundaries can cut a previously observed tool block.
+              state.core.nativeCompacted();
+            }
           }
           if (state.hydrated) {
             state.lastHydratedCheckpointSeq = seq;
@@ -1361,7 +1684,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             state.unhydratedCheckpoints.add(seq);
           }
         }
-        syncSessionMessages(session, state);
+        if (!state.frozen) syncSessionMessages(session, state);
         state.noticeKind = '';
         if (!reconciled) state.lastAction = 'Native compaction';
         persistStateBestEffort(state);
@@ -1374,6 +1697,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       if (!session) return next();
       const state = stateFor(session, agent, payload?.modelSelection?.model);
       await ensureHydrated(state, session);
+      if (!isActiveState(state)) return next();
 
       const turn = state.lastTurn = Number.isSafeInteger(payload?.turn) ? payload.turn : undefined;
       const step = state.lastStep = Number.isSafeInteger(payload?.step) ? payload.step : undefined;
@@ -1393,7 +1717,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       }
 
       const decision = await next();
-      if (!decision || decision.kind !== 'enter') return decision;
+      if (!isActiveState(state) || !decision || decision.kind !== 'enter') return decision;
 
       const incoming: Host[] = Array.isArray(decision.messages) ? decision.messages : [];
       if (hasUserPrompt || incoming.some((m) => m?.role === 'user' && m?.source?.kind === 'user')) state.newTurn = true;
@@ -1506,13 +1830,14 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         if (!session) throw Error('penro_context requires an active DSH session');
         const state = stateFor(session, exec.agent);
         await ensureHydrated(state, session);
+        if (!isActiveState(state)) throw Error('penro_context session was disposed');
 
         // Flush any unapplied surface edit before computing the current map.
         const callId = String(exec.callId);
         flushPendingSurfaceCommit(session, state, {
           turn: state.lastTurn, step: state.lastStep, incomingCallId: callId,
         });
-        const before = syncSessionMessages(session, state);
+        const before = state.frozen ? state.core.view() : syncSessionMessages(session, state);
 
         if (actionName === 'find') {
           const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
@@ -1531,30 +1856,55 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         }
 
         // Preflight DSH surface spans & tool-pair closure BEFORE committing to Penro disk storage.
-        const spans = preflightRequestedChanges(input.changes, before, session, state, callId);
+        const { edits, retainedNodeIds } = preflightRequestedChanges(input.changes, before, session, state, callId);
+        let originSeq = Math.max(inheritedEventCutoff(session) - 1, state.maxSeenSeq);
+        for (const seq of session.surface?.nodes ?? []) originSeq = Math.max(originSeq, seq);
 
-        const { result, policyCommit } = hostInternals.get(state.core)!.stageReplace(input.changes, callId);
-        updateNodeCounts(state, result.messages);
+        const internal = hostInternals.get(state.core)!;
+        const { result, policyCommit, cleanup } = internal.prepareReplace(input.changes, callId, { retainedNodeIds });
         const afterById = new Map(result.messages.map((n) => [n.id, n]));
         const mappedEdits: PendingEdit[] = result.changes.map((edit, i) => {
           const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
-          return { ...spans[i], replacement: edit.replacement, summaryNode };
+          return { ...edits[i], replacement: edit.replacement, summaryNode };
         });
 
+        const prevAction = state.lastAction;
+        const prevNoticeKind = state.noticeKind;
         state.pendingCommit = {
           callId,
           edits: mappedEdits,
           receipt: result.receipt,
           txId: randomUUID(),
           commit: result.commit,
+          phase: 'prepared',
           replaceGeneration: session.surface?.replaceGeneration,
           contentGeneration: session.surface?.contentGeneration,
           originTurn: state.lastTurn,
           originStep: state.lastStep,
+          originSeq,
           policyCommit,
         };
         state.noticeKind = '';
         state.lastAction = result.receipt.replace(/\s+/g, ' ').slice(0, 48);
+        let persisted = false;
+        try {
+          writePersistedState(state.directory, buildPersistedPayload(state));
+          persisted = true;
+          internal.adoptPrepared(result.commit);
+        } catch (err) {
+          state.pendingCommit = undefined;
+          state.noticeKind = prevNoticeKind;
+          state.lastAction = prevAction;
+          cleanup();
+          if (persisted) {
+            persistStateBestEffort(state);
+            throw err;
+          }
+          const reason = err instanceof Error ? err.message : String(err);
+          throw Error(`Replacement not applied: failed to persist pending DSH surface state: ${reason}`, { cause: err });
+        }
+        state.pendingCommit.phase = 'adopted';
+        updateNodeCounts(state, state.core.view());
         persistStateBestEffort(state);
         return {
           status: 'replaced',
@@ -1588,6 +1938,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           if (!session) return { kind: 'error', text: 'No active session for /penro.' };
           const state = stateFor(session, agent);
           await ensureHydrated(state, session);
+          if (!isActiveState(state)) return { kind: 'error', text: 'Session was disposed.' };
           const cmd = String(invocation?.rawInput ?? '').trim();
           const [verb, value] = cmd.split(/\s+/);
 

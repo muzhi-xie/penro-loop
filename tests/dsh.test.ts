@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { session as tmpSession } from './session.ts';
 import { createDshPlugin, observeUsage, publicMessage } from '../integrations/dsh.ts';
 import type { PenroLoop } from '../src/spi.ts';
+import { estimateNodeTokens } from '../src/measure.ts';
+import { POLICY_PRIORS } from '../src/policy-estimators.ts';
 
 type AnyObj = Record<string, any>;
 
@@ -1671,4 +1674,776 @@ test('DSH unmapped compact-checkpoint cannot steal latest human request protecti
   await f.preStep();
   assert.ok(f.session.deriveMessages().some(m => m.id === human.data.id));
   assert.ok(f.session.deriveMessages().some(m => m.source?.replacementId));
+});
+
+for (const legacy of [false, true]) {
+  test('DSH child publishes its own colliding summary with ' + (legacy ? 'legacy' : 'tagged') + ' ancestry', async (t) => {
+    const f = rewriteFixture(t, false);
+    (f.session as AnyObj).inheritedEventCount = 1;
+    const parent = f.session.append('user/message', {
+      ...userMsg('Parent summary'),
+      source: { kind: 'penro-loop', replacementId: 'x000004', ...(legacy ? {} : { sessionId: 'parent' }) },
+    }, { surfaceOp: 'append' });
+    const evidence = f.appendAssistant([{ type: 'text', text: 'Child evidence' }]);
+    f.install();
+    await f.preStep();
+    const [inherited, child] = f.core.view();
+    await f.replace('pc_child', [{ start_id: child.id, text: 'Child summary' }]);
+    const pending = f.pending();
+    assert.equal(pending.edits[0].replacement, 'x000004');
+    assert.equal(pending.originSeq, pending.edits[1].startSeq);
+    f.restart();
+    await f.preStep();
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.session.batchAppends, 1);
+    const summaries = f.session.deriveMessages().filter((m) => m.source?.replacementId === 'x000004');
+    assert.equal(summaries.length, 2);
+    assert.equal(summaries[0].id, parent.data.id);
+    assert.equal(summaries[1].source.sessionId, f.session.id);
+    assert.equal(summaries[1].source.callId, pending.callId);
+    assert.equal(summaries[1].source.txId, pending.txId);
+    assert.deepEqual(f.core.view()[0], inherited);
+    assert.equal(f.core.view()[1].id, 'x000004');
+    assert.deepEqual(f.core.sources('x000004').map((m) => m.id), [evidence.data.message.id]);
+    checkpoint(f.session, parent.seq, parent.seq);
+    assert.ok(f.core.view().some((n) => n.id === 'x000004'));
+    assert.deepEqual(f.core.sources('x000004').map((m) => m.id), [evidence.data.message.id]);
+  });
+}
+
+test('DSH legacy publication requires the original span to be gone when origin is unknown', async (t) => {
+  const f = rewriteFixture(t);
+  f.session.append('user/message', {
+    ...userMsg('Earlier summary'), source: { kind: 'penro-loop', replacementId: 'x000004' },
+  }, { surfaceOp: 'append' });
+  f.appendAssistant([{ type: 'text', text: 'Live evidence' }]);
+  await f.preStep();
+  await f.replace('pc_old', [{ start_id: f.core.view()[1].id, text: 'New summary' }]);
+  const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
+  delete stored.pendingCommit.txId;
+  delete stored.pendingCommit.originSeq;
+  writeFileSync(f.stateFile(), JSON.stringify(stored));
+  f.restart();
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 1);
+  assert.ok(f.session.deriveMessages().some((m) => m.source?.callId === 'pc_old' && m.source.replacementId));
+});
+
+for (const mode of ['sequences', 'summary', 'deletion', 'unknown']) {
+  test('DSH legacy pending span protects a new interior human request via ' + mode, async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'A' }]);
+    const middle = f.appendAssistant([{ type: 'text', text: 'B' }]);
+    f.appendAssistant([{ type: 'text', text: 'C' }]);
+    await f.preStep();
+    const [a, , c] = f.core.view();
+    await f.replace('pc_legacy_span', [{
+      start_id: a.id, end_id: c.id, text: mode === 'deletion' || mode === 'unknown' ? null : 'Old evidence',
+    }]);
+    const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
+    const pending = stored.pendingCommit;
+    delete pending.txId;
+    delete pending.originSeq;
+    delete pending.commit;
+    for (const edit of pending.edits) {
+      delete edit.expectedMessageIds;
+      if (mode !== 'sequences') delete edit.expectedSeqs;
+    }
+    if (mode === 'unknown') pending.edits[0].expectedSeqs = [middle.seq, -1];
+    writeFileSync(f.stateFile(), JSON.stringify(stored));
+    const human = f.session.append('user/message', userMsg('New human request'), {
+      surfaceOp: { op: 'replace', startSeq: middle.seq, endSeq: middle.seq }, sourceEventSeqs: [middle.seq],
+    });
+    const surface = f.session.surface;
+    f.restart();
+    await f.preStep();
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.session.batchAppends, 0);
+    assert.deepEqual(f.session.surface, surface);
+    assert.ok(f.session.surface.nodes.includes(human.seq));
+    assert.ok(f.core.find(['New human request']).length);
+    assert.equal(f.core.receipts.pc_legacy_span, undefined);
+    assert.equal(f.core.status().local_compaction_count, 0);
+  });
+}
+
+test('DSH checkpoint reconciles an unprovable legacy span even when its endpoints survive', async (t) => {
+  const f = rewriteFixture(t);
+  const earlier = f.appendAssistant([{ type: 'text', text: 'Earlier' }]);
+  f.appendAssistant([{ type: 'text', text: 'Selected' }]);
+  await f.preStep();
+  await f.replace('pc_unknown', [{ start_id: f.core.view()[1].id, text: null }]);
+  const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
+  const edit = stored.pendingCommit.edits[0];
+  delete edit.expectedMessageIds;
+  edit.expectedSeqs = [-1];
+  writeFileSync(f.stateFile(), JSON.stringify(stored));
+  f.restart();
+  await f.status();
+  checkpoint(f.session, earlier.seq, earlier.seq);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.receipts.pc_unknown, undefined);
+  assert.ok(f.core.find(['Selected']).length);
+});
+
+test('DSH fails closed and restores the archive if the pending intent cannot be renamed', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Durable evidence' }]);
+  await f.preStep();
+  const [first] = f.core.view();
+  const path = f.stateFile();
+  const backup = path + '.previous';
+  renameSync(path, backup);
+  mkdirSync(path);
+  try {
+    await assert.rejects(f.replace('pc_write', [{ start_id: first.id, text: 'Unpublished' }]),
+      /Replacement not applied: failed to persist pending DSH surface state/);
+  } finally {
+    rmdirSync(path);
+    renameSync(backup, path);
+  }
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.receipts.pc_write, undefined);
+  assert.deepEqual(f.core.view()[0], first);
+  assert.ok(f.core.view().every((n) => n.text === undefined));
+  f.appendResult('pc_write', 'Failed');
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 0);
+  assert.ok(!f.session.deriveMessages().some((m) => m.source?.replacementId || m.source?.isReceipt));
+  f.restart();
+  await f.preStep();
+  assert.equal(f.core.receipts.pc_write, undefined);
+  assert.deepEqual(f.core.view()[0], first);
+  assert.equal(f.core.status().local_compaction_count, 0);
+});
+
+test('DSH offloaded images cannot mask same-ID edits to non-image content', async (t) => {
+  const f = rewriteFixture(t);
+  const message = userMsg('Before');
+  message.content.push({ type: 'image', data: 'image' });
+  const event = f.session.append('user/message', message, { surfaceOp: 'append' });
+  await f.preStep();
+  const [original] = f.core.view();
+  f.session.applyImageOffload(event.seq, [0]);
+  await f.preStep();
+  assert.equal(f.core.view()[0].id, original.id);
+  assert.equal(f.core.view()[0].messages?.[0].representationDowngrade, true);
+  message.content[0].text = 'After';
+  await f.preStep();
+  const [edited] = f.core.view();
+  assert.notEqual(edited.id, original.id);
+  assert.equal(edited.messages?.[0].representationDowngrade, undefined);
+  assert.deepEqual(f.core.sources(original.id), original.messages);
+  assert.ok(f.core.find(['After']).length);
+  const rewritten = f.session.deriveMessages()[0];
+  rewritten.content = [{ type: 'text', text: 'Revised again' }, rewritten.content[1]];
+  f.session.append('user/message', rewritten, {
+    surfaceOp: { op: 'replace', startSeq: event.seq, endSeq: event.seq }, sourceEventSeqs: [event.seq],
+  });
+  await f.preStep();
+  assert.notEqual(f.core.view()[0].id, edited.id);
+  assert.equal(f.core.view()[0].messages?.[0].representationDowngrade, undefined);
+});
+
+test('DSH verifies the pruned result content on subsequent syncs of the same sequence', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'tool-call', id: 'lookup', name: 'read', arguments: '{}' }]);
+  const result = f.appendResult('lookup', 'Original evidence');
+  await f.preStep();
+  const [original] = f.core.view();
+  const pruned = pruneResult(f.session, result.seq, 'Pruned');
+  await f.preStep();
+  assert.equal(f.core.view()[0].id, original.id);
+  pruned.data.message.content[0].text = 'Changed meaning';
+  await f.preStep();
+  const [edited] = f.core.view();
+  assert.notEqual(edited.id, original.id);
+  assert.equal(edited.messages?.[1].representationDowngrade, undefined);
+});
+
+for (const restart of [false, true]) {
+  test('DSH confirms the staged output size after busy retries' + (restart ? ' and restart' : ''), async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'Earlier work' }]);
+    await f.preStep();
+    f.core.recordUsage({ input: 5000, output: 600 });
+    const prior = f.core.status().ewma_compact_out;
+    await f.replace('pc_output', [{ start_id: f.core.view()[0].id, text: 'Short summary' }]);
+    assert.equal(f.pending().policyCommit.event.compactionOutputTokens, 600);
+    f.session.rejectBatchAt = 1;
+    f.session.batchError = Object.assign(Error('Busy'), { code: 'EBUSY' });
+    await f.preStep();
+    if (restart) {
+      f.restart();
+      await f.status();
+    }
+    f.core.recordUsage({ input: 9000, output: 4000 });
+    await f.preStep();
+    assert.equal(f.core.status().ewma_compact_out, prior);
+    f.session.rejectBatchAt = undefined;
+    await f.preStep();
+    const alpha = POLICY_PRIORS.EWMA_RATIO_ALPHA;
+    assert.equal(f.core.status().ewma_compact_out, alpha * 600 + (1 - alpha) * prior);
+    assert.equal(f.core.status().local_compaction_count, 1);
+  });
+}
+
+test('DSH disjoint deletions use linear message lookups in preflight and flush', async (t) => {
+  const samples: number[] = [];
+  for (const count of [50, 100, 200]) {
+    const f = rewriteFixture(t);
+    let lookups = 0;
+    for (let i = 0; i < count; i++) {
+      const event = f.appendAssistant([{ type: 'text', text: 'Evidence ' + i }]);
+      Object.defineProperty(event.data.message, 'role', {
+        enumerable: true,
+        get() {
+          lookups++;
+          return 'assistant';
+        },
+      });
+    }
+    await f.preStep();
+    const changes = f.core.view().map((node) => ({ start_id: node.id, text: null }));
+    assert.equal(changes.length, count);
+    lookups = 0;
+    await f.replace('pc_batch', changes);
+    await f.preStep();
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.session.batchAppends, 1);
+    assert.ok(lookups >= count);
+    samples.push(lookups);
+  }
+  // Each additional message incurs the same work, independent of span count.
+  assert.equal(samples[2] - samples[1], 2 * (samples[1] - samples[0]));
+});
+
+test('DSH unchanged busy retries skip full event snapshots', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Retry evidence' }]);
+  await f.preStep();
+  await f.replace('pc_busy', [{ start_id: f.core.view()[0].id, text: 'Condensed' }]);
+  const snapshot = f.session.snapshotEvents.bind(f.session);
+  let reads = 0;
+  f.session.snapshotEvents = () => {
+    reads++;
+    return snapshot();
+  };
+  f.session.rejectBatchAt = 1;
+  f.session.batchError = Object.assign(Error('Busy'), { code: 'EBUSY' });
+  for (let attempt = 0; attempt < 3; attempt++) await f.preStep();
+  assert.equal(f.session.batchAppends, 3);
+  assert.equal(reads, 0);
+  assert.equal(f.pending().callId, 'pc_busy');
+  f.session.rejectBatchAt = undefined;
+  await f.preStep();
+  assert.equal(f.pending(), undefined);
+  assert.equal(reads, 0);
+});
+
+test('DSH bootstrap prompt stays covered but only physically removed tokens earn savings', async (t) => {
+  const f = rewriteFixture(t);
+  const prompt = f.session.append('user/message', userMsg('Look here '.repeat(200)), { surfaceOp: 'append' });
+  f.session.append('user/message', {
+    ...userMsg('Instructions'), source: { kind: 'agent-instructions', form: 'instructions' },
+  }, { surfaceOp: 'append' });
+  f.appendAssistant([{ type: 'text', text: 'Evidence line\n'.repeat(500) }]);
+  f.session.append('user/message', userMsg('Continue'), { surfaceOp: 'append' });
+  await f.preStep();
+  const [retained, removed] = f.core.view();
+  await f.replace('pc_anchor', [{ start_id: retained.id, end_id: removed.id, text: 'Found evidence' }]);
+  const { event, savedTokens } = f.pending().policyCommit;
+  assert.equal(event.removedNodeCount, 1);
+  assert.equal(event.removedTokens, estimateNodeTokens(removed));
+  assert.equal(event.removedSummaryTokens, 0);
+  assert.equal(event.removedSummaryCount, 0);
+  assert.equal(event.pool, 'done');
+  assert.ok(savedTokens > 0);
+  assert.equal(savedTokens, estimateNodeTokens(removed) - event.newSummaryTokens[0]);
+  await f.preStep();
+  await f.preStep();
+  assert.ok(f.session.surface.nodes.includes(prompt.seq));
+  assert.ok(!f.core.view().some((n) => n.id === retained.id));
+  assert.equal(f.core.sources(f.core.view()[0].id)[0].id, prompt.data.id);
+  assert.equal(f.core.status().compactionSavedTokens, savedTokens);
+});
+
+test('DSH stale hydration cannot overwrite the next session freeze after disposal', async (t) => {
+  const f = rewriteFixture(t, false);
+  (f.session as AnyObj).snapshotEvents = undefined;
+  let finish!: (events: AnyObj[]) => void;
+  f.session.readEvents = () => new Promise<AnyObj[]>((resolve) => { finish = resolve; });
+  f.install();
+  const created = f.cordis.emit('agent/created', { agent: f.agent });
+  const old = f.core;
+  const staleCommand = f.cordis.commands.get('penro')!.handler({ agent: f.agent, rawInput: 'unfreeze' });
+  const staleStep = f.preStep();
+  const staleLookup = f.cordis.tools.get('penro_context')!.execute(
+    { action: 'find', queries: ['anything'] }, { agent: f.agent, callId: 'lookup' });
+  const rejection = assert.rejects(staleLookup, /disposed/);
+  await f.cordis.emit('agent/disposed', { agent: f.agent });
+  f.session.readEvents = async () => [];
+  const frozen = await f.cordis.commands.get('penro')!.handler({ agent: f.agent, rawInput: 'freeze' });
+  assert.equal(frozen.kind, 'success');
+  assert.notEqual(f.core, old);
+  const persisted = readFileSync(f.stateFile(), 'utf8');
+  assert.equal(JSON.parse(persisted).frozen, true);
+  finish([{ seq: 0, type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 10 } } }]);
+  await Promise.all([created, staleStep, rejection]);
+  assert.equal((await staleCommand).kind, 'error');
+  assert.equal(old.status().requests, 0);
+  assert.equal(readFileSync(f.stateFile(), 'utf8'), persisted);
+});
+
+test('DSH frozen native checkpoint counts once without syncing frozen prompts', async (t) => {
+  const f = rewriteFixture(t);
+  const work = f.appendAssistant([{ type: 'text', text: 'Prior evidence' }]);
+  await f.preStep();
+  const [original] = f.core.view();
+  await f.replace('pc_frozen', [{ start_id: original.id, text: 'Pending' }]);
+  const frozen = await f.cordis.commands.get('penro')!.handler({ agent: f.agent, rawInput: 'freeze' });
+  assert.equal(frozen.kind, 'success');
+  f.core.sync = () => assert.fail('Frozen session synced new prompts');
+  f.session.append('user/message', userMsg('Frozen prompt'), { surfaceOp: 'append' });
+  const native = checkpoint(f.session, work.seq, work.seq);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.receipts.pc_frozen, undefined);
+  assert.equal(f.core.status().native_compaction_count, 1);
+  assert.equal(f.core.replacementFor(native.data.id), undefined);
+  assert.equal(JSON.parse(readFileSync(f.stateFile(), 'utf8')).lastNativeCheckpointSeq, native.seq);
+  assert.doesNotMatch(readFileSync(join(f.core.archive, 'history.jsonl'), 'utf8'), /Frozen prompt/);
+  f.restart();
+  assert.equal((await f.status()).native_compaction_count, 1);
+});
+
+for (const collision of ['older untagged', 'other transaction']) {
+  test('DSH ignores a colliding summary from an ' + collision + ' publication', async (t) => {
+    const f = rewriteFixture(t);
+    const older = collision === 'older untagged';
+    const replacementId = older ? 'x000004' : 'x000003';
+    const unrelated = {
+      ...userMsg('Unrelated summary'),
+      source: { kind: 'penro-loop', replacementId, sessionId: f.session.id, ...(older ? {} : { txId: 'other' }) },
+    };
+    if (older) f.session.append('user/message', unrelated, { surfaceOp: 'append' });
+    f.appendAssistant([{ type: 'text', text: 'Current evidence' }]);
+    await f.preStep();
+    await f.replace('pc_current', [{ start_id: f.core.view().at(-1)!.id, text: 'Current summary' }]);
+    const pending = f.pending();
+    assert.equal(pending.edits[0].replacement, replacementId);
+    if (!older) f.session.append('user/message', unrelated, { surfaceOp: 'append' });
+    f.session.rejectBatchAt = 1;
+    f.session.batchError = Object.assign(Error('Busy'), { code: 'EBUSY' });
+    await f.preStep();
+    assert.equal(f.session.batchAppends, 1);
+    assert.equal(f.pending()?.txId, pending.txId);
+    assert.equal(f.core.status().local_compaction_count, 0);
+  });
+}
+
+for (const mode of ['legacy summary', 'legacy deletion', 'modern in place', 'legacy sequences only']) {
+  test('B1 pending semantic fingerprint rejects ' + mode, async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'A' }]);
+    const middle = f.appendAssistant([{ type: 'text', text: 'B' }]);
+    f.appendAssistant([{ type: 'text', text: 'C' }]);
+    await f.preStep();
+    const [a, , c] = f.core.view();
+    await f.replace('pc_edit', [{ start_id: a.id, end_id: c.id, text: mode === 'legacy deletion' ? null : 'Saved' }]);
+    const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
+    const pending = stored.pendingCommit;
+    assert.equal(pending.edits[0].expectedFingerprints[1], '[{"text":"B","type":"text"}]');
+    if (mode.startsWith('legacy')) {
+      delete pending.txId;
+      delete pending.phase;
+      for (const edit of pending.edits) {
+        delete edit.expectedMessageIds;
+        delete edit.expectedFingerprints;
+        if (mode !== 'legacy sequences only') delete edit.expectedSeqs;
+      }
+      writeFileSync(f.stateFile(), JSON.stringify(stored));
+    }
+    if (mode === 'legacy summary' || mode === 'legacy deletion') {
+      f.session.append('assistant/message', {
+        message: { ...middle.data.message, content: [{ type: 'text', text: 'B_corrected' }] },
+      }, { surfaceOp: { op: 'replace', startSeq: middle.seq, endSeq: middle.seq }, sourceEventSeqs: [middle.seq] });
+    } else middle.data.message.content[0].text = 'B_corrected';
+    if (mode.startsWith('legacy')) f.restart();
+    await f.preStep();
+    assert.equal(f.session.batchAppends, 0);
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.core.receipts.pc_edit, undefined);
+    assert.ok(f.core.find(['B_corrected']).length);
+    assert.equal(f.core.status().local_compaction_count, 0);
+  });
+}
+
+test('B1 pending offload cannot hide a text edit on the same image message', async (t) => {
+  const f = rewriteFixture(t);
+  const msg = userMsg('Before');
+  msg.content.push({ type: 'image', data: 'picture' });
+  const first = f.session.append('user/message', msg, { surfaceOp: 'append' });
+  f.session.append('user/message', userMsg('Continue'), { surfaceOp: 'append' });
+  await f.preStep();
+  await f.replace('pc_image_edit', [{ start_id: f.core.view()[0].id, text: 'Image' }]);
+  msg.content[0].text = 'After';
+  f.session.applyImageOffload(first.seq, [0]);
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 0);
+  assert.equal(f.core.receipts.pc_image_edit, undefined);
+  assert.ok(f.core.find(['After']).length);
+});
+
+for (const failure of ['intent', 'readable archive', 'adopted phase']) {
+  test('B2 durable intent precedes adoption on disk failure at ' + failure, async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'Earlier evidence' }]);
+    await f.preStep();
+    const first = f.core.view()[0];
+    const state = f.stateFile();
+    const readable = join(f.core.archive, 'history.txt');
+    const history = join(f.core.archive, 'history.jsonl');
+    const rename = fs.renameSync;
+    const append = fs.appendFileSync;
+    const full = () => Object.assign(Error('Disk full'), { code: 'ENOSPC' });
+    let failed = false;
+    let writesAfterFailure = 0;
+    try {
+      fs.renameSync = (from, to) => {
+        if (String(to) === state && (failure === 'intent' || failed ||
+            (failure === 'adopted phase' && JSON.parse(readFileSync(from, 'utf8')).pendingCommit?.phase === 'adopted'))) {
+          failed = true;
+          throw full();
+        }
+        rename(from, to);
+      };
+      fs.appendFileSync = (path, data, options) => {
+        if (String(path) === readable && failure === 'readable archive') {
+          assert.equal(f.pending()?.phase, 'prepared');
+          failed = true;
+          throw full();
+        }
+        if (failed && String(path) === history) {
+          writesAfterFailure++;
+          throw full();
+        }
+        append(path, data, options);
+      };
+      syncBuiltinESMExports();
+      const run = f.replace('pc_disk', [{ start_id: first.id, text: 'Prepared summary' }], false);
+      if (failure === 'adopted phase') await run;
+      else await assert.rejects(run, /Disk full/);
+    } finally {
+      fs.renameSync = rename;
+      fs.appendFileSync = append;
+      syncBuiltinESMExports();
+    }
+    assert.ok(failed);
+    assert.equal(writesAfterFailure, 0);
+    assert.equal(f.pending()?.phase, failure === 'intent' ? undefined : 'prepared');
+    const adopted = failure === 'adopted phase';
+    assert.equal(Object.hasOwn(f.core.receipts, 'pc_disk'), adopted);
+    assert.equal(f.core.history().length, adopted ? 1 : 0);
+    if (!adopted) assert.deepEqual(f.core.view()[0], first);
+    f.appendResult('pc_disk', 'Settled');
+    f.restart();
+    await f.preStep();
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.session.batchAppends, adopted ? 1 : 0);
+    assert.equal(Object.hasOwn(f.core.receipts, 'pc_disk'), adopted);
+    if (!adopted) assert.deepEqual(f.core.view()[0], first);
+  });
+}
+
+test('B3 failed clear after rejected batch cannot resurrect the transaction on restart', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Keep evidence' }]);
+  await f.preStep();
+  const first = f.core.view()[0];
+  await f.replace('pc_cancel', [{ start_id: first.id, text: 'Canceled' }]);
+  const path = f.stateFile();
+  const stale = readFileSync(path, 'utf8');
+  const rename = fs.renameSync;
+  f.session.rejectBatchAt = 1;
+  try {
+    fs.renameSync = (from, to) => {
+      if (String(to) === path) throw Object.assign(Error('Disk full'), { code: 'ENOSPC' });
+      rename(from, to);
+    };
+    syncBuiltinESMExports();
+    await f.preStep();
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(path, 'utf8'), stale);
+  assert.equal(f.core.receipts.pc_cancel, undefined);
+  f.session.rejectBatchAt = undefined;
+  f.restart();
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 1);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.receipts.pc_cancel, undefined);
+  assert.deepEqual(f.core.view()[0], first);
+  assert.equal(f.core.status().local_compaction_count, 0);
+});
+
+for (const tag of ['untagged', 'other']) {
+  test('B6 only the published transaction owns a summary after restart: ' + tag, async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'Current evidence' }]);
+    await f.preStep();
+    await f.replace('pc_owned', [{ start_id: f.core.view()[0].id, text: 'Child summary' }]);
+    const pending = f.pending();
+    const replacementId = pending.edits[0].replacement;
+    const source = { kind: 'penro-loop', replacementId, sessionId: f.session.id };
+    const rogue: AnyObj = { ...userMsg('Rogue'), source: { ...source, ...(tag === 'other' ? { txId: tag } : {}) } };
+    f.session.append('user/message', rogue, { surfaceOp: 'append' });
+    await f.preStep();
+    assert.equal(f.session.batchAppends, 1);
+    assert.equal(f.core.status().local_compaction_count, 1);
+    const published = f.session.deriveMessages().find((m) => m.source?.replacementId && m.source.txId === pending.txId);
+    assert.ok(published);
+    const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
+    assert.equal(stored.publishedSummaryTxByReplacement[replacementId], pending.txId);
+    assert.equal(stored.publishedSummaryMsgByReplacement[replacementId], published.id);
+    const duplicate: AnyObj = { ...userMsg('Duplicate'), source: published.source };
+    f.session.append('user/message', duplicate, { surfaceOp: 'append' });
+    f.restart();
+    await f.preStep();
+    const view = f.core.view();
+    assert.equal(view.filter((n) => n.id === replacementId).length, 1);
+    for (const msg of [rogue, duplicate]) {
+      const raw = view.flatMap((n) => n.messages ?? []).find((m) => m.id === msg.id);
+      assert.equal(raw?.role, 'hostNotice');
+      assert.equal(raw?.replacement, undefined);
+    }
+  });
+}
+
+test('B7 foreign summary in a fork preserves latest human protection', async (t) => {
+  const f = rewriteFixture(t, false);
+  f.session.append('user/message', userMsg('Human request'), { surfaceOp: 'append' });
+  f.session.append('user/message', {
+    ...userMsg('Inherited summary'), source: { kind: 'penro-loop', replacementId: 'x000012', sessionId: 'parent' },
+  }, { surfaceOp: 'append' });
+  (f.session as AnyObj).inheritedEventCount = 2;
+  f.install();
+  await f.preStep();
+  const [human, inherited] = f.core.view();
+  assert.equal(inherited.messages?.[0].role, 'hostNotice');
+  await assert.rejects(f.replace('pc_protect', [{ start_id: human.id, text: null }]), /Latest user request/);
+  assert.equal(f.session.batchAppends, 0);
+});
+
+test('M3 DSH serialized tool arguments and body key order preserve pending and archived identity', async (t) => {
+  const f = rewriteFixture(t);
+  const call = f.appendAssistant([
+    { type: 'text', text: 'Read' },
+    { type: 'tool-call', name: 'read', id: 'read', arguments: '{"path":"file","offset":2}' },
+  ]);
+  f.appendResult('read', 'Evidence');
+  await f.preStep();
+  const [pair] = f.core.view();
+  const message = call.data.message;
+  message.content = [
+    { text: 'Read', type: 'text' },
+    { type: 'tool-call', id: 'read', name: 'read', arguments: '{ "offset":2, "path":"file" }' },
+  ];
+  await f.preStep();
+  assert.deepEqual(f.core.view(), [pair]);
+  assert.equal(pair.messages?.[0].callContents?.read, 'read {"offset":2,"path":"file"}');
+  assert.equal(pair.messages?.[0].bodyContent, '[{"text":"Read","type":"text"}]');
+  await f.replace('pc_order', [{ start_id: pair.id, text: 'Read file' }]);
+  message.content[1].arguments = { path: 'file', offset: 2 };
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 1);
+  assert.deepEqual(f.core.sources(f.core.view()[0].id), pair.messages);
+});
+
+test('M4 edit and immediate offload compare with the last synced message', async (t) => {
+  const f = rewriteFixture(t);
+  const msg = userMsg('Before');
+  msg.content.push({ type: 'image', data: 'first' });
+  const first = f.session.append('user/message', msg, { surfaceOp: 'append' });
+  await f.preStep();
+  const [original] = f.core.view();
+  const revised = { ...msg, content: [
+    { type: 'text', text: 'After' }, { type: 'image', data: 'second' }, { type: 'image', data: 'third' },
+  ] };
+  const next = f.session.append('user/message', revised, {
+    surfaceOp: { op: 'replace', startSeq: first.seq, endSeq: first.seq }, sourceEventSeqs: [first.seq],
+  });
+  f.session.applyImageOffload(next.seq, [0]);
+  await f.preStep();
+  const [edited] = f.core.view();
+  assert.notEqual(edited.id, original.id);
+  assert.equal(edited.messages?.[0].representationDowngrade, undefined);
+  assert.ok(f.core.find(['After']).length);
+  f.session.applyImageOffload(next.seq, [1]);
+  await f.preStep();
+  assert.equal(f.core.view()[0].id, edited.id);
+  assert.equal(f.core.view()[0].messages?.[0].representationDowngrade, true);
+  assert.deepEqual(f.core.sources(original.id), original.messages);
+});
+
+test('M5 frozen checkpoint retires an orphaned business call before unfreeze', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'tool-call', id: 'read', name: 'read', arguments: '{}' }]);
+  const result = f.appendResult('read', 'Evidence');
+  await f.preStep();
+  const command = (rawInput: string) => f.cordis.commands.get('penro')!.handler({ agent: f.agent, rawInput });
+  assert.equal((await command('freeze')).kind, 'success');
+  checkpoint(f.session, result.seq, result.seq);
+  assert.ok(JSON.parse(readFileSync(f.stateFile(), 'utf8')).abandonedCalls.includes('read'));
+  f.restart();
+  assert.equal((await command('unfreeze')).kind, 'success');
+  f.appendAssistant([{ type: 'text', text: 'Later work' }]);
+  f.session.append('user/message', userMsg('Continue'), { surfaceOp: 'append' });
+  await f.preStep();
+  assert.ok(f.core.view().every((node) => node.complete));
+  const later = f.core.find(['Later work'])[0];
+  assert.ok(later);
+  await f.replace('pc_later', [{ start_id: later.id, text: 'Saved later work' }]);
+  await f.preStep();
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.status().local_compaction_count, 1);
+});
+
+for (const output of [undefined, 0]) {
+  test('M6 staged output uses the summary estimate after busy retry: ' + String(output), async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'Earlier evidence' }]);
+    await f.preStep();
+    if (output !== undefined) f.core.recordUsage({ input: 5000, output });
+    const prior = f.core.status().ewma_compact_out;
+    await f.replace('pc_estimate', [{ start_id: f.core.view()[0].id, text: 'Short summary' }]);
+    const event = f.pending().policyCommit.event;
+    assert.equal(event.compactionOutputTokens, 0);
+    f.session.rejectBatchAt = 1;
+    f.session.batchError = Object.assign(Error('Busy'), { code: 'EBUSY' });
+    await f.preStep();
+    assert.equal(f.pending().callId, 'pc_estimate');
+    f.core.recordUsage({ input: 9000, output: 4000 });
+    f.session.rejectBatchAt = undefined;
+    await f.preStep();
+    const alpha = POLICY_PRIORS.EWMA_RATIO_ALPHA;
+    const estimate = Math.max(POLICY_PRIORS.COMPACT_OUT_MIN, event.newSummaryTokens[0]);
+    assert.equal(f.core.status().ewma_compact_out, alpha * estimate + (1 - alpha) * prior);
+    assert.equal(f.core.status().local_compaction_count, 1);
+  });
+}
+
+test('M8 generation refresh fills a missed prune at seq 10 after indexing seq 11', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'tool-call', name: 'read', id: 'read', arguments: '{}' }]);
+  const result = f.appendResult('read', 'Original');
+  await f.preStep();
+  await f.replace('pc_gap', [{ start_id: f.core.view()[0].id, text: 'Read evidence' }]);
+  while (f.session.rawEventCount < 10) f.session.append('step/end', {});
+  const notify = (f.session as AnyObj).onAppend;
+  (f.session as AnyObj).onAppend = (session: FakeDshSession, event: AnyObj) => {
+    if (event.seq !== 10) notify(session, event);
+  };
+  const pruned = pruneResult(f.session, result.seq, 'Shortened');
+  assert.equal(pruned.seq, 11);
+  assert.equal(f.session.eventAt(10).type, 'compaction/prune');
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 1);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.status().local_compaction_count, 1);
+  assert.ok(!f.session.surface.nodes.includes(pruned.seq));
+});
+
+for (const text of [null, 'Summary']) {
+  test('M9 protected anchor preserves a singleton bootstrap prompt for ' + (text ?? 'deletion'), async (t) => {
+    const f = rewriteFixture(t);
+    const prompt = f.session.append('user/message', userMsg('a'.repeat(2000)), { surfaceOp: 'append' });
+    const anchor = f.session.append('user/message', {
+      ...userMsg('Instructions'), source: { kind: 'agent-instructions', form: 'instructions' },
+    }, { surfaceOp: 'append' });
+    f.session.append('user/message', userMsg('Continue'), { surfaceOp: 'append' });
+    await f.preStep();
+    const first = f.core.view()[0];
+    await f.replace('pc_boot', [{ start_id: first.id, text }]);
+    const { event, savedTokens } = f.pending().policyCommit;
+    assert.equal(event.pool, 'done');
+    assert.equal(event.removedNodeCount, 0);
+    assert.equal(event.removedTokens, 0);
+    assert.equal(savedTokens, 0);
+    await f.preStep();
+    assert.equal(f.pending(), undefined);
+    assert.deepEqual(f.session.surface.nodes.slice(0, 2), [prompt.seq, anchor.seq]);
+    assert.equal(f.core.status().compactionSavedTokens, 0);
+    assert.equal(f.core.status().local_compaction_count, 1);
+    assert.ok(!f.core.view().some((node) => node.id === first.id));
+    if (text) assert.ok(f.core.view().some((node) => node.text?.includes(text)));
+  });
+}
+
+for (const mode of ['throws', 'returns', 'deletion']) {
+  test('M10 receipt alone cannot confirm partial publication when host ' + mode, async (t) => {
+    const f = rewriteFixture(t);
+    f.appendAssistant([{ type: 'text', text: 'Unpublished evidence' }]);
+    f.appendAssistant([{ type: 'text', text: 'Other work' }]);
+    await f.preStep();
+    const first = f.core.view()[0];
+    const before = await f.learning();
+    await f.replace('pc_receipt', [{ start_id: first.id, text: mode === 'deletion' ? null : 'Missing summary' }]);
+    const append = f.session.append.bind(f.session);
+    (f.session as AnyObj).append = (ops: [string, AnyObj, AnyObj][]) => {
+      const landed = append(ops.filter(([, msg]) => msg.source?.isReceipt));
+      if (mode === 'throws') throw Error('Only receipt landed');
+      return landed;
+    };
+    await f.preStep();
+    assert.ok(f.session.deriveMessages().some((msg) => msg.source?.isReceipt));
+    assert.ok(!f.session.deriveMessages().some((msg) => msg.source?.replacementId));
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.core.receipts.pc_receipt, undefined);
+    assert.deepEqual(f.core.view()[0], first);
+    assert.deepEqual(await f.learning(), before);
+  });
+}
+
+test('B1 sequence-only deletion fails closed without archived expectations', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Keep this' }]);
+  await f.preStep();
+  const first = f.core.view()[0];
+  await f.replace('pc_no_source', [{ start_id: first.id, text: null }]);
+  const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
+  delete stored.pendingCommit.edits[0].expectedFingerprints;
+  delete stored.pendingCommit.edits[0].expectedMessageIds;
+  writeFileSync(f.stateFile(), JSON.stringify(stored));
+  f.restart();
+  await f.status();
+  f.core['runtime'].storage.versionEditSources = () => undefined;
+  const count = f.session.rawEventCount;
+  await f.preStep();
+  assert.equal(f.session.rawEventCount, count);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.receipts.pc_no_source, undefined);
+  assert.deepEqual(f.core.view()[0], first);
+});
+
+test('M10 restart with a receipt appended beside a live call never republishes', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Keep original' }]);
+  await f.preStep();
+  const first = f.core.view()[0];
+  await f.replace('pc_stray', [{ start_id: first.id, text: 'Missing summary' }]);
+  const pending = f.pending();
+  f.session.append('user/message', {
+    ...userMsg(pending.receipt),
+    source: { kind: 'penro-loop', form: 'notice', isReceipt: true, txId: pending.txId, callId: pending.callId },
+  }, { surfaceOp: 'append' });
+  const count = f.session.rawEventCount;
+  f.restart();
+  await f.preStep();
+  assert.equal(f.session.rawEventCount, count);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.receipts.pc_stray, undefined);
+  assert.equal(f.core.status().local_compaction_count, 0);
+  assert.deepEqual(f.core.view()[0], first);
 });
