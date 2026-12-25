@@ -2,7 +2,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { defaults, footer, loadPreferences, settings, starline } from './pi-settings.ts';
+import { defaults, loadPreferences, settings, starline } from './pi-settings.ts';
+import {
+  nativeCompaction,
+  noticeKind,
+  offloadAction,
+  refresh,
+  replacementAction,
+  runCommand,
+  type PiDisplay,
+} from './pi-ui.ts';
+import { findResult, previewResult, replacementResult, toolOutput, toolText } from './pi-tools.ts';
 import {
   PenroLoop,
   renderMessages,
@@ -13,7 +23,6 @@ import {
   type MessageContent,
 } from '../src/spi.ts';
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
-import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
@@ -200,9 +209,6 @@ function observe(core: PenroLoop, m: Host) {
   core.recordUsage({ input, cached, output: u.output ?? u.output_tokens ?? 0, cost: u.cost?.total });
   return { cached };
 }
-function tokens(n: number) {
-  return n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + 'K';
-}
 const DEFAULT_PI_RESERVE_TOKENS = 16384;
 
 function readJsonObject(path: string): Record<string, any> | undefined {
@@ -287,52 +293,16 @@ export function createPiExtension(options: PiOptions = {}) {
     const fallback = randomUUID();
     const agentDir = resolvePiAgentDir(options.agentDir);
     const file = join(agentDir, 'penro-loop.json');
-    let prefs = defaults;
-    try { prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
+    const display: PiDisplay = {
+      status: core => core.status(),
+      prefs: defaults, panel: false, noticeKind: '', action: '',
+    };
+    try { display.prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
     let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
     let active: PenroLoop | undefined,
       identity = '',
       newTurn = false,
       lastAssistant: string | undefined;
-    let panel = false;
-    let noticeKind: '' | 'notice' | 'urgent' = '';
-    let action = '';
-    function refresh(ctx: Host, core: PenroLoop, window = ctx.model?.contextWindow ?? 128000) {
-      const ui = ctx.ui;
-      if (!ui?.setStatus && !(panel && ui?.setWidget)) return;
-      const stats = core.status();
-      const title = `Penro[${core.preset}]`;
-      const input = `${tokens(stats.input ?? 0)}/${tokens(window)}`;
-      const peak = stats.peakInput !== undefined ? `(peak ${tokens(stats.peakInput)})` : '';
-      const cachePct = stats.cacheHitRate !== undefined ? `cache ${Math.round(stats.cacheHitRate * 100)}%` : '';
-      const offload = stats.bash_ingress_offload_count
-        ? `offload ${stats.bash_ingress_offload_count} (-${tokens(stats.bash_ingress_saved_tokens)})`
-        : 'offload 0';
-      const nativeLabel = stats.native_compaction_count > 0
-        ? `⚠ native ${stats.native_compaction_count}`
-        : 'native 0';
-      const tau = stats.policy_tau.toFixed(1);
-      const ready = stats.input === undefined && !stats.compaction_count && !stats.bash_ingress_offload_count;
-      ui.setStatus?.('penro-loop', footer(prefs, {
-        preset: '[' + core.preset + ']', input, peak, saved: 'saved ' + tokens(stats.savedTokens),
-        cache: cachePct, compact: 'compact ' + stats.local_compaction_count,
-        native: nativeLabel, offload: 'offload ' + stats.bash_ingress_offload_count,
-      }, ready, noticeKind));
-      if (!panel || !ui.setWidget) return;
-      const nodes = core.view();
-      const summaries = nodes.filter((node) => node.text !== undefined).length;
-      const logical =
-        stats.logicalInput !== undefined
-          ? ` · logical ~${tokens(stats.logicalInput)} (saved ${tokens(stats.savedTokens)})`
-          : ` · saved ${tokens(stats.savedTokens)}`;
-      const peakPart = stats.peakInput !== undefined ? ` · peak ${tokens(stats.peakInput)}` : '';
-      ui.setWidget('penro-loop', [
-        `${title} · active ${input}${peakPart}${logical}${cachePct ? ' · ' + cachePct : ''}`,
-        `compact ${stats.local_compaction_count} (append ${stats.append_count} · fold ${stats.fold_count} · del ${stats.delete_count}) · ${nativeLabel} · summaries ${summaries} · nodes ${nodes.length} · ${offload}`,
-        `τ=${tau} · offload_q=${stats.offload_q} · miss=${stats.archive_miss_count} · reread=${stats.offload_reread_count} · reqs ${stats.requests}` +
-          (action ? ' · ' + action : ''),
-      ]);
-    }
     function modelSettingsFor(ctx: Host, model = ctx.model) {
       const window = model?.contextWindow ?? 128000;
       const agentDir = resolvePiAgentDir(options.agentDir);
@@ -379,8 +349,8 @@ export function createPiExtension(options: PiOptions = {}) {
         }
         active = new PiSession({ ...options, session, directory, workspace, ...settings });
         identity = directory;
-        noticeKind = '';
-        action = '';
+        display.noticeKind = '';
+        display.action = '';
         lastAssistant = undefined;
         newTurn = false;
         options.onCore?.(active);
@@ -401,7 +371,7 @@ export function createPiExtension(options: PiOptions = {}) {
     };
     on('session_start', (event, ctx) => {
       const core = coreFor(ctx, event);
-      refresh(ctx, core);
+      refresh(ctx, core, display);
       disposeStarline();
       try {
         unregister = starline(ctx)?.register?.('penro-loop', (payload: Host) => {
@@ -419,12 +389,12 @@ export function createPiExtension(options: PiOptions = {}) {
       if (active) {
         const selected = event.model ?? ctx.model;
         if (selected) active.updateModel(modelSettingsFor(ctx, selected).settings);
-        refresh(ctx, active, selected?.contextWindow);
+        refresh(ctx, active, display, selected?.contextWindow);
       }
     });
     on('session_shutdown', (_, ctx) => {
       disposeStarline();
-      panel = false;
+      display.panel = false;
       ctx.ui?.setStatus?.('penro-loop', undefined);
       ctx.ui?.setWidget?.('penro-loop', undefined);
     });
@@ -444,9 +414,9 @@ export function createPiExtension(options: PiOptions = {}) {
       const messages = exchange(event.messages, core, ctx);
       const transient = core.buildTransientNotice(newTurn);
       newTurn = false;
-      noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
+      display.noticeKind = noticeKind(transient);
       if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
-      refresh(ctx, core);
+      refresh(ctx, core, display);
       return { messages };
     });
     on('message_end', (e, ctx) => {
@@ -455,36 +425,25 @@ export function createPiExtension(options: PiOptions = {}) {
         observe(core, e.message);
         lastAssistant = messageKey(e.message);
       }
-      refresh(ctx, core);
+      refresh(ctx, core, display);
     });
     on('turn_end', (e, ctx) => {
       const core = coreFor(ctx);
       if (e.message && messageKey(e.message) !== lastAssistant) observe(core, e.message);
       lastAssistant = undefined;
-      noticeKind = '';
-      refresh(ctx, core);
+      display.noticeKind = '';
+      refresh(ctx, core, display);
     });
     on('tool_result', (e, ctx) => {
       const parts = blocks(e),
-        text = parts
-          .filter((b) => b.type === 'text')
-          .map((b) => b.text)
-          .join('\n');
+        text = toolText(parts);
       if (!text) return;
       const core = coreFor(ctx);
-      const saved = core.maybeOffloadToolOutput({
-        toolName: e.toolName,
-        path: e.input?.path,
-        command: e.input?.command,
-        isError: e.isError,
-        text,
-      });
+      const saved = core.maybeOffloadToolOutput(toolOutput(e, text));
       if (!saved) return;
-      action = `Offloaded ${tokens(saved.savedTokens)} tokens`;
-      refresh(ctx, core);
-      return {
-        content: [{ type: 'text', text: saved.preview }, ...parts.filter((b) => b.type !== 'text')],
-      };
+      display.action = offloadAction(saved.savedTokens);
+      refresh(ctx, core, display);
+      return previewResult(parts, saved.preview);
     });
     on('session_before_compact', (e, ctx) => {
       pendingPrefix = undefined;
@@ -521,26 +480,21 @@ export function createPiExtension(options: PiOptions = {}) {
       );
       const messages = projection(ctx);
       if (messages) exchange(messages, core, ctx);
-      noticeKind = '';
-      action = 'Native compaction';
-      ctx.ui?.notify?.(
-        `Penro Loop: host native compaction ran (#${core.status().native_compaction_count}); worth checking /penro status.`,
-        'info',
-      );
-      refresh(ctx, core);
+      nativeCompaction(ctx, core, display);
+      refresh(ctx, core, display);
     });
     on('agent_settled', (_, ctx) => {
       const messages = projection(ctx);
       const core = coreFor(ctx);
       if (messages) exchange(messages, core, ctx);
-      noticeKind = '';
-      refresh(ctx, core);
+      display.noticeKind = '';
+      refresh(ctx, core, display);
     });
     async function openSettings(ctx: Host, core: PenroLoop, anchor?: unknown) {
       try {
         const warning = await settings(ctx, file, core, next => {
-          prefs = next;
-          refresh(ctx, core);
+          display.prefs = next;
+          refresh(ctx, core, display);
         }, anchor);
         if (warning) ctx.ui?.notify?.(warning, 'warning');
         return warning;
@@ -553,23 +507,10 @@ export function createPiExtension(options: PiOptions = {}) {
       handler: async (args: string, ctx: Host) => {
         const cmd = args.trim();
         const core = coreFor(ctx);
-        let message = 'Usage: /penro status | /penro settings | /penro panel on|off | /penro preset latest|paper-v1|experimental';
-        const value = cmd.split(/\s+/)[1];
-        if (!cmd || cmd === 'status') message = 'Penro Loop ' + JSON.stringify(core.status());
-        else if (cmd === 'settings') return openSettings(ctx, core);
-        else if (/^(panel|widget)\s+(on|off)$/.test(cmd)) {
-          panel = value === 'on';
-          if (!panel) ctx.ui?.setWidget?.('penro-loop', undefined);
-          refresh(ctx, core);
-          message = 'Penro Loop panel ' + value;
-        } else if (/^preset\s+\S+$/.test(cmd) &&
-          (value === 'latest' || value === 'paper-v1' || value === 'vnext' || value === 'experimental')) {
-          core.setPreset(value);
-          refresh(ctx, core);
-          message = 'Penro Loop preset ' + core.preset + ' active';
-        }
-        ctx.ui?.notify?.(message, 'info');
-        return message;
+        if (cmd === 'settings') return openSettings(ctx, core);
+        return runCommand(cmd, ctx, core, display,
+          'Usage: /penro status | /penro settings | /penro panel on|off | /penro preset latest|paper-v1|experimental',
+        );
       },
     });
     pi.registerTool({
@@ -583,23 +524,12 @@ export function createPiExtension(options: PiOptions = {}) {
         const core = coreFor(ctx),
           messages = projection(ctx);
         if (messages) exchange(messages, core, ctx);
-        if (actionName === 'find') {
-          const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
-          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
-          return {
-            content: [{ type: 'text', text }],
-            details: { status: 'context_lookup', self_id: self?.id },
-          };
-        }
+        if (actionName === 'find') return findResult(core, callId, args.queries);
         const result = core.replace(args.changes, callId);
-        noticeKind = '';
-        const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
-        action = isCorrection ? 'Correction' : result.receipt.replace(/\s+/g, ' ').slice(0, 40);
-        refresh(ctx, core);
-        return {
-          content: [{ type: 'text', text: result.receipt }],
-          details: { status: 'replaced', commit: result.commit },
-        };
+        display.noticeKind = '';
+        display.action = replacementAction(core.preset, args.changes, result.receipt);
+        refresh(ctx, core, display);
+        return replacementResult(result);
       },
     });
   };

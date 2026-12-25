@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
@@ -92,7 +94,6 @@ test('clicking the Starline pill opens settings and unregisters on shutdown', as
 });
 
 test('throwing Starline hooks and corrupt settings never break Pi session startup, shutdown, or recovery', async t => {
-  const { readFileSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const o = session(t), hooks: Record<string, Function> = {};
   const statuses: (string | undefined)[] = [];
@@ -219,6 +220,9 @@ for (const modern of [true, false])
     messages.push(message);
     if (modern) fire('message_end', { message });
     const response = await tool.execute('call', args, null, null, ctx);
+    const commit = core.history().at(-1);
+    assert.ok(commit);
+    assert.deepEqual(response.details, { status: 'replaced', commit });
     messages.push({ role: 'toolResult', toolCallId: 'call', content: response.content });
     fire('turn_end', { message });
     assert.equal(core.status().requests, 1);
@@ -239,13 +243,20 @@ for (const modern of [true, false])
       ),
       false,
     );
-    const image = { type: 'image', data: 'abc' };
+    const image = Object.freeze({ type: 'image', data: 'abc' });
+    const first = 'test'.repeat(10000), last = '  trailing output\n';
+    assert.equal(fire('tool_result', { toolName: 'bash', content: [image] }), undefined);
     const output = fire('tool_result', {
       toolName: 'bash',
-      content: [{ type: 'text', text: 'test'.repeat(10000) }, image],
+      content: [{ type: 'text', text: first }, image, { type: 'text', text: last }],
     });
+    assert.equal(output.content.length, 2);
+    assert.equal(output.content[0].type, 'text');
     assert.equal(output.content[1], image);
     assert.match(output.content[0].text, /tool-out/);
+    const saved = /saved at (.+?) —/.exec(output.content[0].text);
+    assert.ok(saved);
+    assert.equal(readFileSync(resolve(o.workspace, saved[1]), 'utf8'), first + '\n' + last);
     fire('session_compact');
     fire('agent_settled');
     assert.equal(core.status().native_compaction_count, 1);
@@ -268,6 +279,24 @@ for (const modern of [true, false])
     assert.match(await command.handler('preset latest', ctx), /latest active/);
     assert.equal(tool.parameters, registered);
     assert.equal(core.status().requests, 1);
+
+    async function find(callId: string, query: string) {
+      const args = { action: 'find', queries: [query] };
+      messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: callId, name: tool.name, arguments: args }] });
+      const result = await tool.execute(callId, args, null, null, ctx);
+      const self = core.view().find(n => n.messages?.some(m => m.calls?.includes(callId)));
+      assert.ok(self);
+      assert.deepEqual(result.details, { status: 'context_lookup', self_id: self.id });
+      const [header, ...lines] = result.content[0].text.split('\n');
+      assert.equal(header, `self_id: ${self.id}`);
+      messages.push({ role: 'toolResult', toolCallId: callId, content: result.content });
+      return lines;
+    }
+    const [hit] = core.find(['summary']);
+    const [line] = await find('lookup', 'summary');
+    assert.ok(line.startsWith(hit.id + ' | '));
+    assert.match(line, /summary/);
+    assert.deepEqual(await find('miss', 'absent phrase'), ['No matching current groups.']);
     fire('session_shutdown');
   });
 test('Pi footer and optional panel follow the session without recording usage twice', async (t) => {
