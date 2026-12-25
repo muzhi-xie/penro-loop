@@ -3,15 +3,16 @@ import { existsSync, openSync, closeSync, readFileSync, readSync } from 'node:fs
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { defaults, loadPreferences, settings, starline } from './pi-settings.ts';
-import { refresh, runCommand, tokens, type PiDisplay } from './pi-ui.ts';
 import {
-  findResult,
-  previewResult,
+  nativeCompaction,
+  noticeKind,
+  offloadAction,
+  refresh,
   replacementAction,
-  replacementResult,
-  toolOutput,
-  toolText,
-} from './pi-tools.ts';
+  runCommand,
+  type PiDisplay,
+} from './pi-ui.ts';
+import { findResult, previewResult, replacementResult, toolOutput, toolText } from './pi-tools.ts';
 import {
   PenroLoop,
   renderMessages,
@@ -292,7 +293,10 @@ export function createPiExtension(options: PiOptions = {}) {
     const fallback = randomUUID();
     const agentDir = resolvePiAgentDir(options.agentDir);
     const file = join(agentDir, 'penro-loop.json');
-    const display: PiDisplay = { prefs: defaults, panel: false, noticeKind: '', action: '' };
+    const display: PiDisplay = {
+      status: core => core.status(),
+      prefs: defaults, panel: false, noticeKind: '', action: '',
+    };
     try { display.prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
     let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
     let active: PenroLoop | undefined,
@@ -410,7 +414,7 @@ export function createPiExtension(options: PiOptions = {}) {
       const messages = exchange(event.messages, core, ctx);
       const transient = core.buildTransientNotice(newTurn);
       newTurn = false;
-      display.noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
+      display.noticeKind = noticeKind(transient);
       if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
       refresh(ctx, core, display);
       return { messages };
@@ -437,7 +441,7 @@ export function createPiExtension(options: PiOptions = {}) {
       const core = coreFor(ctx);
       const saved = core.maybeOffloadToolOutput(toolOutput(e, text));
       if (!saved) return;
-      display.action = `Offloaded ${tokens(saved.savedTokens)} tokens`;
+      display.action = offloadAction(saved.savedTokens);
       refresh(ctx, core, display);
       return previewResult(parts, saved.preview);
     });
@@ -476,12 +480,7 @@ export function createPiExtension(options: PiOptions = {}) {
       );
       const messages = projection(ctx);
       if (messages) exchange(messages, core, ctx);
-      display.noticeKind = '';
-      display.action = 'Native compaction';
-      ctx.ui?.notify?.(
-        `Penro Loop: host native compaction ran (#${core.status().native_compaction_count}); worth checking /penro status.`,
-        'info',
-      );
+      nativeCompaction(ctx, core, display);
       refresh(ctx, core, display);
     });
     on('agent_settled', (_, ctx) => {
@@ -528,7 +527,7 @@ export function createPiExtension(options: PiOptions = {}) {
         if (actionName === 'find') return findResult(core, callId, args.queries);
         const result = core.replace(args.changes, callId);
         display.noticeKind = '';
-        display.action = replacementAction(core, args.changes, result.receipt);
+        display.action = replacementAction(core.preset, args.changes, result.receipt);
         refresh(ctx, core, display);
         return replacementResult(result);
       },
