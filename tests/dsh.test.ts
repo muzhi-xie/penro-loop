@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 import { session as tmpSession } from './session.ts';
 import { createDshPlugin, observeUsage, publicMessage } from '../integrations/dsh.ts';
+import { messageSemanticFingerprint } from '../src/runtime.ts';
 import type { PenroLoop } from '../src/spi.ts';
 import { estimateNodeTokens } from '../src/measure.ts';
 import { POLICY_PRIORS } from '../src/policy-estimators.ts';
@@ -1869,7 +1870,8 @@ for (const restart of [false, true]) {
     f.core.recordUsage({ input: 5000, output: 600 });
     const prior = f.core.status().ewma_compact_out;
     await f.replace('pc_output', [{ start_id: f.core.view()[0].id, text: 'Short summary' }]);
-    assert.equal(f.pending().policyCommit.event.compactionOutputTokens, 600);
+    assert.equal(f.pending().policyCommit.observedOutput, 600);
+    assert.equal(f.pending().policyCommit.event.compactionOutputTokens, undefined);
     f.session.rejectBatchAt = 1;
     f.session.batchError = Object.assign(Error('Busy'), { code: 'EBUSY' });
     await f.preStep();
@@ -1885,6 +1887,7 @@ for (const restart of [false, true]) {
     const alpha = POLICY_PRIORS.EWMA_RATIO_ALPHA;
     assert.equal(f.core.status().ewma_compact_out, alpha * 600 + (1 - alpha) * prior);
     assert.equal(f.core.status().local_compaction_count, 1);
+    assert.equal(f.core['engine'].observedOutputTokens(), 4000);
   });
 }
 
@@ -2052,7 +2055,10 @@ for (const mode of ['legacy summary', 'legacy deletion', 'modern in place', 'leg
     await f.replace('pc_edit', [{ start_id: a.id, end_id: c.id, text: mode === 'legacy deletion' ? null : 'Saved' }]);
     const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
     const pending = stored.pendingCommit;
-    assert.equal(pending.edits[0].expectedFingerprints[1], '[{"text":"B","type":"text"}]');
+    assert.equal(
+      pending.edits[0].expectedFingerprints[1],
+      messageSemanticFingerprint(publicMessage(middle.data.message, f.core)),
+    );
     if (mode.startsWith('legacy')) {
       delete pending.txId;
       delete pending.phase;
@@ -2319,7 +2325,8 @@ for (const output of [undefined, 0]) {
     const prior = f.core.status().ewma_compact_out;
     await f.replace('pc_estimate', [{ start_id: f.core.view()[0].id, text: 'Short summary' }]);
     const event = f.pending().policyCommit.event;
-    assert.equal(event.compactionOutputTokens, 0);
+    assert.equal(f.pending().policyCommit.observedOutput, null);
+    assert.equal(event.compactionOutputTokens, undefined);
     f.session.rejectBatchAt = 1;
     f.session.batchError = Object.assign(Error('Busy'), { code: 'EBUSY' });
     await f.preStep();
@@ -2447,3 +2454,285 @@ test('M10 restart with a receipt appended beside a live call never republishes',
   assert.equal(f.core.status().local_compaction_count, 0);
   assert.deepEqual(f.core.view()[0], first);
 });
+
+test('S1 DSH native checkpoint over a shadowed local summary scales linearly', async (t) => {
+  const samples: number[] = [];
+  for (const count of [50, 100, 200]) {
+    const f = rewriteFixture(t);
+    for (let i = 0; i < count; i++) f.appendAssistant([{ type: 'text', text: `Evidence ${i}` }]);
+    await f.preStep();
+    const before = f.core.view();
+    await f.replace('pc_sum', [{ start_id: before[0].id, end_id: before.at(-1)!.id, text: 'Large local summary' }]);
+    await f.preStep();
+    const summarySeq = f.session.surface.nodes.find((seq) => f.session.eventAt(seq)?.data?.source?.replacementId)!;
+    const values = Object.values;
+    let scanned = 0;
+    try {
+      Object.values = function (obj: object) {
+        const list = values(obj);
+        scanned += list.length;
+        return list;
+      } as typeof Object.values;
+      checkpoint(f.session, summarySeq, summarySeq);
+    } finally {
+      Object.values = values;
+    }
+    assert.equal(f.core.status().native_compaction_count, 1);
+    samples.push(scanned);
+  }
+  assert.ok(samples[2] - samples[1] <= 2.5 * (samples[1] - samples[0]) + 50);
+});
+
+test('S2 DSH preflight rejects overlapping invalid ranges in linear work', async (t) => {
+  const samples: number[] = [];
+  for (const count of [50, 100, 200]) {
+    const f = rewriteFixture(t);
+    let lookups = 0;
+    for (let i = 0; i < count; i++) {
+      const event = f.appendAssistant([{ type: 'text', text: `Item ${i}` }]);
+      Object.defineProperty(event.data.message, 'role', {
+        enumerable: true,
+        get() {
+          lookups++;
+          return 'assistant';
+        },
+      });
+    }
+    await f.preStep();
+    const view = f.core.view();
+    const callId = 'pc_overlap';
+    f.appendAssistant([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: '{}' }]);
+    const changes = Array.from({ length: count }, () => ({
+      start_id: view[0].id, end_id: view.at(-1)!.id, text: 'Overlapping',
+    }));
+    lookups = 0;
+    await assert.rejects(
+      f.cordis.tools.get('penro_context')!.execute({ action: 'replace', changes }, { callId, agent: f.agent }),
+      /earlier change|overlapping/i,
+    );
+    samples.push(lookups);
+  }
+  assert.equal(samples[2] - samples[1], 2 * (samples[1] - samples[0]));
+});
+
+for (const mutation of ['role flip', 'legacy role flip', 'isError flip', 'pruned isError flip', 'toolCallId flip']) {
+  test('B1 DSH pending semantic fingerprint rejects ' + mutation, async (t) => {
+    const f = rewriteFixture(t);
+    let targetSeq: number;
+    if (mutation.includes('role flip')) {
+      const ev = f.appendAssistant([{ type: 'text', text: 'Same text' }]);
+      targetSeq = ev.seq;
+    } else {
+      f.appendAssistant([{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }]);
+      const res = f.appendResult('c1', 'Tool output');
+      targetSeq = res.seq;
+    }
+    await f.preStep();
+    const first = f.core.view()[0];
+    await f.replace('pc_b1', [{ start_id: first.id, text: 'Stale summary' }]);
+    if (mutation === 'legacy role flip') {
+      const stored = JSON.parse(readFileSync(f.stateFile(), 'utf8'));
+      delete stored.pendingCommit.edits[0].expectedFingerprints;
+      writeFileSync(f.stateFile(), JSON.stringify(stored));
+    }
+    if (mutation.includes('role flip')) {
+      const ev = f.session.eventAt(targetSeq);
+      ev.data.message.role = 'user';
+    } else if (mutation === 'isError flip') {
+      const ev = f.session.eventAt(targetSeq);
+      ev.data.message.isError = true;
+    } else if (mutation === 'pruned isError flip') {
+      const pruned = pruneResult(f.session, targetSeq, 'Pruned output');
+      pruned.data.message.isError = true;
+    } else {
+      const ev = f.session.eventAt(targetSeq);
+      ev.data.message.toolCallId = 'other_call';
+    }
+    if (mutation === 'legacy role flip') f.restart();
+    await f.preStep();
+    assert.equal(f.session.batchAppends, 0);
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.core.receipts.pc_b1, undefined);
+    assert.equal(f.core.status().local_compaction_count, 0);
+  });
+}
+
+test('B2 DSH transient EIO reading dsh-state.json preserves pending intent and recovers on retry', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Durable evidence' }]);
+  await f.preStep();
+  await f.replace('pc_eio', [{ start_id: f.core.view()[0].id, text: 'Recovered summary' }]);
+  const path = f.stateFile();
+  const savedOnDisk = readFileSync(path, 'utf8');
+  const readOrig = fs.readFileSync;
+  try {
+    fs.readFileSync = ((target: any, ...rest: any[]) => {
+      if (String(target) === path) throw Object.assign(Error('EIO: input/output error'), { code: 'EIO' });
+      return (readOrig as any)(target, ...rest);
+    }) as typeof fs.readFileSync;
+    syncBuiltinESMExports();
+    f.restart();
+    await f.preStep();
+    assert.equal(f.session.batchAppends, 0);
+    await assert.rejects(
+      f.replace('pc_blocked', [{ start_id: f.core.view()[0].id, text: 'Blocked' }], false),
+      /failed to read persisted DSH state/,
+    );
+  } finally {
+    fs.readFileSync = readOrig;
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(path, 'utf8'), savedOnDisk);
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 1);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.status().local_compaction_count, 1);
+  assert.ok(f.session.deriveMessages().some((m) => m.source?.replacementId && m.content[0].text.includes('Recovered summary')));
+});
+
+for (const disposed of [true, false]) {
+  test('B3 DSH plugin reload invalidates stale async readEvents ' + (disposed ? 'with disposal' : 'without disposal'), async (t) => {
+    const { workspace, directory } = tmpSession(t);
+    const cordisA = createFakeCordis();
+    const cordisB = createFakeCordis();
+    let activeCordis = cordisA;
+    const session = new FakeDshSession('dsh-reload', workspace, (s, ev) => activeCordis.emitSync('session/event', s, ev));
+    const agent = { session };
+    let resolveStale!: (events: AnyObj[]) => void;
+    (session as AnyObj).snapshotEvents = undefined;
+    session.readEvents = () => new Promise<AnyObj[]>((resolve) => { resolveStale = resolve; });
+    session.append('assistant/message', { turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'Evidence' }]) }, { surfaceOp: 'append' });
+
+    let coreA!: PenroLoop;
+    createDshPlugin({ dshHome: directory, onCore: (c) => { coreA = c; } }).apply(cordisA.ctx);
+    cordisA.ctx.sessions = new Map([[session.id, session]]);
+    const staleHydration = cordisA.emit('agent/created', { agent });
+    assert.ok(coreA);
+
+    if (disposed) cordisA.ctx.disposeAll();
+    activeCordis = cordisB;
+    session.readEvents = async () => [session.eventAt(0)];
+    let coreB!: PenroLoop;
+    createDshPlugin({ dshHome: directory, onCore: (c) => { coreB = c; } }).apply(cordisB.ctx);
+    cordisB.ctx.sessions = new Map([[session.id, session]]);
+    await cordisB.runPreStep(agent, []);
+    session.append('assistant/message', {
+      turn: 1, step: 1, message: assistantMsg([{ type: 'tool-call', id: 'pc_new', name: 'penro_context', arguments: '{}' }]),
+    }, { surfaceOp: 'append' });
+    const out = await cordisB.tools.get('penro_context')!.execute(
+      { action: 'replace', changes: [{ start_id: coreB.view()[0].id, text: 'Fresh summary' }] },
+      { callId: 'pc_new', agent },
+    );
+    session.append('tool/result', { turn: 1, step: 1, message: toolResultMsg('pc_new', out.text) }, { surfaceOp: 'append' });
+
+    const statePath = join(coreB.archive, 'dsh-state.json');
+    const beforeStale = readFileSync(statePath, 'utf8');
+    resolveStale([session.eventAt(0)]);
+    await staleHydration;
+    assert.equal(readFileSync(statePath, 'utf8'), beforeStale);
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).pendingCommit?.callId, 'pc_new');
+
+    await cordisB.runPreStep(agent, []);
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).pendingCommit, undefined);
+    assert.equal(coreB.status().local_compaction_count, 1);
+  });
+}
+
+test('B4 DSH permanent batch rejection blocks later rogue summary resurrection', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Original evidence' }]);
+  await f.preStep();
+  const [original] = f.core.view();
+  await f.replace('pc_reject', [{ start_id: original.id, text: 'Rejected summary' }]);
+  const canceledId = f.pending().edits[0].replacement as string;
+  f.session.rejectBatchAt = 1;
+  await f.preStep();
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.status().local_compaction_count, 0);
+
+  f.session.append('user/message', {
+    ...userMsg('Rogue summary body'),
+    source: { kind: 'penro-loop', sessionId: f.session.id, replacementId: canceledId, txId: 'forged-tx' },
+  }, { surfaceOp: 'append' });
+  await f.preStep();
+  assert.ok(f.core.view().every((n) => n.id !== canceledId && n.text === undefined));
+  assert.ok(f.core.view().some((n) => n.id === original.id));
+  assert.ok(f.core.view().some((n) => n.messages?.[0].role === 'hostNotice'));
+
+  // Even without dsh-state.json, history.jsonl alone must keep the canceled summary inactive.
+  fs.rmSync(f.stateFile(), { force: true });
+  f.restart();
+  await f.preStep();
+  assert.ok(f.core.view().every((n) => n.id !== canceledId && n.text === undefined));
+  assert.ok(f.core.view().some((n) => n.id === original.id));
+});
+
+test('C3 DSH host error tool result cancels pending replacement without publishing or learning', async (t) => {
+  const f = rewriteFixture(t);
+  f.appendAssistant([{ type: 'text', text: 'Keep evidence' }]);
+  await f.preStep();
+  const [first] = f.core.view();
+  await f.replace('pc_host_err', [{ start_id: first.id, text: 'Unapplied' }], false);
+  f.session.append('tool/result', {
+    turn: 1, step: 1, message: toolResultMsg('pc_host_err', 'Cancelled by host', true),
+  }, { surfaceOp: 'append' });
+  await f.preStep();
+  assert.equal(f.session.batchAppends, 0);
+  assert.equal(f.pending(), undefined);
+  assert.equal(f.core.receipts.pc_host_err, undefined);
+  assert.equal(f.core.status().local_compaction_count, 0);
+  assert.ok(!f.session.deriveMessages().some((m) => m.source?.replacementId || m.source?.isReceipt));
+  assert.deepEqual(f.core.view()[0], first);
+});
+
+test('C4 DSH image-bearing short prompt is not preserved as a text-only bootstrap prompt', async (t) => {
+  const f = rewriteFixture(t);
+  const imgPrompt = userMsg('Short image prompt');
+  imgPrompt.content.push({ type: 'image', mimeType: 'image/png', data: 'img-payload' });
+  const promptEv = f.session.append('user/message', imgPrompt, { surfaceOp: 'append' });
+  const anchorEv = f.session.append('user/message', {
+    ...userMsg('Instructions'), source: { kind: 'agent-instructions', form: 'instructions' },
+  }, { surfaceOp: 'append' });
+  f.session.append('user/message', userMsg('Next turn'), { surfaceOp: 'append' });
+  await f.preStep();
+  const [first] = f.core.view();
+  await f.replace('pc_img_boot', [{ start_id: first.id, text: 'Image prompt summary' }]);
+  assert.equal(f.pending().policyCommit.event.removedNodeCount, 1);
+  assert.ok(f.pending().policyCommit.event.removedTokens > 0);
+  await f.preStep();
+  assert.equal(f.pending(), undefined);
+  assert.ok(!f.session.surface.nodes.includes(promptEv.seq));
+  assert.ok(f.session.surface.nodes.includes(anchorEv.seq));
+  assert.equal(f.core.status().local_compaction_count, 1);
+});
+
+for (const drift of ['anchor removed', 'anchor inserted']) {
+  test('C4 DSH detects bootstrap preservation drift between stage and flush: ' + drift, async (t) => {
+    const f = rewriteFixture(t);
+    const promptEv = f.session.append('user/message', userMsg('Short prompt'), { surfaceOp: 'append' });
+    const neighborEv = drift === 'anchor removed'
+      ? f.session.append('user/message', {
+          ...userMsg('Instructions'), source: { kind: 'agent-instructions', form: 'instructions' },
+        }, { surfaceOp: 'append' })
+      : f.appendAssistant([{ type: 'text', text: 'Regular neighbor' }]);
+    f.session.append('user/message', userMsg('Continue'), { surfaceOp: 'append' });
+    await f.preStep();
+    const [first] = f.core.view();
+    await f.replace('pc_drift', [{ start_id: first.id, text: 'Condensed prompt' }]);
+    if (drift === 'anchor removed') {
+      f.session.append('assistant/message', {
+        turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'No longer protected' }]),
+      }, { surfaceOp: { op: 'replace', startSeq: neighborEv.seq, endSeq: neighborEv.seq }, sourceEventSeqs: [neighborEv.seq] });
+    } else {
+      f.session.append('user/message', {
+        ...userMsg('Inserted instructions'), source: { kind: 'agent-instructions', form: 'instructions' },
+      }, { surfaceOp: { op: 'replace', startSeq: neighborEv.seq, endSeq: neighborEv.seq }, sourceEventSeqs: [neighborEv.seq] });
+    }
+    await f.preStep();
+    assert.equal(f.session.batchAppends, 0);
+    assert.equal(f.pending(), undefined);
+    assert.equal(f.core.receipts.pc_drift, undefined);
+    assert.equal(f.core.status().local_compaction_count, 0);
+    assert.ok(f.session.surface.nodes.includes(promptEv.seq));
+  });
+}
