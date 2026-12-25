@@ -7,6 +7,7 @@ import {
   groupMessages,
   messageIdentity,
   messageSlices,
+  normalizeMessageForKey,
   isComplete,
   selectRange,
   sourceMessages,
@@ -25,29 +26,7 @@ export interface Change {
   replacement_markdown?: string;
 }
 
-export { canonicalJson } from './messages.ts';
-
-function canonicalJsonString(raw: string): string {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') return canonicalJson(parsed);
-  } catch {
-    // Plain text and malformed JSON retain their exact spelling.
-  }
-  return raw;
-}
-
-function normalizeMessageForKey(message: Message): Message {
-  const { representationDowngrade, ...normalized } = message;
-  if (message.bodyContent !== undefined) normalized.bodyContent = canonicalJsonString(message.bodyContent);
-  if (message.callContents) {
-    normalized.callContents = Object.fromEntries(Object.entries(message.callContents).map(([id, raw]) => {
-      const offset = raw.indexOf(' ') + 1;
-      return [id, raw.slice(0, offset) + canonicalJsonString(raw.slice(offset))];
-    }));
-  }
-  return normalized;
-}
+export { canonicalJson, messageSemanticFingerprint } from './messages.ts';
 
 function groupIdentity(messages: Message[]): string {
   return canonicalJson(messages.map(normalizeMessageForKey).map((m) => [
@@ -70,7 +49,7 @@ function stripThinkingKey(messages: Message[]): string {
 function isRepresentationDowngradeOf(previous: Message[], next: Message[]): boolean {
   return previous.length === next.length && groupIdentity(previous) === groupIdentity(next) &&
     previous.every((message, i) => next[i].representationDowngrade === true ||
-      contentKey([message]) === contentKey([next[i]]));
+      stripThinkingKey([message]) === stripThinkingKey([next[i]]));
 }
 
 export class Runtime {
@@ -79,12 +58,21 @@ export class Runtime {
     return `x${String(this.state.nextId + offset).padStart(6, '0')}`;
   }
   private state: State;
+  private hostKeys = new Map<string, string>();
   private readonly workspace: string;
 
   constructor(session: string, directory: string, workspace: string) {
     this.storage = new Storage(directory);
     this.state = this.storage.load(session);
+    this.rebuildHostKeys();
     this.workspace = workspace;
+  }
+
+  private rebuildHostKeys(): void {
+    this.hostKeys.clear();
+    for (const node of Object.values(this.state.nodes)) {
+      if (node.hostKey !== undefined) this.hostKeys.set(node.hostKey, node.id);
+    }
   }
 
   /** Host supplies its current messages, with stable message identities. */
@@ -144,7 +132,7 @@ export class Runtime {
     }
     const previousBase = new Set(this.state.base);
     const receipts = this.state.receipts ?? {};
-    const hiddenWithoutThinking = new Map<string, string>();
+    const withoutThinking = new Map<string, string>();
     const incomplete = new Map<string, Node>();
     const hasDowngrades = messages.some((message) => message.representationDowngrade === true);
     const revisions = new Map<string, Node[]>();
@@ -152,9 +140,10 @@ export class Runtime {
       if (!node.messages) continue;
       const content = contentKey(node.messages);
       if (!known.has(content) || previousBase.has(node.id)) known.set(content, node.id);
-      if (visitedHidden.has(node.id) && node.messages.some((m) => m.calls?.length ||
-          (Array.isArray(m.content) && m.content.some((block) => block.type === 'thinking'))))
-        hiddenWithoutThinking.set(stripThinkingKey(node.messages), node.id);
+      const stripped = stripThinkingKey(node.messages);
+      const existing = withoutThinking.get(stripped);
+      if (!existing || previousBase.has(node.id) || (visitedHidden.has(node.id) && !previousBase.has(existing)))
+        withoutThinking.set(stripped, node.id);
       if (!node.complete && !visitedHidden.has(node.id)) {
         if (previousBase.has(node.id)) incomplete.set(node.messages[0].id, node);
         continue;
@@ -193,7 +182,7 @@ export class Runtime {
           rewrite = true;
         }
       }
-      if (!id && hiddenWithoutThinking.size) id = hiddenWithoutThinking.get(stripThinkingKey(group));
+      if (!id && withoutThinking.size) id = withoutThinking.get(stripThinkingKey(group));
       if (!id) {
         const prefix = incomplete.get(group[0].id);
         if (prefix?.messages && prefix.messages.length < group.length &&
@@ -425,6 +414,11 @@ export class Runtime {
       throw error;
     }
     this.state = saved;
+    this.rebuildHostKeys();
+  }
+
+  isActiveReplacement(id: string): boolean {
+    return this.state.edits.some((edit) => edit.replacement === id);
   }
 
   /** Remove an unapplied hosted transaction while retaining its archived facts and allocated IDs. */
@@ -450,9 +444,17 @@ export class Runtime {
       !(edit.replacement && published.has(edit.replacement))).map((edit) => edit.order));
     const receipts = { ...this.state.receipts };
     delete receipts[callId];
+    const edits = this.state.edits.filter((edit) => !discarded.has(edit.order));
+    const nodes = { ...this.state.nodes };
+    const visibleAfter = currentIds({ ...this.state, edits, nodes });
+    for (const id of visibleAfter) {
+      const latest = this.storage.latestOriginal(id);
+      if (latest) nodes[id] = latest;
+    }
     const candidate = {
       ...this.state,
-      edits: this.state.edits.filter((edit) => !discarded.has(edit.order)),
+      nodes,
+      edits,
       receipts,
     };
     candidate.commit = this.storage.commit(candidate, [], 'Reconcile unapplied host edit');
@@ -492,19 +494,29 @@ export class Runtime {
   }
 
   replacementFor(hostKey: string): string | undefined {
-    return Object.values(this.state.nodes).find((node) => node.hostKey === hostKey)?.id;
+    return this.hostKeys.get(hostKey);
   }
 
   /** Map a host-selected region onto whole nodes in the effective list. */
   project(messages: Message[]): Node[] {
     const selected = new Set(messages.flatMap(messageSlices).map(messageIdentity));
+    const cache = new Map<string, Message[]>();
+    const resolveSources = (id: string): Message[] => {
+      const cached = cache.get(id);
+      if (cached) return cached;
+      const node = this.state.nodes[id];
+      if (!node) throw new Error(`Unknown message node: ${id}`);
+      const list = node.messages ?? node.sources.flatMap(resolveSources);
+      cache.set(id, list);
+      return list;
+    };
     messages
       .filter((m) => m.replacement)
       .forEach((m) => {
-        sourceMessages(this.state, m.replacement!).forEach((source) => selected.add(messageIdentity(source)));
+        resolveSources(m.replacement!).forEach((source) => selected.add(messageIdentity(source)));
       });
     return this.view().filter((node) => {
-      const sources = sourceMessages(this.state, node.id);
+      const sources = resolveSources(node.id);
       const contains = (message: Message) => selected.has(messageIdentity(message));
       if (node.messages && sources.some(contains) && !sources.every(contains)) {
         throw new Error(

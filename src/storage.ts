@@ -1,7 +1,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { canonicalJson, currentIds, messageIdentity, sourceMessages, type Edit, type Node, type State } from './messages.ts';
+import { currentIds, messageIdentity, messageSemanticFingerprint, sourceMessages, type Edit, type Node, type State } from './messages.ts';
 
 type Meta = Omit<State, 'nodes' | 'commit'>;
 type Version = { id: string; parent?: string; meta: Meta; refs: Record<string, string> };
@@ -40,7 +40,7 @@ export class Storage {
     }
     if (this.live && !existsSync(join(this.directory, 'active.json'))) {
       const { session, nextId, base } = this.live;
-      const meta = this.active ? this.versionMeta(this.active) : undefined;
+      const meta = this.active ? this.rawVersionMeta(this.active) : undefined;
       this.publishCache(session, Math.max(nextId, meta?.nextId ?? 0), base, meta?.edits ?? []);
     }
   }
@@ -86,6 +86,11 @@ export class Storage {
     const entry = this.firstCompleteOriginals.get(id);
     if (!entry || (maxSequence !== undefined && entry.sequence > maxSequence)) return undefined;
     return structuredClone(this.facts.get(entry.key));
+  }
+
+  latestOriginal(id: string): Node | undefined {
+    const key = this.originals.get(id);
+    return key === undefined ? undefined : structuredClone(this.facts.get(key));
   }
 
   originalsAt(sequence: number): Record<string, Node> {
@@ -175,8 +180,13 @@ export class Storage {
     }
   }
 
-  versionMeta(commit: string): Version['meta'] | undefined {
+  private rawVersionMeta(commit: string): Version['meta'] | undefined {
     return this.saved.get(commit)?.meta;
+  }
+
+  versionMeta(commit: string): Version['meta'] | undefined {
+    const meta = this.saved.get(commit)?.meta;
+    return meta ? structuredClone(meta) : undefined;
   }
 
   versionNodes(commit: string, ids: Iterable<string>): Record<string, Node> {
@@ -204,14 +214,14 @@ export class Storage {
     if (!target) return undefined;
     const version = this.saved.get(target);
     if (!version || !Object.hasOwn(version.meta.receipts ?? {}, callId)) return undefined;
-    const previous = version.parent ? this.versionMeta(version.parent) : undefined;
+    const previous = version.parent ? this.rawVersionMeta(version.parent) : undefined;
     const priorOrders = new Set(previous?.edits.map((edit) => edit.order));
     const edits = version.meta.edits.filter((edit) => !priorOrders.has(edit.order));
     const nodes = this.versionNodes(target, edits.flatMap((edit) => edit.sources));
     const state = { ...version.meta, nodes };
     return edits.map((edit) => {
       const messages = edit.sources.flatMap((id) => sourceMessages(state, id));
-      return { ids: messages.map((m) => m.id), fingerprints: messages.map((m) => canonicalJson(m.content)) };
+      return { ids: messages.map((m) => m.id), fingerprints: messages.map(messageSemanticFingerprint) };
     });
   }
 
@@ -269,15 +279,20 @@ export class Storage {
     // Write only selected revisions, then retain ancestors wholly contained in them.
     if (state.origin?.commit && maxSequence === undefined)
       maxSequence = parent.versionSequence.get(state.origin.commit);
+    const downgraded: Node[] = [];
     for (const node of Object.values(state.nodes)) {
       const messages = node.messages;
       const first = messages && node.complete ? parent.firstCompleteOriginalAt(node.id, maxSequence) : undefined;
       if (messages && first?.messages && first.messages.length === messages.length &&
           first.messages.every((m, i) => messageIdentity(m) === messageIdentity(messages[i]))) {
-        const key = this.remember(first);
-        if (this.originals.get(node.id) !== key) this.appendEvent({ kind: 'original', id: node.id, key });
+        const firstKey = this.remember(first);
+        if (this.originals.get(node.id) !== firstKey) this.appendEvent({ kind: 'original', id: node.id, key: firstKey });
+        const liveKey = this.remember(node);
+        if (liveKey !== firstKey) downgraded.push(node);
+      } else {
+        const key = this.remember(node);
+        if (messages && this.originals.get(node.id) !== key) this.appendEvent({ kind: 'original', id: node.id, key });
       }
-      this.remember(node);
     }
     for (const id of parent.chain(state.origin?.commit)) {
       const version = parent.saved.get(id)!;
@@ -285,10 +300,9 @@ export class Storage {
       this.appendEvent({ kind: 'version', value: { ...version, parent: this.active } });
       this.appendEvent({ kind: 'adopt', version: id });
     }
-    this.append(
-      state,
-      Object.values(state.nodes).filter((node) => node.messages),
-    );
+    // Pin the initial live position before appending any post-origin downgraded revisions.
+    this.publish(state);
+    if (downgraded.length) this.append(state, downgraded);
     this.lastVersion = parent.lastVersion;
     const commit = this.commit(state, [], 'Start historical conversation');
     this.activate(commit);

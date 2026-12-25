@@ -249,7 +249,10 @@ export class UnifiedExpectedValueEngine {
   observedOutputTokens(): number | undefined {
     return this.lastOutputTokens;
   }
-  compacted(event?: number | CompactionCommitEvent) {
+  compacted(
+    event?: number | CompactionCommitEvent,
+    options?: { stagedObservation?: boolean; observedOutput?: number | null; preserveLastOutput?: boolean },
+  ) {
     this.compactionCount++;
     if (typeof event === 'object' && event.kind === 'native') {
       this.nativeCompactionCount++;
@@ -264,9 +267,10 @@ export class UnifiedExpectedValueEngine {
       this.observeLocalCommit(
         typeof event === 'object' && event.kind !== 'native' ? event.kind : 'append',
         event,
+        options,
       );
     }
-    this.lastOutputTokens = undefined;
+    if (!options?.preserveLastOutput) this.lastOutputTokens = undefined;
     this.lastDecisionRemovableTokens = 0;
     this.lastVisibleTokens = 0;
     this.baseline = undefined;
@@ -276,11 +280,13 @@ export class UnifiedExpectedValueEngine {
   private observeLocalCommit(
     kind: Exclude<CompactionCommitEvent['kind'], 'native'>,
     event?: number | CompactionCommitEvent,
+    options?: { stagedObservation?: boolean; observedOutput?: number | null },
   ) {
     const commit = typeof event === 'object' ? event : undefined;
-    const observedOut =
-      commit?.compactionOutputTokens !== undefined
-        ? (commit.compactionOutputTokens > 0 ? commit.compactionOutputTokens : undefined)
+    const observedOut = options?.stagedObservation
+      ? (options.observedOutput && options.observedOutput > 0 ? options.observedOutput : undefined)
+      : commit?.compactionOutputTokens && commit.compactionOutputTokens > 0
+        ? commit.compactionOutputTokens
         : this.lastOutputTokens;
     if (commit?.kind === 'append') this.appendCount++;
     if (commit?.kind === 'fold') this.foldCount++;

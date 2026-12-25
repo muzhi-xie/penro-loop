@@ -227,3 +227,29 @@ export function canonicalJson(value: unknown): string {
     return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
   });
 }
+
+function canonicalJsonString(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return canonicalJson(parsed);
+  } catch {
+    // Plain text and malformed JSON retain their exact spelling.
+  }
+  return raw;
+}
+
+export function normalizeMessageForKey(message: Message): Message {
+  const { representationDowngrade, ...normalized } = message;
+  if (message.bodyContent !== undefined) normalized.bodyContent = canonicalJsonString(message.bodyContent);
+  if (message.callContents) {
+    normalized.callContents = Object.fromEntries(Object.entries(message.callContents).map(([id, raw]) => {
+      const offset = raw.indexOf(' ') + 1;
+      return [id, raw.slice(0, offset) + canonicalJsonString(raw.slice(offset))];
+    }));
+  }
+  return normalized;
+}
+
+export function messageSemanticFingerprint(message: Message): string {
+  return canonicalJson(normalizeMessageForKey(message));
+}

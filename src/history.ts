@@ -103,6 +103,12 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint,
   state.base = state.base.slice(0, last + 1);
   state.edits = state.edits.filter((edit) => !edit.insertAfter || (edit.replacement && needed.has(edit.replacement)));
   const selected = retainedState(state);
+  if (!point.commit && state.nodes[id].messages) {
+    const nodeNum = Number(id.slice(1));
+    // A raw node allocated after this boundary belongs to a later semantic edit.
+    if (selected.base.some((source) => source.startsWith('r') && Number(source.slice(1)) > nodeNum))
+      throw Error('Cannot isolate the selected historical prefix.');
+  }
   const replay = currentIds(selected);
   if (replay.length !== prefix.length || replay.some((node, i) => node !== prefix[i]))
     throw Error('Cannot isolate the selected historical prefix.');

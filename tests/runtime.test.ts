@@ -6,8 +6,11 @@ import { Runtime, PenroLoop, type Message } from '../src/index.ts';
 import * as indexModule from '../src/index.ts';
 import * as spiModule from '../src/spi.ts';
 import { session } from './session.ts';
-import { applyEdit, currentIds, type Edit } from '../src/messages.ts';
+import { applyEdit, currentIds, messageSemanticFingerprint, type Edit } from '../src/messages.ts';
 import { hostInternals } from '../src/host-internals.ts';
+import { UnifiedExpectedValueEngine } from '../src/engine.ts';
+import { resolvePriceRates } from '../src/policy-types.ts';
+import { POLICY_PRIORS } from '../src/policy-estimators.ts';
 
 test('parallel tools stay indivisible and incomplete until the final result', (t) => {
   const loop = new PenroLoop(session(t));
@@ -446,8 +449,8 @@ test('sync, legacy source lookup and reconciliation avoid full snapshot reads', 
   storage.load = () => assert.fail('Unexpected archive reload');
   runtime.sync(raw);
   assert.deepEqual(runtime.pendingEditSources('pc'), [
-    { ids: ['second'], fingerprints: ['"Second"'] },
-    { ids: ['call'], fingerprints: ['"Replace"'] },
+    { ids: ['second'], fingerprints: [messageSemanticFingerprint(raw[1])] },
+    { ids: ['call'], fingerprints: [messageSemanticFingerprint(raw[2])] },
   ]);
   const subset = storage.versionNodes(staged.commit, [prior.messages[0].id]);
   assert.deepEqual(Object.keys(subset).sort(), [first.id, prior.messages[0].id].sort());
@@ -464,6 +467,7 @@ test('host publication internals stay outside public entry points', () => {
     assert.equal('PendingPolicyCommit' in entry, false);
     assert.equal('StageReplaceOptions' in entry, false);
     assert.equal('canonicalJson' in entry, false);
+    assert.equal('messageSemanticFingerprint' in entry, false);
   }
 });
 
@@ -622,4 +626,179 @@ test('B2 hosted correction remains inactive until explicit adoption', (t) => {
   assert.equal(loop.receipts.fix, result.receipt);
   assert.match(loop.view().at(-1)!.text!, /Updated evidence/);
   assert.equal(loop.view()[0].text, summary.text);
+});
+
+test('S1 nativeCompacted over shadowed summary scales linearly at 50, 100 and 200 nodes', (t) => {
+  const samples: number[] = [];
+  for (const count of [50, 100, 200]) {
+    const loop = new PenroLoop({ ...session(t), tokenEstimator: (text) => text.length });
+    const raw = Array.from({ length: count }, (_, i) => ({
+      id: `m${i}`, role: 'assistant', content: `Evidence ${i}`,
+    }));
+    const nodes = loop.sync(raw);
+    const [summary] = loop.replace([{ start_id: nodes[0].id, end_id: nodes.at(-1)!.id, text: 'Local summary' }]).messages;
+    const prefixIds = [summary.id, ...raw.map((m) => m.id)];
+    const values = Object.values;
+    let scanned = 0;
+    try {
+      Object.values = function (obj: object) {
+        const list = values(obj);
+        scanned += list.length;
+        return list;
+      } as typeof Object.values;
+      loop.nativeCompacted({ key: 'ckpt-1', summary: 'Native checkpoint', prefixIds });
+    } finally {
+      Object.values = values;
+    }
+    assert.ok(loop.replacementFor('ckpt-1'));
+    assert.equal(loop.view().length, 1);
+    samples.push(scanned);
+  }
+  assert.equal(samples[2] - samples[1], 2 * (samples[1] - samples[0]));
+});
+
+test('B5 multi-hop fork isolates post-B downgrade and rejects post-B semantic edit', (t) => {
+  const o1 = session(t);
+  const p1 = new PenroLoop(o1);
+  const aCall: Message = { id: 'a-call', role: 'assistant', content: 'Read', calls: ['c1'] };
+  const aRes: Message = { id: 'a-res', role: 'toolResult', resultFor: 'c1', content: 'ORIGINAL_PRE_B' };
+  const bMsg: Message = { id: 'b-msg', role: 'user', content: 'Boundary B' };
+  const [aNode, bNode] = p1.sync([aCall, aRes, bMsg]);
+  p1.sync([aCall, { ...aRes, content: 'DOWNGRADED_POST_B', representationDowngrade: true }, bMsg]);
+  const c1 = p1.fork({ ...o1, session: 'child-1', directory: join(o1.workspace, 'child-1'), point: {} });
+  assert.match(JSON.stringify(c1.view()[0].messages), /DOWNGRADED_POST_B/);
+  assert.deepEqual(c1.at({ through: bNode.id })[0].messages, [aCall, aRes]);
+  const g1 = c1.fork({ ...o1, session: 'grand-1', directory: join(o1.workspace, 'grand-1'), point: { through: bNode.id } });
+  assert.deepEqual(g1.view()[0].messages, [aCall, aRes]);
+  assert.deepEqual(g1.sources(aNode.id), [aCall, aRes]);
+  assert.doesNotMatch(readFileSync(join(g1.archive, 'history.jsonl'), 'utf8'), /DOWNGRADED_POST_B/);
+
+  const o2 = session(t);
+  const p2 = new PenroLoop(o2);
+  const aOrig: Message = { id: 'a-msg', role: 'assistant', content: 'A_BEFORE_B' };
+  const [, b2] = p2.sync([aOrig, bMsg]);
+  p2.sync([{ ...aOrig, content: 'A_EDITED_AFTER_B' }, bMsg]);
+  const c2 = p2.fork({ ...o2, session: 'child-2', directory: join(o2.workspace, 'child-2'), point: {} });
+  assert.throws(() => c2.at({ through: b2.id }), /Cannot isolate the selected historical prefix/);
+  assert.throws(
+    () => c2.fork({ ...o2, session: 'grand-2', directory: join(o2.workspace, 'grand-2'), point: { through: b2.id } }),
+    /Cannot isolate the selected historical prefix/,
+  );
+});
+
+test('C2 thinking redaction before and after compaction and alongside tool pruning avoids duplication', (t) => {
+  const loop = new PenroLoop(session(t));
+  const withThinking: Message = {
+    id: 'a1',
+    role: 'assistant',
+    content: [{ type: 'thinking', text: 'private plan' }, { type: 'text', text: 'Answer' }],
+  };
+  const [n1] = loop.sync([withThinking]);
+  const [n2] = loop.sync([{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'Answer' }] }]);
+  assert.equal(n2.id, n1.id);
+  assert.deepEqual(loop.sources(n1.id), [withThinking]);
+  const [n3] = loop.sync([{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'Changed' }] }]);
+  assert.notEqual(n3.id, n1.id);
+
+  const callWithThinking: Message = {
+    id: 'a2',
+    role: 'assistant',
+    content: [{ type: 'thinking', text: 'check' }, { type: 'tool_call', name: 'read', arguments: { path: 'a.ts' } }],
+    calls: ['c1'],
+    callContents: { c1: 'read {"path":"a.ts"}' },
+  };
+  const fullResult: Message = { id: 't1', role: 'toolResult', resultFor: 'c1', content: 'Full tool output' };
+  const [, pair] = loop.sync([n3.messages![0], callWithThinking, fullResult]);
+  const callNoThinking: Message = {
+    id: 'a2',
+    role: 'assistant',
+    content: [{ type: 'tool_call', name: 'read', arguments: { path: 'a.ts' } }],
+    calls: ['c1'],
+    callContents: { c1: 'read {"path":"a.ts"}' },
+  };
+  const prunedResult: Message = {
+    id: 't1',
+    role: 'toolResult',
+    resultFor: 'c1',
+    content: '[pruned]',
+    representationDowngrade: true,
+  };
+  const [, updatedPair] = loop.sync([n3.messages![0], callNoThinking, prunedResult]);
+  assert.equal(updatedPair.id, pair.id);
+  assert.deepEqual(loop.sources(pair.id), [callWithThinking, fullResult]);
+
+  const [, summary] = loop.replace([{ start_id: pair.id, text: 'Condensed read' }]).messages;
+  const afterCompact = loop.sync([
+    n3.messages![0],
+    callNoThinking,
+    prunedResult,
+    { id: 'sum-host', role: 'user', content: 'Condensed read', replacement: summary.id },
+  ]);
+  assert.deepEqual(afterCompact.map((n) => n.id), [n3.id, summary.id]);
+});
+
+test('C3 engine preserves upstream compactionOutputTokens 0 fallback and deferred confirm keeps newer output', (t) => {
+  for (const preset of ['paper-v1', 'latest'] as const) {
+    const engine = new UnifiedExpectedValueEngine({
+      preset,
+      window: 100000,
+      unified: { priceRates: resolvePriceRates(undefined) },
+    });
+    engine.input(50000, 1, 0, 3000);
+    engine.compacted({
+      kind: 'append',
+      pool: 'done',
+      newSummaryTokens: [200],
+      removedNodeCount: 4,
+      removedSummaryCount: 0,
+      removedTokens: 10000,
+      compactionOutputTokens: 0,
+    });
+    const expected = POLICY_PRIORS.EWMA_RATIO_ALPHA * 3000 +
+      (1 - POLICY_PRIORS.EWMA_RATIO_ALPHA) * POLICY_PRIORS.INIT_COMPACT_OUT;
+    assert.equal(engine.onlineStats().ewma_compact_out, expected);
+    assert.equal(expected, 1600);
+  }
+
+  const loop = new PenroLoop(session(t));
+  const [m1, m2] = loop.sync([
+    { id: 'm1', role: 'assistant', content: 'First evidence' },
+    { id: 'm2', role: 'assistant', content: 'Second evidence' },
+    { id: 'c', role: 'assistant', content: 'Replace', calls: ['pc'] },
+  ]);
+  loop.recordUsage({ input: 5000, output: 600 });
+  const internal = hostInternals.get(loop)!;
+  const staged = internal.prepareReplace([{ start_id: m1.id, text: 'Summary 1' }], 'pc');
+  internal.adoptPrepared(staged.result.commit);
+  loop.recordUsage({ input: 9000, output: 4000 });
+  internal.confirmReplace(staged.policyCommit);
+  const priorAfterFirst = loop.status().ewma_compact_out;
+  loop.replace([{ start_id: m2.id, text: 'Summary 2' }]);
+  assert.ok(loop.status().ewma_compact_out > priorAfterFirst + 500);
+});
+
+test('C4 rollback over pruned result matches reopen and versionMeta returns an immutable clone', (t) => {
+  const o = session(t);
+  const runtime = new Runtime(o.session, o.directory, o.workspace);
+  const call: Message = { id: 'call', role: 'assistant', content: 'Read', calls: ['c1'] };
+  const result: Message = { id: 'res', role: 'toolResult', resultFor: 'c1', content: 'Full evidence' };
+  const replaceCall: Message = { id: 'pc-msg', role: 'assistant', content: 'Replace', calls: ['pc'] };
+  const [pair] = runtime.sync([call, result]);
+  const pruned: Message = { ...result, content: '[pruned]', representationDowngrade: true };
+  runtime.sync([call, pruned, replaceCall]);
+  const staged = runtime.replace([
+    { start_id: pair.id, end_id: pair.id, replacement_markdown: 'Summary' },
+    { start_id: 'r000002', end_id: '@end', replacement_file: null },
+  ], undefined, 'pc');
+  const meta = runtime.storage.versionMeta(staged.commit)!;
+  meta.base.push('corrupted');
+  meta.edits.push({ sources: ['x'], replacement: null, order: 999 });
+  assert.ok(!runtime.storage.versionMeta(staged.commit)!.base.includes('corrupted'));
+  assert.equal(runtime.storage.versionMeta(staged.commit)!.edits.some((e) => e.order === 999), false);
+
+  runtime.alignPublished('pc', staged.commit, new Set());
+  const reopened = new Runtime(o.session, o.directory, o.workspace);
+  assert.deepEqual(runtime.view(), reopened.view());
+  assert.deepEqual(runtime.view()[0].messages, [call, pruned]);
+  assert.deepEqual(runtime.sources(pair.id), [call, result]);
 });

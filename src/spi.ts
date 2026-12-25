@@ -87,10 +87,11 @@ export class PenroLoop {
         refreshOrganization(this.runtime);
         this.runtime.adopt(commit);
       }),
-      confirmReplace: (commit) => this.confirmReplace(commit),
+      confirmReplace: (commit) => this.confirmReplace(commit, true),
       discardPending: (callId, commit) => this.runtime.discardPending(callId, commit),
       alignPublished: (callId, commit, published) => this.runtime.alignPublished(callId, commit, published),
       pendingEditSources: (callId, commit) => this.runtime.pendingEditSources(callId, commit),
+      isActiveReplacement: (id) => this.runtime.isActiveReplacement(id),
     });
     this.archive = bindArchive(this.runtime.storage.directory, options.workspace, options.workspaceLink);
     this.engine = new UnifiedExpectedValueEngine({
@@ -141,10 +142,18 @@ export class PenroLoop {
     this.confirmReplace(staged.policyCommit);
     return staged.result;
   }
-  private confirmReplace(commit?: PendingPolicyCommit) {
+  private confirmReplace(commit?: PendingPolicyCommit, deferred = false) {
     if (!commit) return;
     this.compactionSavedTokens += commit.savedTokens;
-    this.engine.compacted(commit.event);
+    if (deferred) {
+      this.engine.compacted(commit.event, {
+        stagedObservation: true,
+        observedOutput: commit.observedOutput ?? null,
+        preserveLastOutput: true,
+      });
+    } else {
+      this.engine.compacted(commit.event);
+    }
   }
   private replaceWithPolicy(
     changes: Replacement[], callId: string | undefined, adopt: boolean, options?: StageReplaceOptions,
@@ -181,7 +190,6 @@ export class PenroLoop {
       const event: CompactionCommitEvent = {
         kind: !newSummaryTokens.length ? 'delete' : removedSummaryCount ? 'fold' : 'append',
         pool: removedSummaryCount > 0 && removedSummaryCount === physicallyRemoved.length ? 'fold' : active ? 'active' : 'done',
-        compactionOutputTokens: adopt ? compactionOutputTokens : compactionOutputTokens ?? 0,
         newSummaryTokens,
         removedSummaryCount,
         removedSummaryTokens: physicallyRemoved.reduce((sum, n) => sum + (n.text === undefined ? 0 : sizes.get(n.id)!), 0),
@@ -191,7 +199,11 @@ export class PenroLoop {
       return {
         cleanup,
         result: { ...result, receipt: receipt ?? replacementReceipt(result.changes) },
-        policyCommit: { savedTokens: Math.max(0, removedTokens - summaryTokens), event },
+        policyCommit: {
+          savedTokens: Math.max(0, removedTokens - summaryTokens),
+          event,
+          ...(adopt ? {} : { observedOutput: compactionOutputTokens ?? null }),
+        },
       };
     });
   }
