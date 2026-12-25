@@ -32,7 +32,7 @@ function blocks(m: AgentMessage): Host[] {
   return Array.isArray(m.content) ? m.content : [];
 }
 function messageKey(message: AgentMessage): string {
-  const value = canonicalJson({
+  const value = JSON.stringify({
     role: message.role,
     content: 'content' in message ? message.content : message,
     toolCallId: 'toolCallId' in message ? message.toolCallId : undefined,
@@ -41,9 +41,15 @@ function messageKey(message: AgentMessage): string {
 }
 
 function messageKeyWithoutThinking(message: AgentMessage): string {
-  return Array.isArray(message.content)
-    ? messageKey({ ...message, content: blocks(message).filter((block) => block.type !== 'thinking') })
-    : messageKey(message);
+  const stripped = Array.isArray(message.content)
+    ? { ...message, content: blocks(message).filter((block) => block.type !== 'thinking') }
+    : message;
+  const value = canonicalJson({
+    role: stripped.role,
+    content: 'content' in stripped ? stripped.content : stripped,
+    toolCallId: 'toolCallId' in stripped ? stripped.toolCallId : undefined,
+  });
+  return createHash('sha256').update(value).digest('hex');
 }
 
 export function publicMessage(message: AgentMessage, id: string): Message {

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
@@ -833,3 +834,37 @@ for (const mode of ['stored redaction', 'projection redaction', 'reordered keys'
     assert.equal(project(changed)[0].role, 'assistant');
   });
 }
+
+test('C1 legacy Pi fallback hash IDs stay compatible with upstream JSON.stringify ordering', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop;
+  const messages: any[] = [
+    { role: 'assistant', content: [{ type: 'text', text: 'Legacy evidence' }] },
+    { role: 'toolResult', toolCallId: 'c1', content: [{ type: 'text', text: 'Legacy tool output' }] },
+  ];
+  const expectedId = (m: any, occurrence = 0) =>
+    createHash('sha256')
+      .update(JSON.stringify({
+        role: m.role,
+        content: m.content,
+        toolCallId: 'toolCallId' in m ? m.toolCallId : undefined,
+      }))
+      .digest('hex') + ':' + occurrence;
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => o.session,
+      getBranch: () => messages.map((message) => ({ type: 'message', message })),
+    },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+    on: (name: string, handler: Function) => (hooks[name] = handler),
+    registerTool() {},
+    registerCommand() {},
+  });
+  hooks.context({ messages }, ctx);
+  const view = core.view();
+  assert.equal(view[0].messages?.[0].id, expectedId(messages[0]));
+  assert.equal(view[1].messages?.[0].id, expectedId(messages[1]));
+});
