@@ -14,6 +14,7 @@ import {
 } from '../src/spi.ts';
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
+import { canonicalJson } from '../src/messages.ts';
 import { PiSession } from './pi-session.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
@@ -35,6 +36,18 @@ function messageKey(message: AgentMessage): string {
     role: message.role,
     content: 'content' in message ? message.content : message,
     toolCallId: 'toolCallId' in message ? message.toolCallId : undefined,
+  });
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function messageKeyWithoutThinking(message: AgentMessage): string {
+  const stripped = Array.isArray(message.content)
+    ? { ...message, content: blocks(message).filter((block) => block.type !== 'thinking') }
+    : message;
+  const value = canonicalJson({
+    role: stripped.role,
+    content: 'content' in stripped ? stripped.content : stripped,
+    toolCallId: 'toolCallId' in stripped ? stripped.toolCallId : undefined,
   });
   return createHash('sha256').update(value).digest('hex');
 }
@@ -67,7 +80,7 @@ export function publicMessage(message: AgentMessage, id: string): Message {
     bodyContent:
       message.role === 'assistant' &&
       blocks(message).some((block) => block.type !== 'toolCall' && block.type !== 'thinking')
-        ? JSON.stringify(
+        ? canonicalJson(
             blocks(message).filter((block) => block.type !== 'toolCall' && block.type !== 'thinking'),
           )
         : undefined,
@@ -76,7 +89,7 @@ export function publicMessage(message: AgentMessage, id: string): Message {
         ? Object.fromEntries(
             blocks(message)
               .filter((block) => block.type === 'toolCall')
-              .map((block) => [block.id, `${block.name} ${JSON.stringify(block.arguments)}`]),
+              .map((block) => [block.id, `${block.name} ${canonicalJson(block.arguments)}`]),
           )
         : undefined,
     ...(message.role === 'toolResult' && message.isError === true ? { isError: true } : {}),
@@ -131,16 +144,22 @@ function projection(ctx: Host): AgentMessage[] | undefined {
 // entry IDs so equal messages stay distinct after host compaction or branching.
 function identities(ctx: Host) {
   const ids = new Map<string, string[]>();
+  const noThinkingIds = new Map<string, string[]>();
+  function add(map: Map<string, string[]>, key: string, id: string) {
+    const values = map.get(key) ?? [];
+    values.push(id);
+    map.set(key, values);
+  }
   for (const entry of ctx.sessionManager?.buildSessionProjection?.()?.entries ?? []) {
     if (!entry.sourceEntry?.id) continue;
     entry.messages?.forEach((m: AgentMessage, i: number) => {
-      const key = messageKey(m),
-        values = ids.get(key) ?? [];
-      values.push(entry.sourceEntry.id + ':' + i);
-      ids.set(key, values);
+      const id = entry.sourceEntry.id + ':' + i;
+      add(ids, messageKey(m), id);
+      add(noThinkingIds, messageKeyWithoutThinking(m), id);
     });
   }
-  return ids;
+  for (const map of [ids, noThinkingIds]) for (const values of map.values()) values.reverse();
+  return { ids, noThinkingIds };
 }
 function previousSession(path: string) {
   const fd = openSync(path, 'r');
@@ -153,21 +172,33 @@ function previousSession(path: string) {
   }
 }
 function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
-  const ids = identities(ctx);
+  const { ids, noThinkingIds } = identities(ctx);
+  // Reserve exact occurrences before pairing redacted projections.
+  const keys = messages.map(messageKey);
+  const exact = keys.map((key) => ids.get(key)?.pop());
+  const used = new Set(exact);
+  function fallback(original: AgentMessage) {
+    const candidates = noThinkingIds.get(messageKeyWithoutThinking(original));
+    while (candidates?.length) {
+      const id = candidates.pop()!;
+      if (!used.has(id)) return id;
+    }
+    return undefined;
+  }
   const prefix: AgentMessage[] = [],
     originals = new Map<string, AgentMessage>(),
     counts = new Map<string, number>();
   const receipts = core.receipts;
   const records: Message[] = [];
-  for (const original of messages) {
+  for (const [i, original] of messages.entries()) {
     if (original.role === 'system' && !records.length) {
       prefix.push(original);
       continue;
     }
-    const key = messageKey(original),
+    const key = keys[i],
       count = counts.get(key) ?? 0;
     counts.set(key, count + 1);
-    const id = ids.get(key)?.shift() ?? key + ':' + count;
+    const id = exact[i] ?? fallback(original) ?? key + ':' + count;
     const message =
       original.role === 'toolResult' && !original.isError && Object.hasOwn(receipts, original.toolCallId)
         ? {

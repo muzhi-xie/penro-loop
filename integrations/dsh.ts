@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { hostInternals, type PendingPolicyCommit } from '../src/host-internals.ts';
+import { canonicalJson, messageSemanticFingerprint } from '../src/runtime.ts';
 import {
   PenroLoop,
   sessionDirectory,
@@ -37,12 +39,25 @@ interface PendingEdit {
   replacement: string | null;
   insertAfter?: boolean;
   summaryNode?: Node;
+  expectedMessageIds?: string[];
+  expectedSeqs?: number[];
+  expectedFingerprints?: string[];
+  preservedSeqs?: number[];
 }
 
 interface PendingSurfaceCommit {
+  phase?: 'prepared' | 'adopted';
   callId: string;
   edits: PendingEdit[];
   receipt: string;
+  txId?: string;
+  commit?: string;
+  replaceGeneration?: number;
+  contentGeneration?: number;
+  originTurn?: number;
+  originStep?: number;
+  originSeq?: number;
+  policyCommit?: PendingPolicyCommit;
 }
 
 interface PersistedTelemetry {
@@ -58,13 +73,34 @@ interface PersistedTelemetry {
 
 interface PersistedDshState {
   frozen: boolean;
+  abandonedCalls?: string[];
+  publishedSummaryTxByReplacement?: Record<string, string>;
+  publishedSummaryMsgByReplacement?: Record<string, string>;
+  canceledReplacements?: string[];
   preset?: Preset;
   pendingCommit?: PendingSurfaceCommit;
   telemetry?: PersistedTelemetry;
+  lastNativeCheckpointSeq?: number;
+}
+
+interface PersistedReadResult {
+  state: PersistedDshState;
+  readError?: string;
 }
 
 interface SessionState {
+  sessionId: string;
+  instanceToken: symbol;
+  disposed: boolean;
+  isActive: () => boolean;
+  stateReadError?: string;
+  maxSeenSeq: number;
+  contiguousIndexedSeq: number;
+  publishedSummaryTxByReplacement: Map<string, string>;
+  publishedSummaryMsgByReplacement: Map<string, string>;
+  canceledReplacements: Set<string>;
   core: PenroLoop;
+  abandonedCalls: Set<string>;
   directory: string;
   frozen: boolean;
   preset?: Preset;
@@ -79,15 +115,33 @@ interface SessionState {
   persistedTelemetry: PersistedTelemetry;
   seqByMessageId: Map<string, number>;
   messageIdBySeq: Map<number, string>;
+  replacedBySeq: Map<number, number>;
+  prunedSourceSeqs: Set<number>;
+  syncedNonImageDigestByMessageId: Map<string, string>;
+  imageOffloadedSeqs: Set<number>;
+  imageOffloadedMessageIds: Set<string>;
+  prunedResultSeqs: Set<number>;
+  prunedResultDigestBySeq: Map<number, string>;
+  toolCallBySeq: Map<number, string>;
+  resultSeqByCall: Map<string, number>;
+  lastTurn?: number;
+  lastStep?: number;
   pendingCommit?: PendingSurfaceCommit;
   lastNoticeSeq?: number;
   lastObservedUsageSeq: number;
+  lastHydratedCheckpointSeq: number;
+  legacyNativeCount: number;
+  unhydratedCheckpoints: Set<number>;
+  liveCountedCheckpoints: Set<number>;
   hydrated: boolean;
   hydrating?: Promise<void>;
 }
 
+class PendingResultError extends Error {}
+
 const PLUGIN_SOURCE_KIND = 'penro-loop';
 const STATE_FILE = 'dsh-state.json';
+const activeInstanceByDirectory = new Map<string, symbol>();
 
 function emptyTelemetry(): PersistedTelemetry {
   return {
@@ -136,6 +190,15 @@ function dshBlocks(message: Host | undefined): Host[] {
   return Array.isArray(message?.content) ? message.content : [];
 }
 
+function nonImageFingerprint(message: Host): string {
+  return typeof message.content === 'string' ? JSON.stringify(message.content) :
+    canonicalJson(dshBlocks(message).filter((block) => block?.type !== 'image'));
+}
+
+function hasOffloadedImage(message: Host): boolean {
+  return dshBlocks(message).some((block) => block?.type === 'image' && block.offloaded === true);
+}
+
 function isPenroNotice(message: Host): boolean {
   return (
     message?.source?.kind === PLUGIN_SOURCE_KIND &&
@@ -180,6 +243,42 @@ function isPenroSummary(message: Host): boolean {
   return message?.source?.kind === PLUGIN_SOURCE_KIND && typeof message?.source?.replacementId === 'string';
 }
 
+const pendingByReplacement = new WeakMap<PendingSurfaceCommit, Map<string, PendingEdit>>();
+
+function editsByReplacement(pending: PendingSurfaceCommit): Map<string, PendingEdit> {
+  let edits = pendingByReplacement.get(pending);
+  if (!edits) {
+    edits = new Map();
+    for (const edit of pending.edits) if (edit.replacement) edits.set(edit.replacement, edit);
+    pendingByReplacement.set(pending, edits);
+  }
+  return edits;
+}
+
+function isOwnedPenroSummary(
+  msg: Host, seq: number | undefined, session: Host, state: SessionState, seen?: Set<string>,
+): boolean {
+  if (!isPenroSummary(msg)) return false;
+  const { sessionId, replacementId, txId } = msg.source;
+  if (typeof sessionId === 'string' ? sessionId !== state.sessionId :
+      seq === undefined || seq < inheritedEventCutoff(session)) return false;
+  if (state.canceledReplacements.has(replacementId)) return false;
+  const owner = state.publishedSummaryTxByReplacement.get(replacementId);
+  const messageId = state.publishedSummaryMsgByReplacement.get(replacementId);
+  if ((owner !== undefined && txId !== owner) || (messageId !== undefined && String(msg.id) !== messageId))
+    return false;
+  const pending = state.pendingCommit;
+  const inPending = Boolean(pending && editsByReplacement(pending).has(replacementId));
+  if (inPending) {
+    if (pending!.txId && txId !== pending!.txId) return false;
+  } else if (owner === undefined) {
+    if (!hostInternals.get(state.core)?.isActiveReplacement(replacementId)) return false;
+  }
+  if (seen?.has(replacementId)) return false;
+  seen?.add(replacementId);
+  return true;
+}
+
 function isDshCompactionCheckpoint(message: Host): boolean {
   const kind = message?.source?.kind;
   return message?.role === 'user' && (kind === 'compact-checkpoint' || kind === 'compaction');
@@ -203,11 +302,24 @@ function makeDeletedTombstone(): Host {
   });
 }
 
-function readPersistedState(directory: string): PersistedDshState {
+function readPersistedState(directory: string): PersistedReadResult {
   const path = join(directory, STATE_FILE);
-  if (!existsSync(path)) return { frozen: false };
+  let raw: string;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Host;
+    raw = readFileSync(path, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') return { state: { frozen: false } };
+    return {
+      state: { frozen: false },
+      readError: err instanceof Error ? err.message : String(err),
+    };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Host;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { state: { frozen: false }, readError: 'Invalid persisted DSH state payload' };
+    }
     const rawTelemetry = parsed?.telemetry;
     const telemetry: PersistedTelemetry | undefined =
       rawTelemetry && typeof rawTelemetry === 'object'
@@ -227,16 +339,27 @@ function readPersistedState(directory: string): PersistedDshState {
       typeof parsed.pendingCommit === 'object' &&
       typeof parsed.pendingCommit.callId === 'string' &&
       Array.isArray(parsed.pendingCommit.edits)
-        ? parsed.pendingCommit
+        ? { phase: 'adopted', ...parsed.pendingCommit }
         : undefined;
     return {
-      frozen: Boolean(parsed?.frozen),
-      preset: normalizePreset(parsed?.preset),
-      pendingCommit,
-      telemetry,
+      state: {
+        frozen: Boolean(parsed?.frozen),
+        abandonedCalls: Array.isArray(parsed.abandonedCalls) ? parsed.abandonedCalls : undefined,
+        publishedSummaryTxByReplacement: parsed.publishedSummaryTxByReplacement,
+        publishedSummaryMsgByReplacement: parsed.publishedSummaryMsgByReplacement,
+        canceledReplacements: Array.isArray(parsed.canceledReplacements) ? parsed.canceledReplacements : undefined,
+        preset: normalizePreset(parsed?.preset),
+        pendingCommit,
+        telemetry,
+        lastNativeCheckpointSeq: Number.isSafeInteger(parsed?.lastNativeCheckpointSeq)
+          ? parsed.lastNativeCheckpointSeq : undefined,
+      },
     };
-  } catch {
-    return { frozen: false };
+  } catch (err) {
+    return {
+      state: { frozen: false },
+      readError: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -244,37 +367,115 @@ function writePersistedState(directory: string, data: PersistedDshState): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const target = join(directory, STATE_FILE);
   const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data) + '\n', { mode: 0o600 });
-  renameSync(tmp, target);
+  try {
+    writeFileSync(tmp, JSON.stringify(data) + '\n', { mode: 0o600 });
+    renameSync(tmp, target);
+  } catch (error) {
+    safeRead(() => rmSync(tmp, { force: true }));
+    throw error;
+  }
 }
 
 function buildPersistedPayload(state: SessionState): PersistedDshState {
   const live = state.core.status();
   const base = state.persistedTelemetry;
   const telemetry: PersistedTelemetry = {
-    localCompactions: base.localCompactions + live.local_compaction_count,
-    nativeCompactions: base.nativeCompactions + live.native_compaction_count,
-    appendCount: base.appendCount + live.append_count,
-    foldCount: base.foldCount + live.fold_count,
-    deleteCount: base.deleteCount + live.delete_count,
-    savedTokens: base.savedTokens + live.savedTokens,
-    offloadCount: base.offloadCount + live.bash_ingress_offload_count,
-    offloadSavedTokens: base.offloadSavedTokens + live.bash_ingress_saved_tokens,
+    localCompactions: Math.max(0, base.localCompactions + live.local_compaction_count),
+    nativeCompactions: Math.max(0, base.nativeCompactions + live.native_compaction_count),
+    appendCount: Math.max(0, base.appendCount + live.append_count),
+    foldCount: Math.max(0, base.foldCount + live.fold_count),
+    deleteCount: Math.max(0, base.deleteCount + live.delete_count),
+    savedTokens: Math.max(0, base.savedTokens + live.savedTokens),
+    offloadCount: Math.max(0, base.offloadCount + live.bash_ingress_offload_count),
+    offloadSavedTokens: Math.max(0, base.offloadSavedTokens + live.bash_ingress_saved_tokens),
   };
   return {
     frozen: state.frozen,
+    publishedSummaryTxByReplacement: Object.fromEntries(state.publishedSummaryTxByReplacement),
+    publishedSummaryMsgByReplacement: Object.fromEntries(state.publishedSummaryMsgByReplacement),
+    ...(state.canceledReplacements.size ? { canceledReplacements: [...state.canceledReplacements] } : {}),
+    ...(state.abandonedCalls.size ? { abandonedCalls: [...state.abandonedCalls] } : {}),
     ...(state.preset ? { preset: state.preset } : {}),
     ...(state.pendingCommit ? { pendingCommit: state.pendingCommit } : {}),
     telemetry,
+    ...(state.hydrated || state.lastHydratedCheckpointSeq >= 0 || !state.legacyNativeCount
+      ? { lastNativeCheckpointSeq: state.lastHydratedCheckpointSeq } : {}),
   };
 }
 
 function persistStateBestEffort(state: SessionState): void {
+  if (state.disposed || state.isActive?.() === false || state.stateReadError) return;
   try {
     writePersistedState(state.directory, buildPersistedPayload(state));
   } catch {
     // Best-effort telemetry persistence must never crash an active agent turn.
   }
+}
+
+function seedNonImageDigestsFromPending(state: SessionState, pending: PendingSurfaceCommit | undefined): void {
+  for (const edit of pending?.edits ?? []) {
+    edit.expectedFingerprints?.forEach((fp, i) => {
+      const id = edit.expectedMessageIds?.[i];
+      const expectedMsg = parseExpectedMessage(fp);
+      if (id && expectedMsg && !state.syncedNonImageDigestByMessageId.has(id))
+        state.syncedNonImageDigestByMessageId.set(id, nonImageFingerprint(expectedMsg));
+    });
+  }
+}
+
+function drainHydratedCheckpoints(state: SessionState): void {
+  for (const seq of [...state.unhydratedCheckpoints].sort((a, b) => a - b)) {
+    if (seq <= state.lastHydratedCheckpointSeq) continue;
+    if (state.liveCountedCheckpoints.has(seq)) {
+      state.lastHydratedCheckpointSeq = seq;
+      continue;
+    }
+    if (state.legacyNativeCount > 0) state.legacyNativeCount--;
+    // Historical checkpoints contribute telemetry without resetting the live
+    // policy baseline reconstructed from assistant usage during hydration.
+    else state.persistedTelemetry.nativeCompactions++;
+    state.lastHydratedCheckpointSeq = seq;
+  }
+  state.unhydratedCheckpoints.clear();
+  state.liveCountedCheckpoints.clear();
+}
+
+function recoverPersistedState(state: SessionState): boolean {
+  if (!state.stateReadError) return true;
+  const { state: persisted, readError } = readPersistedState(state.directory);
+  if (readError) {
+    state.stateReadError = readError;
+    return false;
+  }
+  state.stateReadError = undefined;
+  state.frozen = persisted.frozen;
+  if (persisted.preset) {
+    state.preset = persisted.preset;
+    state.core.setPreset(persisted.preset);
+  }
+  for (const call of persisted.abandonedCalls ?? []) state.abandonedCalls.add(call);
+  for (const [k, v] of Object.entries(persisted.publishedSummaryTxByReplacement ?? {})) {
+    if (!state.publishedSummaryTxByReplacement.has(k)) state.publishedSummaryTxByReplacement.set(k, v);
+  }
+  for (const [k, v] of Object.entries(persisted.publishedSummaryMsgByReplacement ?? {})) {
+    if (!state.publishedSummaryMsgByReplacement.has(k)) state.publishedSummaryMsgByReplacement.set(k, v);
+  }
+  for (const id of persisted.canceledReplacements ?? []) state.canceledReplacements.add(id);
+  if (!state.pendingCommit && persisted.pendingCommit) {
+    state.pendingCommit = persisted.pendingCommit;
+    seedNonImageDigestsFromPending(state, state.pendingCommit);
+  }
+  if (persisted.telemetry) {
+    state.persistedTelemetry = { ...persisted.telemetry };
+  }
+  if (persisted.lastNativeCheckpointSeq !== undefined) {
+    state.lastHydratedCheckpointSeq = Math.max(state.lastHydratedCheckpointSeq, persisted.lastNativeCheckpointSeq);
+    state.legacyNativeCount = 0;
+  } else if (persisted.telemetry?.nativeCompactions) {
+    state.legacyNativeCount = Math.max(state.legacyNativeCount, persisted.telemetry.nativeCompactions);
+  }
+  if (state.hydrated) drainHydratedCheckpoints(state);
+  return true;
 }
 
 function extractMessageFromEvent(event: Host): Host | undefined {
@@ -292,12 +493,58 @@ function extractMessageFromEvent(event: Host): Host | undefined {
 }
 
 function recordEventIndex(state: SessionState, event: Host): void {
+  if (Number.isSafeInteger(event.seq)) state.maxSeenSeq = Math.max(state.maxSeenSeq, event.seq);
+  if (event.type === 'compaction/prune' && Array.isArray(event.data?.shadowedSeqs)) {
+    for (const seq of event.data.shadowedSeqs) if (Number.isSafeInteger(seq)) state.prunedSourceSeqs.add(seq);
+  }
+  if (event.type === 'image/offload' && Array.isArray(event.data?.targets)) {
+    for (const target of event.data.targets) {
+      if (!Number.isSafeInteger(target?.seq)) continue;
+      state.imageOffloadedSeqs.add(target.seq);
+      const id = state.messageIdBySeq.get(target.seq);
+      if (id && state.seqByMessageId.get(id) === target.seq) state.imageOffloadedMessageIds.add(id);
+    }
+  }
   const msg = extractMessageFromEvent(event);
+  if (event.surfaceOp?.op === 'replace' && Array.isArray(event.sourceEventSeqs) &&
+      event.sourceEventSeqs.length === 1 && Number.isSafeInteger(event.sourceEventSeqs[0]) &&
+      Number.isSafeInteger(event.seq)) {
+    const source = event.sourceEventSeqs[0];
+    state.replacedBySeq.set(source, event.seq);
+    if (event.type === 'tool/result' && msg?.role === 'tool' && state.prunedSourceSeqs.has(source) &&
+        state.messageIdBySeq.get(source) === String(msg.id) &&
+        state.toolCallBySeq.get(source) === String(msg.toolCallId) && !state.prunedResultSeqs.has(event.seq)) {
+      state.prunedResultSeqs.add(event.seq);
+      state.prunedResultDigestBySeq.set(event.seq, canonicalJson(msg.content));
+    }
+  }
   if (msg?.id !== undefined && Number.isSafeInteger(event.seq)) {
     const id = String(msg.id);
-    state.seqByMessageId.set(id, event.seq);
+    if (event.seq >= (state.seqByMessageId.get(id) ?? -1)) {
+      state.seqByMessageId.set(id, event.seq);
+      if (state.imageOffloadedSeqs.has(event.seq)) state.imageOffloadedMessageIds.add(id);
+      else state.imageOffloadedMessageIds.delete(id);
+    }
     state.messageIdBySeq.set(event.seq, id);
+    if (msg.role === 'tool' && msg.toolCallId !== undefined) {
+      const call = String(msg.toolCallId);
+      state.toolCallBySeq.set(event.seq, call);
+      if (event.seq > (state.resultSeqByCall.get(call) ?? -1)) state.resultSeqByCall.set(call, event.seq);
+    }
   }
+}
+
+function resolveCurrentSeq(state: SessionState, seq: number, surfacePosBySeq: Map<number, number>): number | undefined {
+  const id = state.messageIdBySeq.get(seq);
+  const maxHops = state.replacedBySeq.size;
+  for (let hops = 0; hops <= maxHops; hops++) {
+    if (surfacePosBySeq.has(seq)) return seq;
+    const replacement = state.replacedBySeq.get(seq);
+    if (replacement === undefined || replacement <= seq || !state.prunedResultSeqs.has(replacement) ||
+        !id || state.messageIdBySeq.get(replacement) !== id) return undefined;
+    seq = replacement;
+  }
+  return undefined;
 }
 
 function inheritedEventCutoff(session: Host | undefined): number {
@@ -305,18 +552,30 @@ function inheritedEventCutoff(session: Host | undefined): number {
   return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
 
-function hydrateFromEvents(state: SessionState, events: Host[], session?: Host, complete = true): void {
+function hydrateFromEvents(state: SessionState, events: Host[], session?: Host, complete = true, fullLog = true): void {
+  if (!state.isActive()) return;
+  recoverPersistedState(state);
   const inheritedCutoff = inheritedEventCutoff(session);
   for (const event of events) {
     recordEventIndex(state, event);
     const seq = Number.isSafeInteger(event?.seq) ? (event.seq as number) : -1;
+    if (fullLog && seq === state.contiguousIndexedSeq + 1) state.contiguousIndexedSeq = seq;
     if (event?.type === 'assistant/message' && seq >= inheritedCutoff && seq > state.lastObservedUsageSeq) {
       if (observeUsage(state.core, event.data?.usage)) {
         state.lastObservedUsageSeq = seq;
       }
     }
+    if (event.type === 'user/message' && isDshCompactionCheckpoint(event.data) && seq >= inheritedCutoff) {
+      state.unhydratedCheckpoints.add(seq);
+    }
   }
-  if (complete) state.hydrated = true;
+  if (complete) {
+    state.hydrated = true;
+    if (!state.stateReadError) {
+      drainHydratedCheckpoints(state);
+      if (state.isActive()) persistStateBestEffort(state);
+    }
+  }
 }
 
 function hydrateSyncFromSession(state: SessionState, session: Host): void {
@@ -335,7 +594,7 @@ function hydrateSyncFromSession(state: SessionState, session: Host): void {
       if (event) events.push(event);
     }
     // Surface-only fallback cannot see compacted-away assistant events; leave hydrated=false if readEvents exists.
-    hydrateFromEvents(state, events, session, typeof session?.readEvents !== 'function');
+    hydrateFromEvents(state, events, session, typeof session?.readEvents !== 'function', false);
   }
 }
 
@@ -345,13 +604,11 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
     if (!state.hydrating) {
       state.hydrating = Promise.resolve(session.readEvents())
         .then((events: Host[]) => {
-          if (Array.isArray(events)) {
-            hydrateFromEvents(state, events, session, true);
-          } else {
-            state.hydrated = true;
-          }
+          if (!state.isActive()) return;
+          hydrateFromEvents(state, Array.isArray(events) ? events : [], session, true);
         })
         .catch((err) => {
+          if (!state.isActive()) return;
           state.hydrating = undefined;
           throw err;
         });
@@ -363,7 +620,7 @@ async function ensureHydrated(state: SessionState, session: Host): Promise<void>
 }
 
 /** Translate one DSH surface message into the canonical Penro Loop SPI Message. */
-export function publicMessage(message: Host, core: PenroLoop): Message {
+export function publicMessage(message: Host, core: PenroLoop, ownedSummary = true): Message {
   const id = String(message.id);
   const blocks = dshBlocks(message);
   const content: MessageContent =
@@ -390,22 +647,23 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
     ? Object.fromEntries(
         blocks
           .filter((b) => b.type === 'tool-call')
-          .map((b) => [
-            String(b.id),
-            `${b.name} ${typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments ?? {})}`,
-          ]),
+          .map((b) => {
+            const args = safeParseJson(b.arguments ?? {});
+            const serialized = typeof args === 'string' ? b.arguments : canonicalJson(args);
+            return [String(b.id), `${b.name} ${serialized}`];
+          }),
       )
     : undefined;
   const bodyContent =
     isAssistant && calls.length && blocks.some((b) => b.type !== 'tool-call' && b.type !== 'reasoning')
-      ? JSON.stringify(blocks.filter((b) => b.type !== 'tool-call' && b.type !== 'reasoning'))
+      ? canonicalJson(blocks.filter((b) => b.type !== 'tool-call' && b.type !== 'reasoning'))
       : undefined;
 
   let replacement: string | undefined;
   if (isPenroSummary(message)) {
     const candidate = String(message.source.replacementId);
     // Guard forked/inherited summaries whose parent archive does not belong to this session.
-    if (core.historicalNode(candidate)) {
+    if (ownedSummary && core.historicalNode(candidate)?.text !== undefined) {
       replacement = candidate;
     }
   } else if (isDshCompactionCheckpoint(message)) {
@@ -417,13 +675,11 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
   }
 
   // Only genuine human prompts (or unlabelled user messages) keep role='user' so host reminders
-  // like repeat-tool-reminder can never steal latest-user protection from the actual human request.
+  // and unmapped compaction checkpoints can never steal latest-user protection from the actual human request.
   const sourceKind = message?.source?.kind;
   const isHostInjectedUserNotice =
     message.role === 'user' &&
     !replacement &&
-    !isPenroSummary(message) &&
-    !isDshCompactionCheckpoint(message) &&
     typeof sourceKind === 'string' &&
     sourceKind !== 'user';
   const role =
@@ -438,11 +694,11 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
     role,
     content,
     calls,
-    bodyContent,
-    callContents,
-    replacement,
+    ...(bodyContent !== undefined ? { bodyContent } : {}),
+    ...(callContents !== undefined ? { callContents } : {}),
+    ...(replacement !== undefined ? { replacement } : {}),
     ...(message.role === 'tool' && message.isError === true ? { isError: true } : {}),
-    resultFor: message.role === 'tool' ? String(message.toolCallId) : undefined,
+    ...(message.role === 'tool' ? { resultFor: String(message.toolCallId) } : {}),
   };
 }
 
@@ -507,14 +763,64 @@ function updateNodeCounts(state: SessionState, nodes: readonly Node[]): void {
 function syncSessionMessages(session: Host, state: SessionState): Node[] {
   hydrateSyncFromSession(state, session);
   const derived: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
+  const liveResults = new Set<string>();
+  const open = new Set<string>();
+  for (const msg of derived) {
+    if (msg.role === 'assistant') {
+      for (const block of dshBlocks(msg)) if (block.type === 'tool-call') open.add(String(block.id));
+    } else if (msg.role === 'tool') {
+      liveResults.add(String(msg.toolCallId));
+      open.delete(String(msg.toolCallId));
+    } else if (isDshCompactionCheckpoint(msg) && !publicMessage(msg, state.core).replacement) {
+      // The checkpoint may have landed while this adapter was detached.
+      for (const call of open) state.abandonedCalls.add(call);
+      open.clear();
+    }
+  }
+  const abandoned = new Set(state.abandonedCalls);
+  for (const call of liveResults) abandoned.delete(call);
   const records: Message[] = [];
+  const digests = new Map<string, string>();
+  const seenOwnedReplacements = new Set<string>();
   for (const msg of derived) {
     if (isPenroNotice(msg) || isPenroDeleted(msg) || isProtectedHostContext(msg)) continue;
-    records.push(publicMessage(msg, state.core));
+    const seq = state.seqByMessageId.get(String(msg.id));
+    const ownedSummary = isOwnedPenroSummary(msg, seq, session, state, seenOwnedReplacements);
+    let projected = msg;
+    if (abandoned.size && msg.role === 'assistant' &&
+        dshBlocks(msg).some((b) => b.type === 'tool-call' && abandoned.has(String(b.id)))) {
+      const content = dshBlocks(msg).filter((b) => b.type !== 'tool-call' || !abandoned.has(String(b.id)));
+      if (!content.length) continue;
+      projected = { ...msg, content };
+    }
+    const record = publicMessage(projected, state.core, ownedSummary);
+    const digest = nonImageFingerprint(msg);
+    const previous = state.syncedNonImageDigestByMessageId.get(record.id);
+    const pruned = seq !== undefined && state.prunedResultSeqs.has(seq) && msg.role === 'tool' &&
+      state.prunedResultDigestBySeq.get(seq) === canonicalJson(msg.content);
+    const offloaded = (seq !== undefined ? state.imageOffloadedSeqs.has(seq) :
+      state.imageOffloadedMessageIds.has(record.id)) || hasOffloadedImage(msg);
+    if (offloaded && previous === digest) {
+      if (seq !== undefined) state.imageOffloadedSeqs.add(seq);
+      state.imageOffloadedMessageIds.add(record.id);
+      record.representationDowngrade = true;
+    } else if (pruned) {
+      record.representationDowngrade = true;
+    }
+    digests.set(record.id, digest);
+    records.push(record);
   }
   const nodes = state.core.sync(records);
+  for (const [id, digest] of digests) state.syncedNonImageDigestByMessageId.set(id, digest);
   updateNodeCounts(state, nodes);
   return nodes;
+}
+
+interface SummaryEntry {
+  seq: number;
+  txId?: string;
+  callId?: string;
+  sessionId?: string;
 }
 
 interface SurfaceIndex {
@@ -523,29 +829,58 @@ interface SurfaceIndex {
   msgs: Host[];
   msgBySeq: Map<number, Host>;
   summarySeqByReplacement: Map<string, number>;
+  summaryEntriesByReplacement: Map<string, SummaryEntry[]>;
+  callsAtPos: Map<number, string[]>;
+  resultCallAtPos: Map<number, string>;
+  resultPositionsByCallId: Map<string, number[]>;
 }
 
 function buildSurfaceIndex(session: Host, state: SessionState): SurfaceIndex {
-  const order: number[] = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : [];
+  const nodes = session.surface?.nodes;
+  const order: number[] = Array.isArray(nodes) ? [...nodes] : [];
   const posBySeq = new Map<number, number>();
-  for (let i = 0; i < order.length; i++) posBySeq.set(order[i], i);
-
-  const msgs: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
   const msgBySeq = new Map<number, Host>();
+  const msgs: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
+  const derivedById = new Map(msgs.map((msg) => [String(msg.id), msg]));
+  const seenOwnedReplacements = new Set<string>();
   const summarySeqByReplacement = new Map<string, number>();
-  for (const msg of msgs) {
-    const seq = state.seqByMessageId.get(String(msg.id));
-    if (!Number.isSafeInteger(seq)) continue;
-    msgBySeq.set(seq!, msg);
-    if (isPenroSummary(msg)) {
-      summarySeqByReplacement.set(String(msg.source.replacementId), seq!);
+  const summaryEntriesByReplacement = new Map<string, SummaryEntry[]>();
+  const callsAtPos = new Map<number, string[]>();
+  const resultCallAtPos = new Map<number, string>();
+  const resultPositionsByCallId = new Map<string, number[]>();
+  for (const [pos, seq] of order.entries()) {
+    posBySeq.set(seq, pos);
+    // Recover missed events on attach, preferring the live rendering of each message.
+    const event = typeof session.eventAt === 'function' ? session.eventAt(seq) : undefined;
+    if (event) recordEventIndex(state, event);
+    const id = state.messageIdBySeq.get(seq);
+    const msg = (id === undefined ? undefined : derivedById.get(id)) ?? (event && extractMessageFromEvent(event));
+    if (!msg) continue;
+    msgBySeq.set(seq, msg);
+    if (msg.role === 'assistant') {
+      const calls = dshBlocks(msg).filter((b) => b.type === 'tool-call' && b.id !== undefined)
+        .map((b) => String(b.id));
+      if (calls.length) callsAtPos.set(pos, calls);
+    } else if (msg.role === 'tool' && msg.toolCallId !== undefined) {
+      const callId = String(msg.toolCallId);
+      resultCallAtPos.set(pos, callId);
+      const positions = resultPositionsByCallId.get(callId) ?? [];
+      positions.push(pos);
+      resultPositionsByCallId.set(callId, positions);
+    } else if (isOwnedPenroSummary(msg, seq, session, state, seenOwnedReplacements)) {
+      const { replacementId, txId, callId, sessionId } = msg.source;
+      summarySeqByReplacement.set(replacementId, seq);
+      const entries = summaryEntriesByReplacement.get(replacementId) ?? [];
+      entries.push({ seq, txId, callId, sessionId });
+      summaryEntriesByReplacement.set(replacementId, entries);
     } else if (isDshCompactionCheckpoint(msg)) {
       const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
       const repl = state.core.replacementFor(key);
-      if (repl) summarySeqByReplacement.set(repl, seq!);
+      if (repl) summarySeqByReplacement.set(repl, seq);
     }
   }
-  return { order, posBySeq, msgs, msgBySeq, summarySeqByReplacement };
+  return { order, posBySeq, msgs, msgBySeq, summarySeqByReplacement, summaryEntriesByReplacement,
+    callsAtPos, resultCallAtPos, resultPositionsByCallId };
 }
 
 function nodeSurfacePositions(node: Node, state: SessionState, index: SurfaceIndex): number[] {
@@ -582,15 +917,9 @@ function validateToolClosure(
   const callsInside = new Set<string>();
   const resultsInside = new Set<string>();
   for (let p = minPos; p <= maxPos; p++) {
-    const msg = index.msgBySeq.get(index.order[p]);
-    if (!msg) continue;
-    if (msg.role === 'assistant') {
-      for (const b of dshBlocks(msg)) {
-        if (b.type === 'tool-call' && b.id !== undefined) callsInside.add(String(b.id));
-      }
-    } else if (msg.role === 'tool' && msg.toolCallId !== undefined) {
-      resultsInside.add(String(msg.toolCallId));
-    }
+    for (const callId of index.callsAtPos.get(p) ?? []) callsInside.add(callId);
+    const result = index.resultCallAtPos.get(p);
+    if (result !== undefined) resultsInside.add(result);
   }
   // Ensure no tool/result inside the span loses its owning assistant call outside, and no call inside strands a result outside.
   for (const callId of resultsInside) {
@@ -598,56 +927,114 @@ function validateToolClosure(
       throw Error(`Cannot replace partial tool pair: result ${callId} has its call outside the selected span.`);
     }
   }
-  for (let p = 0; p < index.order.length; p++) {
-    if (p >= minPos && p <= maxPos) continue;
-    const msg = index.msgBySeq.get(index.order[p]);
-    if (msg?.role === 'tool' && msg.toolCallId !== undefined) {
-      const cid = String(msg.toolCallId);
-      if (callsInside.has(cid) && cid !== activeCallId) {
-        throw Error(`Cannot replace partial tool pair: call ${cid} has a surviving result outside the selected span.`);
-      }
+  for (const callId of callsInside) {
+    if (callId === activeCallId) continue;
+    if (!resultsInside.has(callId)) {
+      throw Error(`Cannot replace partial tool pair: call ${callId} has no result inside the selected span.`);
+    }
+    const positions = index.resultPositionsByCallId.get(callId) ?? [];
+    if (positions.some((pos) => pos < minPos || pos > maxPos)) {
+      throw Error(`Cannot replace partial tool pair: call ${callId} has a surviving result outside the selected span.`);
     }
   }
 }
 
-function mapSurfaceSpanForSources(
-  sources: readonly string[],
-  beforeNodes: readonly Node[],
-  session: Host,
-  state: SessionState,
-  activeCallId?: string,
-  precomputedIndex?: SurfaceIndex,
-): { startSeq: number; endSeq: number } {
-  const byId = new Map(beforeNodes.map((n) => [n.id, n]));
-  const index = precomputedIndex ?? buildSurfaceIndex(session, state);
+interface SurfaceSpan {
+  start: number;
+  end: number;
+  self: boolean;
+  summary: boolean;
+  summaryNode?: Node;
+}
 
-  let minPos = Infinity;
-  let maxPos = -1;
-  for (const sourceId of sources) {
-    const node = byId.get(sourceId);
-    if (!node) throw Error(`Cannot map Penro node ${sourceId} onto DSH session surface.`);
-    const positions = nodeSurfacePositions(node, state, index);
-    if (!positions.length) throw Error(`Missing DSH sequence mapping for Penro node ${sourceId}.`);
-    for (const pos of positions) {
-      if (pos < minPos) minPos = pos;
-      if (pos > maxPos) maxPos = pos;
+type SurfacePart = { seqs: number[]; kind: 'summary' | 'delete' | 'receipt'; summaryNode?: Node };
+
+function supportsAtomicBatchAppend(session: Host): boolean {
+  const surface = session.surface ?? {};
+  return typeof session.append === 'function' && (session.supportsBatchAppend === true ||
+    (session.supportsBatchAppend !== false && 'replaceGeneration' in surface && 'contentGeneration' in surface));
+}
+
+function requireAtomicAppend(session: Host, count: number): void {
+  if (count > 1 && !supportsAtomicBatchAppend(session)) {
+    throw Error('Replacement not applied: this DSH host does not support atomic multi-operation surface commits. Use a batch-capable host.');
+  }
+}
+
+function isPreservableBootstrapPrompt(index: SurfaceIndex, segment: number[]): boolean {
+  const prompt = segment.length === 1 ? index.msgBySeq.get(segment[0]) : undefined;
+  if (prompt?.role !== 'user' || (prompt.source?.kind && prompt.source.kind !== 'user')) return false;
+  const isTextOnly = typeof prompt.content === 'string' ||
+    (Array.isArray(prompt.content) && prompt.content.every((block) => block?.type === 'text'));
+  return isTextOnly && textBlocks(prompt.content).length <= 2000;
+}
+
+// Preflight and publication must agree on protected anchors, notices and receipts.
+function planSurfaceOperations(index: SurfaceIndex, spans: SurfaceSpan[], receipt: boolean) {
+  const parts: SurfacePart[] = [];
+  const preservedSeqs = new Set<number>();
+  const claimed = new Set<number>();
+  for (const span of spans) {
+    if (span.start < 0) continue;
+    for (let i = span.start; i <= span.end; i++) claimed.add(index.order[i]);
+  }
+  for (const span of spans) {
+    if (span.start < 0) {
+      parts.push({ seqs: [], kind: 'summary', summaryNode: span.summaryNode });
+      continue;
     }
-  }
-  if (maxPos < minPos || !Number.isFinite(minPos)) {
-    throw Error('Selected replacement range resolved to an empty DSH surface span.');
-  }
-
-  validateToolClosure(index, minPos, maxPos, activeCallId);
-
-  // If the range includes the executing penro_context call, its tool/result will land immediately after.
-  if (activeCallId) {
-    const tailMsg = index.msgBySeq.get(index.order[maxPos]);
-    const callsSelf = dshBlocks(tailMsg).some((b) => b.type === 'tool-call' && String(b.id) === activeCallId);
-    if (callsSelf) {
-      return { startSeq: index.order[minPos], endSeq: -1 };
+    let start = span.start;
+    if (span.self) {
+      while (start > 0) {
+        const seq = index.order[start - 1];
+        const msg = index.msgBySeq.get(seq);
+        if (claimed.has(seq) || !msg || (!isPenroNotice(msg) && !isPenroDeleted(msg))) break;
+        start--;
+      }
     }
+    let segment: number[] = [];
+    for (let i = start; i <= span.end; i++) {
+      const seq = index.order[i];
+      const msg = index.msgBySeq.get(seq);
+      if (!msg || !isProtectedHostContext(msg)) {
+        segment.push(seq);
+        continue;
+      }
+      // Preserve a tiny prompt ahead of bootstrap anchors to keep their KV prefix warm.
+      if (isPreservableBootstrapPrompt(index, segment)) preservedSeqs.add(segment[0]);
+      else if (segment.length) parts.push({ seqs: segment, kind: 'delete' });
+      segment = [];
+    }
+    if (!segment.length) continue;
+    const next = index.msgBySeq.get(index.order[span.end + 1]);
+    if (!span.self && next && isProtectedHostContext(next) && isPreservableBootstrapPrompt(index, segment)) {
+      preservedSeqs.add(segment[0]);
+      if (span.summary) parts.push({ seqs: [], kind: 'summary', summaryNode: span.summaryNode });
+      continue;
+    }
+    if (span.summary) {
+      parts.push({ seqs: segment, kind: 'summary', summaryNode: span.summaryNode });
+    } else if (span.self && receipt) {
+      // A contiguous deletion and the consuming call can share one receipt replacement.
+      const previous = parts.at(-1);
+      if (parts.length === 1 && previous?.kind === 'delete' &&
+          index.posBySeq.get(previous.seqs.at(-1)!) === start - 1) {
+        parts.pop();
+        segment = previous.seqs.concat(segment);
+      }
+      parts.push({ seqs: segment, kind: 'receipt' });
+      receipt = false;
+    } else parts.push({ seqs: segment, kind: 'delete' });
   }
-  return { startSeq: index.order[minPos], endSeq: index.order[maxPos] };
+  if (receipt) parts.push({ seqs: [], kind: 'receipt' });
+  return { parts, preservedSeqs };
+}
+
+function spanMessageSeqs(index: SurfaceIndex, start: number, end: number): number[] {
+  return index.order.slice(start, end + 1).filter((seq) => {
+    const msg = index.msgBySeq.get(seq);
+    return msg && !isProtectedHostContext(msg);
+  });
 }
 
 function preflightRequestedChanges(
@@ -656,156 +1043,499 @@ function preflightRequestedChanges(
   session: Host,
   state: SessionState,
   activeCallId: string,
-): void {
-  if (!Array.isArray(changes)) return;
-  const ids = beforeNodes.map((n) => n.id);
+): { edits: Omit<PendingEdit, 'replacement'>[]; retainedNodeIds: Set<string> } {
+  const retainedNodeIds = new Set<string>();
+  const empty = { edits: [], retainedNodeIds };
+  if (!Array.isArray(changes) || !changes.length) return empty;
+  const tailIndex = beforeNodes.length - 1;
+  const tail = beforeNodes.at(-1);
+  if (!tail?.messages?.[0]?.calls?.includes(activeCallId)) return empty; // Core rejects a missing self call.
+
+  // Hosted corrections only replace the executing call. Ordinary changes also
+  // consume that call in a final deletion, with its result arriving after execute.
+  const correction = state.core.preset === 'experimental' && changes[0]?.correction === true;
+  if (correction && changes.length !== 1) return empty;
+
+  const positionsById = new Map(beforeNodes.map((n, i) => [n.id, i]));
+  const normalizedRanges: { start: number; end: number; summary: boolean }[] = [];
+  if (!correction) {
+    const claimedNodes = new Set<number>([tailIndex]);
+    for (const change of changes) {
+      const start = positionsById.get(change?.start_id);
+      const end = positionsById.get(change?.end_id ?? change?.start_id);
+      if (start === undefined || end === undefined || end < start) return empty; // Core reports the range error.
+      for (let i = start; i <= end; i++) {
+        if (claimedNodes.has(i)) return empty; // Core reports overlapping or self-consuming ranges.
+        claimedNodes.add(i);
+      }
+      normalizedRanges.push({ start, end, summary: change.text !== null });
+    }
+  }
+
   const index = buildSurfaceIndex(session, state);
-  for (const change of changes) {
-    if (!change || typeof change !== 'object') continue;
-    const startId = (change as Host).start_id;
-    const endId = (change as Host).end_id ?? startId;
-    if (typeof startId !== 'string' || typeof endId !== 'string') continue;
-    const sIdx = ids.indexOf(startId);
-    const eIdx = ids.indexOf(endId);
-    if (sIdx < 0 || eIdx < sIdx) continue; // Let core.replace report its canonical range error.
-    const sources = ids.slice(sIdx, eIdx + 1);
-    mapSurfaceSpanForSources(sources, beforeNodes, session, state, activeCallId, index);
+  const spans: SurfaceSpan[] = [];
+  const claimedSurfacePos = new Set<number>();
+  function mapSpan(nodes: readonly Node[], self: boolean, summary: boolean): boolean {
+    let start = Infinity;
+    let end = -1;
+    for (const node of nodes) {
+      const positions = nodeSurfacePositions(node, state, index);
+      if (!positions.length) throw Error(`Missing DSH sequence mapping for Penro node ${node.id}.`);
+      for (const pos of positions) {
+        start = Math.min(start, pos);
+        end = Math.max(end, pos);
+      }
+    }
+    for (let pos = start; pos <= end; pos++) {
+      if (claimedSurfacePos.has(pos)) return false;
+      claimedSurfacePos.add(pos);
+    }
+    validateToolClosure(index, start, end, activeCallId);
+    spans.push({ start, end, self, summary });
+    return true;
+  }
+
+  for (const range of normalizedRanges) {
+    if (!mapSpan(beforeNodes.slice(range.start, range.end + 1), false, range.summary)) return empty;
+  }
+  if (!mapSpan([tail], true, correction)) return empty;
+  const { parts, preservedSeqs } = planSurfaceOperations(index, spans, true);
+  requireAtomicAppend(session, parts.length);
+  if (preservedSeqs.size) for (const node of beforeNodes) {
+    const positions = nodeSurfacePositions(node, state, index);
+    if (positions.length && positions.every((pos) => preservedSeqs.has(index.order[pos])))
+      retainedNodeIds.add(node.id);
+  }
+  const edits = spans.map(({ start, end, self }) => {
+    const expectedSeqs = spanMessageSeqs(index, start, end);
+    return {
+      startSeq: index.order[start],
+      endSeq: self ? -1 : index.order[end],
+      expectedSeqs,
+      expectedMessageIds: expectedSeqs.map((seq) => String(index.msgBySeq.get(seq)!.id)),
+      expectedFingerprints: expectedSeqs.map((seq) => {
+        const msg = index.msgBySeq.get(seq)!;
+        return messageSemanticFingerprint(publicMessage(msg, state.core, isOwnedPenroSummary(msg, seq, session, state)));
+      }),
+      preservedSeqs: expectedSeqs.filter((seq) => preservedSeqs.has(seq)),
+    };
+  });
+  return { edits, retainedNodeIds };
+}
+
+type SurfaceOp = [type: string, data: Host, opts: Host];
+
+function appendSurfaceBatch(session: Host, state: SessionState, ops: SurfaceOp[]): void {
+  if (!ops.length) return;
+  requireAtomicAppend(session, ops.length);
+  const events: Host[] = ops.length === 1 ? [session.append(...ops[0])] : session.append(ops);
+  for (const event of events) recordEventIndex(state, event);
+}
+
+function confirmPendingCommit(state: SessionState, pending: PendingSurfaceCommit): void {
+  if (!pending.policyCommit) return;
+  hostInternals.get(state.core)?.confirmReplace(pending.policyCommit);
+  pending.policyCommit = undefined;
+}
+
+function clearPending(state: SessionState): void {
+  state.pendingCommit = undefined;
+  state.lastNoticeSeq = undefined;
+  persistStateBestEffort(state);
+}
+
+function recordCanceled(
+  state: SessionState, pending: PendingSurfaceCommit, published?: ReadonlySet<string>,
+): void {
+  for (const edit of pending.edits) {
+    if (!edit.replacement) continue;
+    if (published?.has(edit.replacement)) continue;
+    state.canceledReplacements.add(edit.replacement);
   }
 }
 
-/** Flush queued DSH surfaceOp replacements safely at agent/pre-step (after tool/result settles). */
-export function flushPendingSurfaceCommit(
+function recordInactiveCanceled(state: SessionState, pending: PendingSurfaceCommit): void {
+  const internal = hostInternals.get(state.core);
+  for (const edit of pending.edits) {
+    if (!edit.replacement) continue;
+    if (state.publishedSummaryTxByReplacement.has(edit.replacement)) continue;
+    if (internal?.isActiveReplacement(edit.replacement)) continue;
+    state.canceledReplacements.add(edit.replacement);
+  }
+}
+
+function reconcileStaleCommit(session: Host, state: SessionState, sync = true): false {
+  const pending = state.pendingCommit;
+  if (pending) {
+    recordCanceled(state, pending);
+    hostInternals.get(state.core)?.discardPending(pending.callId, pending.commit);
+  }
+  state.noticeKind = '';
+  state.lastAction = 'Reconciled stale surface commit';
+  clearPending(state);
+  if (sync) syncSessionMessages(session, state);
+  return false;
+}
+
+function callsTool(message: Host, callId: string): boolean {
+  return message.role === 'assistant' && dshBlocks(message).some((b) =>
+    b.type === 'tool-call' && String(b.id) === callId);
+}
+
+function pendingSpanStillLive(pending: PendingSurfaceCommit, replacementId: string, index: SurfaceIndex, state: SessionState) {
+  const edit = editsByReplacement(pending).get(replacementId);
+  if (!edit || edit.insertAfter) return false;
+  return resolveCurrentSeq(state, edit.startSeq, index.posBySeq) !== undefined &&
+    (edit.endSeq === -1 || resolveCurrentSeq(state, edit.endSeq, index.posBySeq) !== undefined);
+}
+
+function isSummaryPublishedForPending(
+  pending: PendingSurfaceCommit, replacementId: string, index: SurfaceIndex, session: Host, state: SessionState,
+): boolean {
+  const entries = index.summaryEntriesByReplacement.get(replacementId) ?? [];
+  return entries.some((entry) => {
+    if (pending.txId) return entry.txId === pending.txId;
+    if (entry.seq < inheritedEventCutoff(session)) return false;
+    return pending.originSeq === undefined ? !pendingSpanStillLive(pending, replacementId, index, state) :
+      entry.seq > pending.originSeq;
+  });
+}
+
+function hasPendingReceipt(pending: PendingSurfaceCommit, index: SurfaceIndex, session: Host, state: SessionState): boolean {
+  return index.msgs.some((msg) => {
+    if (msg.source?.kind !== PLUGIN_SOURCE_KIND || msg.source?.isReceipt !== true) return false;
+    if (pending.txId) return msg.source.txId === pending.txId;
+    const seq = state.seqByMessageId.get(String(msg.id));
+    return seq !== undefined && seq >= inheritedEventCutoff(session) &&
+      (msg.source.callId === pending.callId || textBlocks(msg.content) === receiptMessage(pending.receipt));
+  });
+}
+
+function pendingApplied(pending: PendingSurfaceCommit, index: SurfaceIndex, session: Host, state: SessionState): boolean {
+  const receipt = hasPendingReceipt(pending, index, session, state);
+  const summaries = [...editsByReplacement(pending).keys()];
+  const allSummariesPublished = summaries.every((id) =>
+    isSummaryPublishedForPending(pending, id, index, session, state));
+  if (!allSummariesPublished || index.msgs.some((msg) => callsTool(msg, pending.callId) ||
+      (msg.role === 'tool' && String(msg.toolCallId) === pending.callId))) return false;
+  if (pending.txId) {
+    if (!receipt) return false;
+    for (const edit of pending.edits) {
+      if (edit.insertAfter) continue;
+      const preserved = new Set(edit.preservedSeqs);
+      if ((edit.expectedSeqs ?? [edit.startSeq, edit.endSeq]).some((seq) => seq >= 0 &&
+          !preserved.has(seq) && resolveCurrentSeq(state, seq, index.posBySeq) !== undefined)) return false;
+    }
+  }
+  return receipt || summaries.length > 0;
+}
+
+type FlushPosition = { turn?: number; step?: number; hasUserPrompt?: boolean; incomingCallId?: string };
+
+function isAbandonedCall(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex, position: FlushPosition) {
+  const call = index.msgs.findLast((msg) => callsTool(msg, pending.callId));
+  const callSeq = call ? state.seqByMessageId.get(String(call.id)) : undefined;
+  const callPos = callSeq === undefined ? undefined : index.posBySeq.get(callSeq);
+  if (callSeq === undefined || callPos === undefined ||
+      (state.resultSeqByCall.get(pending.callId) ?? -1) >= callSeq ||
+      (position.incomingCallId !== undefined && position.incomingCallId !== pending.callId) ||
+      position.hasUserPrompt ||
+      (Number.isSafeInteger(pending.originTurn) && Number.isSafeInteger(position.turn) &&
+       position.turn! > pending.originTurn!)) return true;
+  return index.order.slice(callPos + 1).some((seq) => {
+    const msg = index.msgBySeq.get(seq);
+    if (!msg || isProtectedHostContext(msg)) return false;
+    return msg.role === 'assistant' || (msg.role === 'tool' && String(msg.toolCallId) !== pending.callId) ||
+      (msg.role === 'user' && (!msg.source?.kind || msg.source.kind === 'user'));
+  });
+}
+
+function parseExpectedMessage(raw: string): Message | undefined {
+  const parsed = safeParseJson(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const candidate = parsed as Record<string, unknown>;
+  if (typeof candidate.id !== 'string' || typeof candidate.role !== 'string' || !('content' in candidate))
+    return undefined;
+  return candidate as unknown as Message;
+}
+
+function hasValidExpectations(edit: PendingEdit): boolean {
+  return Boolean(edit.insertAfter) || Boolean(
+    edit.expectedMessageIds?.length &&
+    edit.expectedFingerprints?.length === edit.expectedMessageIds.length &&
+    edit.expectedFingerprints.every((fp) => parseExpectedMessage(fp) !== undefined),
+  );
+}
+
+/** Never derive legacy expectations from a possibly edited live interior. */
+function recoverPendingExpectations(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex): void {
+  if (pending.edits.every(hasValidExpectations)) return;
+  const archived = safeRead(() => hostInternals.get(state.core)?.pendingEditSources(pending.callId, pending.commit));
+  const result = index.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
+  for (const [i, edit] of pending.edits.entries()) {
+    if (hasValidExpectations(edit)) continue;
+    let source = archived?.[i];
+    const replacement = edit.replacement;
+    if (!source && replacement) {
+      const messages = safeRead(() => state.core.sources(replacement));
+      if (messages) source = {
+        ids: messages.map((m) => m.id), fingerprints: messages.map(messageSemanticFingerprint),
+      };
+    }
+    if (!source) continue;
+    const { ids, fingerprints } = source;
+    if (edit.endSeq === -1 && result && ids.at(-1) === String(result.id)) {
+      ids.pop();
+      fingerprints.pop();
+    }
+    edit.expectedMessageIds = ids;
+    edit.expectedFingerprints = fingerprints;
+    for (const [j, id] of ids.entries()) {
+      const expectedMsg = parseExpectedMessage(fingerprints[j]);
+      if (expectedMsg && !state.syncedNonImageDigestByMessageId.has(id))
+        state.syncedNonImageDigestByMessageId.set(id, nonImageFingerprint(expectedMsg));
+    }
+  }
+}
+
+function matchesSemanticEnvelope(live: Message, expected: Message): boolean {
+  return messageSemanticFingerprint({ ...live, content: '' }) ===
+    messageSemanticFingerprint({ ...expected, content: '' });
+}
+
+function matchesExpectedContent(
+  msg: Host, seq: number, expected: string, state: SessionState, session: Host,
+): boolean {
+  const expectedMsg = parseExpectedMessage(expected);
+  if (!expectedMsg) return false;
+  const live = publicMessage(msg, state.core, isOwnedPenroSummary(msg, seq, session, state));
+  if (messageSemanticFingerprint(live) === expected) return true;
+  if (!matchesSemanticEnvelope(live, expectedMsg)) return false;
+  if (state.prunedResultSeqs.has(seq) && msg.role === 'tool' &&
+      state.prunedResultDigestBySeq.get(seq) === canonicalJson(msg.content)) return true;
+  if (!state.imageOffloadedSeqs.has(seq) && !hasOffloadedImage(msg)) return false;
+  return dshBlocks(expectedMsg).some((block) => block.type === 'image') &&
+    nonImageFingerprint(live) === nonImageFingerprint(expectedMsg) &&
+    nonImageFingerprint(msg) === state.syncedNonImageDigestByMessageId.get(live.id);
+}
+
+function resolvePendingSpans(
   session: Host,
   state: SessionState,
-  _position: { turn: number; step: number } = { turn: 0, step: 0 },
-): boolean {
-  const pending = state.pendingCommit;
-  if (!pending) return false;
-
-  const initialIndex = buildSurfaceIndex(session, state);
-  const resultMsg = initialIndex.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
+  pending: PendingSurfaceCommit,
+  index: SurfaceIndex,
+  position: FlushPosition,
+): SurfaceSpan[] | undefined {
+  const resultMsg = index.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
+  if (resultMsg?.isError === true) return undefined;
   const resultSeq = resultMsg ? state.seqByMessageId.get(String(resultMsg.id)) : undefined;
-
-  // Preflight every edit BEFORE mutating DSH surface or clearing pendingCommit so a stale/partial plan cannot corrupt state.
-  for (const edit of pending.edits) {
-    if (edit.insertAfter && edit.summaryNode) continue;
-    const endSeq = edit.endSeq === -1 ? resultSeq : edit.endSeq;
-    if (!Number.isSafeInteger(endSeq)) {
-      throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
+  if (pending.edits.some((edit) => !edit.insertAfter && edit.endSeq === -1) && resultSeq === undefined) {
+    if (!isAbandonedCall(state, pending, index, position)) {
+      throw new PendingResultError(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
     }
-    const sIdx = initialIndex.posBySeq.get(edit.startSeq);
-    const eIdx = initialIndex.posBySeq.get(endSeq!);
-    if (sIdx === undefined || eIdx === undefined || eIdx < sIdx) {
-      throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
-    }
+    state.abandonedCalls.add(pending.callId);
+    return undefined;
   }
 
-  let receiptEmitted = false;
+  // Surface order can differ from log order after pruning.
+  recoverPendingExpectations(state, pending, index);
+  const spans: SurfaceSpan[] = [];
+  const claimed = new Set<number>();
   for (const edit of pending.edits) {
-    if (edit.insertAfter && edit.summaryNode) {
-      const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
-        kind: PLUGIN_SOURCE_KIND,
-        replacementId: edit.summaryNode.id,
-      });
-      const committed = session.append('user/message', msg, { surfaceOp: 'append' });
-      recordEventIndex(state, committed);
+    if (edit.insertAfter) {
+      if (!edit.summaryNode) return undefined;
+      spans.push({ start: -1, end: -1, self: false, summary: true, summaryNode: edit.summaryNode });
       continue;
     }
-
-    const index = buildSurfaceIndex(session, state);
-    const isSelfEnd = edit.endSeq === -1;
-    const endSeq = isSelfEnd ? resultSeq : edit.endSeq;
-    let startIdx = index.posBySeq.get(edit.startSeq) ?? -1;
-    const endIdx = index.posBySeq.get(endSeq!) ?? -1;
-    if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
-      throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
+    const self = edit.endSeq === -1;
+    const startSeq = resolveCurrentSeq(state, edit.startSeq, index.posBySeq);
+    const endSeq = self ? resultSeq : resolveCurrentSeq(state, edit.endSeq, index.posBySeq);
+    const start = startSeq === undefined ? undefined : index.posBySeq.get(startSeq);
+    const end = endSeq === undefined ? undefined : index.posBySeq.get(endSeq);
+    if (start === undefined || end === undefined || end < start) return undefined;
+    const expected = edit.expectedMessageIds;
+    const fingerprints = edit.expectedFingerprints;
+    if (!expected?.length || !fingerprints || fingerprints.length !== expected.length ||
+        (edit.expectedSeqs && edit.expectedSeqs.length !== expected.length)) return undefined;
+    const seqs = spanMessageSeqs(index, start, end);
+    const wanted = self ? [...expected, String(resultMsg?.id)] : expected;
+    if (seqs.length !== wanted.length ||
+        seqs.some((seq, i) => String(index.msgBySeq.get(seq)!.id) !== wanted[i]) ||
+        edit.expectedSeqs?.some((seq, i) => resolveCurrentSeq(state, seq, index.posBySeq) !== seqs[i])) return undefined;
+    for (const [i, fingerprint] of fingerprints.entries()) {
+      const seq = seqs[i];
+      if (!matchesExpectedContent(index.msgBySeq.get(seq)!, seq, fingerprint, state, session)) return undefined;
     }
-
-    // Absorb immediately preceding stale Penro notices or tombstones into the self-consuming edit.
-    if (isSelfEnd) {
-      while (startIdx > 0) {
-        const prevMsg = index.msgBySeq.get(index.order[startIdx - 1]);
-        if (prevMsg && (isPenroNotice(prevMsg) || isPenroDeleted(prevMsg))) {
-          startIdx -= 1;
-        } else {
-          break;
-        }
-      }
+    try {
+      validateToolClosure(index, start, end);
+    } catch {
+      return undefined;
     }
-
-    // Partition around protected host-managed anchors (system/developer updates, AGENTS.md,
-    // runtime-context, skill-catalog) so DSH never re-injects them or loses their cached prefix.
-    const spanNodes = index.order.slice(startIdx, endIdx + 1);
-    const segments: number[][] = [];
-    let currentSeg: number[] = [];
-    for (const seq of spanNodes) {
-      const msg = index.msgBySeq.get(seq);
-      if (msg && isProtectedHostContext(msg)) {
-        if (currentSeg.length) {
-          segments.push(currentSeg);
-          currentSeg = [];
-        }
-      } else {
-        currentSeg.push(seq);
-      }
+    for (const seq of index.order.slice(start, end + 1)) {
+      if (claimed.has(seq)) return undefined;
+      claimed.add(seq);
     }
-    if (currentSeg.length) segments.push(currentSeg);
-    if (!segments.length) continue;
-
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
-      const isLastSeg = i === segments.length - 1;
-      // Preserve a tiny single-message prompt sitting ahead of protected bootstrap anchors
-      // so the entire downstream bootstrap KV prefix stays warm (PenroLoop still treats it as covered).
-      if (!isLastSeg && seg.length === 1) {
-        const msg = index.msgBySeq.get(seg[0]);
-        const len = msg ? textBlocks(msg.content).length : 0;
-        if (len <= 2000) continue;
-      }
-      const surfaceIntent = {
-        surfaceOp: { op: 'replace' as const, startSeq: seg[0], endSeq: seg.at(-1)! },
-        sourceEventSeqs: seg,
-      };
-      if (isLastSeg && edit.summaryNode) {
-        const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
-          kind: PLUGIN_SOURCE_KIND,
-          replacementId: edit.summaryNode.id,
-        });
-        const committed = session.append('user/message', msg, surfaceIntent);
-        recordEventIndex(state, committed);
-      } else if (isLastSeg && isSelfEnd && pending.receipt) {
-        // Replace the self-consuming penro_context call+result directly with the user/message receipt.
-        // Using user/message (never developer/message) keeps agent/pre-step commits 100% valid in DSH v4 logs.
-        const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
-          kind: PLUGIN_SOURCE_KIND,
-          form: 'notice',
-          summary: pending.receipt.slice(0, 120),
-          isReceipt: true,
-        });
-        const committed = session.append('user/message', receiptMsg, surfaceIntent);
-        recordEventIndex(state, committed);
-        receiptEmitted = true;
-      } else {
-        const committed = session.append('user/message', makeDeletedTombstone(), surfaceIntent);
-        recordEventIndex(state, committed);
-      }
-    }
+    spans.push({ start, end, self, summary: !!edit.summaryNode, summaryNode: edit.summaryNode });
   }
+  return spans;
+}
 
-  if (pending.receipt && !receiptEmitted) {
-    const receiptMsg = makeUserMessage(receiptMessage(pending.receipt), {
+function surfaceOp(part: SurfacePart, pending: PendingSurfaceCommit, sessionId: string): SurfaceOp {
+  const { seqs, kind, summaryNode } = part;
+  const intent = seqs.length ? {
+    surfaceOp: { op: 'replace', startSeq: seqs[0], endSeq: seqs.at(-1)! },
+    sourceEventSeqs: seqs,
+  } : { surfaceOp: 'append' };
+  let msg: Host;
+  if (kind === 'summary' && summaryNode) {
+    msg = makeUserMessage(summaryMessage(summaryNode), {
+      kind: PLUGIN_SOURCE_KIND,
+      replacementId: summaryNode.id,
+      sessionId,
+      callId: pending.callId,
+      ...(pending.txId ? { txId: pending.txId } : {}),
+    });
+  } else if (kind === 'receipt') {
+    msg = makeUserMessage(receiptMessage(pending.receipt), {
       kind: PLUGIN_SOURCE_KIND,
       form: 'notice',
       summary: pending.receipt.slice(0, 120),
       isReceipt: true,
+      callId: pending.callId,
+      ...(pending.txId ? { txId: pending.txId } : {}),
     });
-    const committed = session.append('user/message', receiptMsg, { surfaceOp: 'append' });
-    recordEventIndex(state, committed);
+  } else msg = makeDeletedTombstone();
+  return ['user/message', msg, intent];
+}
+
+const TRANSIENT_HOST_CODES = new Set(['EBUSY', 'EAGAIN', 'EMFILE', 'ENFILE', 'ETIMEDOUT', 'ELOCKED', 'EIO']);
+function isTransientHostError(err: unknown): boolean {
+  const error = err as Host | undefined;
+  return error?.retryable === true || TRANSIENT_HOST_CODES.has(error?.code);
+}
+
+function refreshEventIndex(session: Host, state: SessionState): void {
+  const events = session.snapshotEvents?.();
+  if (!Array.isArray(events)) return;
+  for (const event of events) {
+    const seq = event?.seq;
+    if (state.contiguousIndexedSeq >= 0 && seq <= state.contiguousIndexedSeq) continue;
+    recordEventIndex(state, event);
+    if (seq === state.contiguousIndexedSeq + 1) state.contiguousIndexedSeq = seq;
   }
-  state.pendingCommit = undefined;
-  state.lastNoticeSeq = undefined;
-  persistStateBestEffort(state);
+}
+
+function recordPublished(
+  state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex, replacements: Iterable<string>,
+) {
+  if (!pending.txId) return;
+  for (const id of replacements) {
+    const seq = index.summarySeqByReplacement.get(id);
+    const msg = seq === undefined ? undefined : index.msgBySeq.get(seq);
+    if (!msg || msg.source?.txId !== pending.txId) continue;
+    state.publishedSummaryTxByReplacement.set(id, pending.txId);
+    state.publishedSummaryMsgByReplacement.set(id, String(msg.id));
+  }
+}
+
+function finishPublished(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex): true {
+  recordPublished(state, pending, index, editsByReplacement(pending).keys());
+  confirmPendingCommit(state, pending);
+  clearPending(state);
   return true;
+}
+
+// A partial batch must retain its published summaries without learning the
+// savings of the entire plan. This also covers a restart before error handling.
+function alignPartialPublication(state: SessionState, pending: PendingSurfaceCommit, index: SurfaceIndex, session: Host): boolean {
+  const published = new Set([...editsByReplacement(pending).keys()].filter((id) =>
+    isSummaryPublishedForPending(pending, id, index, session, state)));
+  if (!published.size && !(pending.txId && hasPendingReceipt(pending, index, session, state))) return false;
+  recordCanceled(state, pending, published);
+  hostInternals.get(state.core)?.alignPublished(pending.callId, pending.commit, published);
+  recordPublished(state, pending, index, published);
+  clearPending(state);
+  return true;
+}
+
+/** Flush queued DSH surface replacements after the tool result settles. */
+export function flushPendingSurfaceCommit(
+  session: Host,
+  state: SessionState,
+  position: FlushPosition = {},
+): boolean {
+  if (!recoverPersistedState(state)) return false;
+  const pending = state.pendingCommit;
+  if (!pending) return false;
+  // Adoption and cancellation are durable in the archive even if the last
+  // state file rename failed. Never publish an inactive transaction.
+  if (!Object.hasOwn(state.core.receipts, pending.callId)) {
+    recordInactiveCanceled(state, pending);
+    clearPending(state);
+    return false;
+  }
+
+  if ((pending.replaceGeneration !== undefined && pending.replaceGeneration !== session.surface?.replaceGeneration) ||
+      (pending.contentGeneration !== undefined && pending.contentGeneration !== session.surface?.contentGeneration)) {
+    refreshEventIndex(session, state);
+    pending.replaceGeneration = session.surface?.replaceGeneration;
+    pending.contentGeneration = session.surface?.contentGeneration;
+  }
+  const index = buildSurfaceIndex(session, state);
+  if (pendingApplied(pending, index, session, state)) return finishPublished(state, pending, index);
+  if (alignPartialPublication(state, pending, index, session)) {
+    if (!state.frozen) syncSessionMessages(session, state);
+    return false;
+  }
+  const spans = resolvePendingSpans(session, state, pending, index, position);
+  if (!spans) return reconcileStaleCommit(session, state, !state.frozen);
+  const { parts, preservedSeqs } = planSurfaceOperations(index, spans, !!pending.receipt);
+  if (pending.edits.every((edit) => edit.insertAfter || edit.preservedSeqs !== undefined)) {
+    const expectedPreserved = new Set<number>();
+    for (const edit of pending.edits) {
+      if (edit.insertAfter) continue;
+      for (const seq of edit.preservedSeqs ?? []) {
+        const resolved = resolveCurrentSeq(state, seq, index.posBySeq);
+        if (resolved === undefined) return reconcileStaleCommit(session, state, !state.frozen);
+        expectedPreserved.add(resolved);
+      }
+    }
+    if (preservedSeqs.size !== expectedPreserved.size ||
+        [...preservedSeqs].some((seq) => !expectedPreserved.has(seq))) {
+      return reconcileStaleCommit(session, state, !state.frozen);
+    }
+  }
+  const batchOps = parts.map((part) => surfaceOp(part, pending, state.sessionId));
+  const replaceGenBefore = session.surface?.replaceGeneration;
+  const contentGenBefore = session.surface?.contentGeneration;
+  const orderLenBefore = index.order.length;
+  const tailSeqBefore = index.order.at(-1);
+  try {
+    appendSurfaceBatch(session, state, batchOps);
+  } catch (err) {
+    // A listener may have thrown after the host durably published the batch.
+    const surface = session.surface;
+    const unchanged = replaceGenBefore !== undefined && contentGenBefore !== undefined &&
+      surface?.replaceGeneration === replaceGenBefore && surface?.contentGeneration === contentGenBefore &&
+      (surface?.nodes?.length ?? 0) === orderLenBefore && surface?.nodes?.at(-1) === tailSeqBefore;
+    if (!unchanged) refreshEventIndex(session, state);
+    const freshIndex = unchanged ? index : buildSurfaceIndex(session, state);
+    if (pendingApplied(pending, freshIndex, session, state)) return finishPublished(state, pending, freshIndex);
+    if (alignPartialPublication(state, pending, freshIndex, session)) {
+      if (!state.frozen) syncSessionMessages(session, state);
+      return false;
+    }
+    if (!isTransientHostError(err) || session.surface?.replaceGeneration !== replaceGenBefore ||
+        !resolvePendingSpans(session, state, pending, freshIndex, position)) return reconcileStaleCommit(session, state, !state.frozen);
+    throw err;
+  }
+  const published = buildSurfaceIndex(session, state);
+  if (pendingApplied(pending, published, session, state)) return finishPublished(state, pending, published);
+  if (alignPartialPublication(state, pending, published, session)) {
+    if (!state.frozen) syncSessionMessages(session, state);
+    return false;
+  }
+  return reconcileStaleCommit(session, state, !state.frozen);
 }
 
 function alreadySpilledByHost(text: string): boolean {
@@ -822,6 +1552,27 @@ export function createDshPlugin(defaults: DshOptions = {}) {
     const baseOptions: DshOptions = Object.freeze({ ...defaults, ...runtimeConfig });
     const sessions = new Map<string, SessionState>();
     const agentBySession = new Map<string, Host>();
+    let pluginDisposed = false;
+
+    const disposePlugin = () => {
+      if (pluginDisposed) return;
+      pluginDisposed = true;
+      for (const state of sessions.values()) {
+        state.disposed = true;
+        if (activeInstanceByDirectory.get(state.directory) === state.instanceToken) {
+          activeInstanceByDirectory.delete(state.directory);
+        }
+      }
+      sessions.clear();
+      agentBySession.clear();
+    };
+    ctx.effect?.(() => disposePlugin);
+    ctx.on?.('dispose', disposePlugin);
+
+    function isActiveState(state: SessionState): boolean {
+      return !pluginDisposed && !state.disposed && sessions.get(state.sessionId) === state &&
+        activeInstanceByDirectory.get(state.directory) === state.instanceToken;
+    }
 
     function resolveDirForSession(sessionId: string): string {
       if (!isSafeSessionId(sessionId)) {
@@ -837,6 +1588,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const existing = sessions.get(sessionId);
       const settings = modelSettingsFor(session, resolvedAgent, baseOptions, selectedModel);
       if (existing) {
+        if (!isActiveState(existing)) return existing;
+        recoverPersistedState(existing);
         if (
           existing.model !== settings.model ||
           existing.window !== settings.window ||
@@ -851,7 +1604,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       }
       const workspace = session?.header?.cwd ?? process.cwd();
       const directory = resolveDirForSession(sessionId);
-      const persisted = readPersistedState(directory);
+      const { state: persisted, readError } = readPersistedState(directory);
       const effectivePreset = persisted.preset ?? baseOptions.preset;
       const core = new PenroLoop({
         ...baseOptions,
@@ -861,8 +1614,21 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         directory,
         workspace,
       });
+      const instanceToken = Symbol(`dsh-session:${sessionId}`);
+      activeInstanceByDirectory.set(directory, instanceToken);
       const state: SessionState = {
+        sessionId,
+        instanceToken,
+        disposed: false,
+        isActive: () => isActiveState(state),
+        stateReadError: readError,
+        maxSeenSeq: -1,
+        contiguousIndexedSeq: -1,
+        publishedSummaryTxByReplacement: new Map(Object.entries(persisted.publishedSummaryTxByReplacement ?? {})),
+        publishedSummaryMsgByReplacement: new Map(Object.entries(persisted.publishedSummaryMsgByReplacement ?? {})),
+        canceledReplacements: new Set(persisted.canceledReplacements),
         core,
+        abandonedCalls: new Set(persisted.abandonedCalls),
         directory,
         frozen: persisted.frozen,
         preset: persisted.preset,
@@ -877,14 +1643,32 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         persistedTelemetry: persisted.telemetry ?? emptyTelemetry(),
         seqByMessageId: new Map(),
         messageIdBySeq: new Map(),
+        replacedBySeq: new Map(),
+        prunedSourceSeqs: new Set(),
+        syncedNonImageDigestByMessageId: new Map(),
+        imageOffloadedSeqs: new Set(),
+        imageOffloadedMessageIds: new Set(),
+        prunedResultSeqs: new Set(),
+        prunedResultDigestBySeq: new Map(),
+        toolCallBySeq: new Map(),
+        resultSeqByCall: new Map(),
         pendingCommit: persisted.pendingCommit,
         lastObservedUsageSeq: -1,
+        lastHydratedCheckpointSeq: persisted.lastNativeCheckpointSeq ?? -1,
+        legacyNativeCount: persisted.lastNativeCheckpointSeq === undefined ? persisted.telemetry?.nativeCompactions ?? 0 : 0,
+        unhydratedCheckpoints: new Set(),
+        liveCountedCheckpoints: new Set(),
         hydrated: false,
       };
+      sessions.set(sessionId, state);
       hydrateSyncFromSession(state, session);
       // Initialize cached node/summary counts once on attach without calling view() on every poll.
-      updateNodeCounts(state, core.view());
-      sessions.set(sessionId, state);
+      const visible = core.view();
+      updateNodeCounts(state, visible);
+      for (const node of visible) for (const message of node.messages ?? [])
+        state.syncedNonImageDigestByMessageId.set(message.id, nonImageFingerprint(message));
+      // Pending sources may already be hidden by the adopted archive.
+      seedNonImageDigestsFromPending(state, state.pendingCommit);
       baseOptions.onCore?.(core, sessionId);
       return state;
     }
@@ -892,19 +1676,19 @@ export function createDshPlugin(defaults: DshOptions = {}) {
     function mergedStatusFor(state: SessionState): Host {
       const live = state.core.status();
       const base = state.persistedTelemetry;
-      const localCompactions = base.localCompactions + live.local_compaction_count;
-      const nativeCompactions = base.nativeCompactions + live.native_compaction_count;
-      const savedTokens = base.savedTokens + live.savedTokens;
-      const offloadCount = base.offloadCount + live.bash_ingress_offload_count;
-      const offloadSavedTokens = base.offloadSavedTokens + live.bash_ingress_saved_tokens;
+      const localCompactions = Math.max(0, base.localCompactions + live.local_compaction_count);
+      const nativeCompactions = Math.max(0, base.nativeCompactions + live.native_compaction_count);
+      const savedTokens = Math.max(0, base.savedTokens + live.savedTokens);
+      const offloadCount = Math.max(0, base.offloadCount + live.bash_ingress_offload_count);
+      const offloadSavedTokens = Math.max(0, base.offloadSavedTokens + live.bash_ingress_saved_tokens);
       return {
         ...live,
         local_compaction_count: localCompactions,
         native_compaction_count: nativeCompactions,
         compaction_count: localCompactions + nativeCompactions,
-        append_count: base.appendCount + live.append_count,
-        fold_count: base.foldCount + live.fold_count,
-        delete_count: base.deleteCount + live.delete_count,
+        append_count: Math.max(0, base.appendCount + live.append_count),
+        fold_count: Math.max(0, base.foldCount + live.fold_count),
+        delete_count: Math.max(0, base.deleteCount + live.delete_count),
         savedTokens,
         logicalInput: live.input !== undefined ? live.input + savedTokens : live.logicalInput,
         bash_ingress_offload_count: offloadCount,
@@ -916,15 +1700,17 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       let state = sessions.get(sessionId);
       const liveSession =
         safeRead(() => ctx.sessions?.get?.(sessionId)) ?? safeRead(() => ctx.agents?.get?.(sessionId)?.session);
-      if (!state && liveSession) {
+      if (!state && liveSession && !pluginDisposed) {
         state = stateFor(liveSession, safeRead(() => ctx.agents?.get?.(sessionId)));
       }
       if (state && liveSession) {
         await ensureHydrated(state, liveSession);
+        if (!isActiveState(state)) state = sessions.get(sessionId);
       }
       if (!state) {
         const dir = resolveDirForSession(sessionId);
-        const persisted = readPersistedState(dir);
+        const { state: persisted, readError } = readPersistedState(dir);
+        if (readError) throw Error(`Failed to read persisted DSH state: ${readError}`);
         return {
           sessionId,
           ready: true,
@@ -938,6 +1724,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           status: null,
         };
       }
+      recoverPersistedState(state);
       return {
         sessionId,
         ready: false,
@@ -956,12 +1743,13 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       name: 'penro-loop',
       order: baseOptions.promptOrder ?? 200,
       text: (assembleCtx?: Host) => {
+        if (pluginDisposed) return '';
         const session = assembleCtx?.session;
         if (!session) {
           return 'Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work.';
         }
         const state = stateFor(session);
-        if (state.frozen) return '';
+        if (!isActiveState(state) || !recoverPersistedState(state) || state.frozen) return '';
         return (
           `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${state.core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
           (state.core.fidelityContract ? '\n' + state.core.fidelityContract : '')
@@ -970,15 +1758,24 @@ export function createDshPlugin(defaults: DshOptions = {}) {
     });
 
     ctx.on?.('agent/created', async (payload: Host) => {
+      if (pluginDisposed) return;
       const agent = payload?.agent;
       if (!agent?.session) return;
       const state = stateFor(agent.session, agent);
+      if (!isActiveState(state)) return;
       await ensureHydrated(state, agent.session);
     });
 
     const evictSession = (id: unknown) => {
       if (id === undefined || id === null) return;
       const key = String(id);
+      const state = sessions.get(key);
+      if (state) {
+        state.disposed = true;
+        if (activeInstanceByDirectory.get(state.directory) === state.instanceToken) {
+          activeInstanceByDirectory.delete(state.directory);
+        }
+      }
       sessions.delete(key);
       agentBySession.delete(key);
     };
@@ -992,9 +1789,11 @@ export function createDshPlugin(defaults: DshOptions = {}) {
     });
 
     ctx.on?.('session/event', (session: Host, event: Host) => {
-      if (!session?.id || !event) return;
+      if (pluginDisposed || !session?.id || !event) return;
       const state = stateFor(session);
+      if (!isActiveState(state)) return;
       recordEventIndex(state, event);
+      const stateHealthy = recoverPersistedState(state);
 
       if (event.type === 'assistant/message') {
         const seq = Number.isSafeInteger(event.seq) ? (event.seq as number) : -1;
@@ -1013,53 +1812,136 @@ export function createDshPlugin(defaults: DshOptions = {}) {
 
       if (event.type === 'user/message' && isDshCompactionCheckpoint(event.data)) {
         const msg = event.data;
+        const seq = Number.isSafeInteger(event.seq) ? event.seq as number : -1;
+        if (!stateHealthy) {
+          if (seq >= inheritedEventCutoff(session)) state.unhydratedCheckpoints.add(seq);
+          return;
+        }
         const key = msg.source?.compactionId !== undefined ? String(msg.source.compactionId) : String(msg.id);
-        const prefixIds = Array.isArray(event.sourceEventSeqs)
-          ? event.sourceEventSeqs
-              .map((seq: number) => state.messageIdBySeq.get(seq))
-              .filter((id: string | undefined): id is string => Boolean(id))
-          : [];
-        state.core.nativeCompacted(
-          prefixIds.length
-            ? { key, summary: textBlocks(msg.content), prefixIds }
-            : undefined,
-        );
+        const sourceSeqs: number[] = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [];
+        const cutResults = new Set<string>();
+        const prefixIds = sourceSeqs.flatMap((sourceSeq) => {
+          const source = safeRead(() => session.eventAt?.(sourceSeq));
+          const original = source && extractMessageFromEvent(source);
+          if (original?.role === 'tool' && original.toolCallId !== undefined)
+            cutResults.add(String(original.toolCallId));
+          if (state.frozen) return [];
+          const id = state.messageIdBySeq.get(sourceSeq) ?? original?.id;
+          if (original && isOwnedPenroSummary(original, sourceSeq, session, state) &&
+              state.core.historicalNode(original.source.replacementId)) {
+            return [String(id), ...state.core.sources(original.source.replacementId).map((m) => m.id)];
+          }
+          return id === undefined ? [] : [String(id)];
+        });
+
+        if (cutResults.size) {
+          const visible: Host[] = session.deriveMessages?.() ?? [];
+          for (const m of visible) if (m.role === 'tool') cutResults.delete(String(m.toolCallId));
+          for (const m of visible) if (m.role === 'assistant') {
+            for (const block of dshBlocks(m)) if (block.type === 'tool-call' && cutResults.has(String(block.id)))
+              state.abandonedCalls.add(String(block.id));
+          }
+        }
+
+        const pending = state.pendingCommit;
+        let reconciled = false;
+        if (pending && !Object.hasOwn(state.core.receipts, pending.callId)) {
+          recordInactiveCanceled(state, pending);
+          clearPending(state);
+        } else if (pending) {
+          const index = buildSurfaceIndex(session, state);
+          if (pendingApplied(pending, index, session, state)) finishPublished(state, pending, index);
+          else if (alignPartialPublication(state, pending, index, session)) reconciled = true;
+          else {
+            recoverPendingExpectations(state, pending, index);
+            const shadowedSeqs = new Set(sourceSeqs);
+            const shadowed = new Set([...prefixIds, ...sourceSeqs.map((sourceSeq) => state.messageIdBySeq.get(sourceSeq))]);
+            const liveIds = new Set([...index.msgBySeq.values()].map((m) => String(m.id)));
+            const touchesPending = pending.edits.some((edit) => {
+              if (edit.insertAfter) return false;
+              if (shadowedSeqs.has(edit.startSeq) || shadowedSeqs.has(edit.endSeq)) return true;
+              if (!hasValidExpectations(edit) ||
+                  (edit.expectedSeqs && (edit.expectedSeqs.length !== edit.expectedMessageIds!.length ||
+                    edit.expectedSeqs.some((s) => resolveCurrentSeq(state, s, index.posBySeq) === undefined)))) return true;
+              return edit.expectedMessageIds!.some((id) => shadowed.has(id) || !liveIds.has(id));
+            });
+            const shadowedResult = sourceSeqs.some((sourceSeq) => {
+              const source = safeRead(() => session.eventAt?.(sourceSeq));
+              const original = source && extractMessageFromEvent(source);
+              return original?.role === 'tool' && String(original.toolCallId) === pending.callId;
+            });
+            if (state.frozen || touchesPending || shadowedResult) {
+              if (index.msgs.some((m) => callsTool(m, pending.callId)) &&
+                  !index.msgs.some((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId))
+                state.abandonedCalls.add(pending.callId);
+              reconcileStaleCommit(session, state, false);
+              reconciled = true;
+            }
+          }
+        }
+        if (seq >= inheritedEventCutoff(session) && seq > state.lastHydratedCheckpointSeq &&
+            !state.liveCountedCheckpoints.has(seq)) {
+          if (!prefixIds.length) state.core.nativeCompacted();
+          else {
+            try {
+              state.core.nativeCompacted({ key, summary: textBlocks(msg.content), prefixIds });
+            } catch {
+              // Host boundaries can cut a previously observed tool block.
+              state.core.nativeCompacted();
+            }
+          }
+          if (state.hydrated) {
+            state.lastHydratedCheckpointSeq = seq;
+          } else {
+            // Live checkpoint arrived before async log replay finished: record it so
+            // hydrateFromEvents advances the watermark without double-counting it.
+            state.liveCountedCheckpoints.add(seq);
+            state.unhydratedCheckpoints.add(seq);
+          }
+        }
+        if (!state.frozen) syncSessionMessages(session, state);
         state.noticeKind = '';
-        state.lastAction = 'Native compaction';
+        if (!reconciled) state.lastAction = 'Native compaction';
         persistStateBestEffort(state);
       }
     });
 
     ctx.on?.('agent/pre-step', async function (this: Host, payload: Host, next: () => Promise<Host>) {
+      if (pluginDisposed) return next();
       const agent = payload?.agent ?? this?.agent ?? this;
       const session = payload?.session ?? agent?.session;
       if (!session) return next();
       const state = stateFor(session, agent, payload?.modelSelection?.model);
+      if (!isActiveState(state)) return next();
       await ensureHydrated(state, session);
+      if (!isActiveState(state)) return next();
+      const stateHealthy = recoverPersistedState(state);
 
-      const turn = Number.isSafeInteger(payload?.turn) ? (payload.turn as number) : 0;
-      const step = Number.isSafeInteger(payload?.step) ? (payload.step as number) : 0;
+      const turn = state.lastTurn = Number.isSafeInteger(payload?.turn) ? payload.turn : undefined;
+      const step = state.lastStep = Number.isSafeInteger(payload?.step) ? payload.step : undefined;
+      const hasUserPrompt = Array.isArray(payload?.messages) &&
+        payload.messages.some((m: Host) => m?.role === 'user' && m.source?.kind === 'user');
 
       // Flush any surface replacement committed during the immediately preceding penro_context call.
       let flushed = false;
-      if (state.pendingCommit) {
+      if (stateHealthy && state.pendingCommit) {
         try {
-          flushed = flushPendingSurfaceCommit(session, state, { turn, step });
-        } catch {
-          // Preserve pendingCommit if the surface was concurrently modified instead of crashing the turn.
+          flushed = flushPendingSurfaceCommit(session, state, { turn, step, hasUserPrompt });
+        } catch (err) {
+          // Keep in-flight calls and retryable appends pending for the next step.
           flushed = false;
+          if (!(err instanceof PendingResultError)) state.noticeKind = '';
         }
       }
 
       const decision = await next();
-      if (!decision || decision.kind !== 'enter') return decision;
+      if (!isActiveState(state) || !decision || decision.kind !== 'enter') return decision;
 
       const incoming: Host[] = Array.isArray(decision.messages) ? decision.messages : [];
-      const hasUserPrompt = incoming.some((m) => m?.role === 'user' && m?.source?.kind === 'user');
-      if (hasUserPrompt) state.newTurn = true;
+      if (hasUserPrompt || incoming.some((m) => m?.role === 'user' && m?.source?.kind === 'user')) state.newTurn = true;
 
-      // Short-circuit frozen sessions before running full sync/archive I/O.
-      if (state.frozen) {
+      // Never feed an unconfirmed projection into the policy on a retry or unreadable state.
+      if (!recoverPersistedState(state) || state.frozen || state.pendingCommit) {
         return decision;
       }
 
@@ -1093,7 +1975,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         ...decision,
         messages: [...incoming, noticeMsg],
       };
-    });
+    }, { prepend: true });
 
     if (baseOptions.offload !== false) {
       ctx.on?.('tools/post-execute', async (exec: Host, result: Host, next: () => Promise<Host>) => {
@@ -1101,9 +1983,9 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         if (!decision || decision.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision;
         if (exec?.name === 'penro_context' || exec?.parent !== undefined) return decision;
         const session = exec?.agent?.session;
-        if (!session) return decision;
+        if (!session || pluginDisposed) return decision;
         const state = stateFor(session, exec.agent);
-        if (state.frozen) return decision;
+        if (!isActiveState(state) || !recoverPersistedState(state) || state.frozen) return decision;
 
         const content: Host[] = decision.content ?? result?.content ?? [];
         const text = content
@@ -1162,14 +2044,23 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       async execute(args: unknown, exec: Host) {
         const actionName = validatePenroContextArgs(args);
         const input = args as Host;
+        if (pluginDisposed) throw Error('penro_context session was disposed');
         const session = exec?.agent?.session;
         if (!session) throw Error('penro_context requires an active DSH session');
         const state = stateFor(session, exec.agent);
+        if (!isActiveState(state)) throw Error('penro_context session was disposed');
         await ensureHydrated(state, session);
+        if (!isActiveState(state)) throw Error('penro_context session was disposed');
+        const stateHealthy = recoverPersistedState(state);
 
         // Flush any unapplied surface edit before computing the current map.
-        flushPendingSurfaceCommit(session, state);
-        const before = syncSessionMessages(session, state);
+        const callId = String(exec.callId);
+        if (stateHealthy) {
+          flushPendingSurfaceCommit(session, state, {
+            turn: state.lastTurn, step: state.lastStep, incomingCallId: callId,
+          });
+        }
+        const before = !stateHealthy || state.frozen ? state.core.view() : syncSessionMessages(session, state);
 
         if (actionName === 'find') {
           const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
@@ -1181,41 +2072,67 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           };
         }
 
+        if (!recoverPersistedState(state)) {
+          throw Error(`Replacement not applied: failed to read persisted DSH state: ${state.stateReadError}`);
+        }
         if (state.frozen) {
           throw Error(
             'Penro Loop is frozen for this session. Existing summaries remain active while new messages pass through untouched. Run /penro unfreeze to resume.',
           );
         }
 
-        const callId = String(exec.callId);
         // Preflight DSH surface spans & tool-pair closure BEFORE committing to Penro disk storage.
-        preflightRequestedChanges(input.changes, before, session, state, callId);
+        const { edits, retainedNodeIds } = preflightRequestedChanges(input.changes, before, session, state, callId);
+        let originSeq = Math.max(inheritedEventCutoff(session) - 1, state.maxSeenSeq);
+        for (const seq of session.surface?.nodes ?? []) originSeq = Math.max(originSeq, seq);
 
-        const result = state.core.replace(input.changes, callId);
-        updateNodeCounts(state, result.messages);
+        const internal = hostInternals.get(state.core)!;
+        const { result, policyCommit, cleanup } = internal.prepareReplace(input.changes, callId, { retainedNodeIds });
         const afterById = new Map(result.messages.map((n) => [n.id, n]));
-        const surfaceIndex = buildSurfaceIndex(session, state);
-        const mappedEdits: PendingEdit[] = result.changes.map((edit) => {
+        const mappedEdits: PendingEdit[] = result.changes.map((edit, i) => {
           const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
-          if (edit.insertAfter) {
-            return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
-          }
-          const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
-          return {
-            startSeq: span.startSeq,
-            endSeq: span.endSeq,
-            replacement: edit.replacement,
-            summaryNode,
-          };
+          return { ...edits[i], replacement: edit.replacement, summaryNode };
         });
 
+        const prevAction = state.lastAction;
+        const prevNoticeKind = state.noticeKind;
         state.pendingCommit = {
           callId,
           edits: mappedEdits,
           receipt: result.receipt,
+          txId: randomUUID(),
+          commit: result.commit,
+          phase: 'prepared',
+          replaceGeneration: session.surface?.replaceGeneration,
+          contentGeneration: session.surface?.contentGeneration,
+          originTurn: state.lastTurn,
+          originStep: state.lastStep,
+          originSeq,
+          policyCommit,
         };
         state.noticeKind = '';
         state.lastAction = result.receipt.replace(/\s+/g, ' ').slice(0, 48);
+        let persisted = false;
+        try {
+          if (!isActiveState(state)) throw Error('penro_context session was disposed');
+          writePersistedState(state.directory, buildPersistedPayload(state));
+          persisted = true;
+          internal.adoptPrepared(result.commit);
+        } catch (err) {
+          recordCanceled(state, state.pendingCommit);
+          state.pendingCommit = undefined;
+          state.noticeKind = prevNoticeKind;
+          state.lastAction = prevAction;
+          cleanup();
+          if (persisted) {
+            persistStateBestEffort(state);
+            throw err;
+          }
+          const reason = err instanceof Error ? err.message : String(err);
+          throw Error(`Replacement not applied: failed to persist pending DSH surface state: ${reason}`, { cause: err });
+        }
+        state.pendingCommit.phase = 'adopted';
+        updateNodeCounts(state, state.core.view());
         persistStateBestEffort(state);
         return {
           status: 'replaced',
@@ -1226,12 +2143,16 @@ export function createDshPlugin(defaults: DshOptions = {}) {
     });
 
     const setFrozenAtomic = (state: SessionState, nextFrozen: boolean) => {
+      if (!isActiveState(state)) throw Error('Session was disposed.');
+      if (!recoverPersistedState(state)) throw Error(`Failed to read persisted DSH state: ${state.stateReadError}`);
       const nextPayload = { ...buildPersistedPayload(state), frozen: nextFrozen };
       writePersistedState(state.directory, nextPayload);
       state.frozen = nextFrozen;
     };
 
     const setPresetAtomic = (state: SessionState, nextPreset: Preset) => {
+      if (!isActiveState(state)) throw Error('Session was disposed.');
+      if (!recoverPersistedState(state)) throw Error(`Failed to read persisted DSH state: ${state.stateReadError}`);
       const nextPayload = { ...buildPersistedPayload(state), preset: nextPreset };
       writePersistedState(state.directory, nextPayload);
       state.preset = nextPreset;
@@ -1244,11 +2165,15 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         description: 'Penro Loop status, preset (latest|paper-v1|experimental), or freeze|unfreeze',
         input: { hint: 'status | preset latest|paper-v1|experimental | freeze | unfreeze' },
         handler: async (invocation: Host) => {
+          if (pluginDisposed) return { kind: 'error', text: 'Session was disposed.' };
           const agent = invocation?.agent;
           const session = agent?.session;
           if (!session) return { kind: 'error', text: 'No active session for /penro.' };
           const state = stateFor(session, agent);
+          if (!isActiveState(state)) return { kind: 'error', text: 'Session was disposed.' };
           await ensureHydrated(state, session);
+          if (!isActiveState(state)) return { kind: 'error', text: 'Session was disposed.' };
+          recoverPersistedState(state);
           const cmd = String(invocation?.rawInput ?? '').trim();
           const [verb, value] = cmd.split(/\s+/);
 
@@ -1421,7 +2346,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
               if (state) {
                 setFrozenAtomic(state, nextFrozen);
               } else {
-                const existing = readPersistedState(dir);
+                const { state: existing, readError } = readPersistedState(dir);
+                if (readError) throw Error(`Failed to read persisted DSH state: ${readError}`);
                 writePersistedState(dir, { ...existing, frozen: nextFrozen });
               }
               sendJson(res, 200, await snapshotFor(sessionId));
@@ -1437,7 +2363,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
               if (state) {
                 setPresetAtomic(state, nextPreset);
               } else {
-                const existing = readPersistedState(dir);
+                const { state: existing, readError } = readPersistedState(dir);
+                if (readError) throw Error(`Failed to read persisted DSH state: ${readError}`);
                 writePersistedState(dir, { ...existing, preset: nextPreset });
               }
               sendJson(res, 200, await snapshotFor(sessionId));

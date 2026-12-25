@@ -208,11 +208,13 @@ export function replaceRanges(
   callId: string | undefined,
   measure: (chosen: Group[], text: string | null) => void,
   preset: Preset = resolvePreset(),
-) {
+  adopt = true,
+): ReturnType<Runtime['replace']> & { cleanupCatalog?: () => void } {
   if (!Array.isArray(changes) || !changes.length) throw Error('No selected changes');
   const root = core.storage.directory,
     groups = core.view(),
     ids = groups.map((g) => g.id),
+    indexById = new Map(ids.map((id, i) => [id, i])),
     self = groups.at(-1);
   if (
     callId !== undefined &&
@@ -241,7 +243,7 @@ export function replaceRanges(
     )
       throw Error('Invalid range');
     const end = change.end_id ?? change.start_id;
-    const chosen = selectRange(ids, change.start_id, end).map((id) => groups[ids.indexOf(id)]);
+    const chosen = selectRange(ids, change.start_id, end, indexById).map((id) => groups[indexById.get(id)!]);
     for (const group of chosen) {
       if (!group.complete || seen.has(group.id)) throw Error('Overlapping or incomplete groups');
       if (group === latest) throw Error('Latest user request is protected');
@@ -263,7 +265,7 @@ export function replaceRanges(
   });
   if (preset === 'experimental' && validated.some((v) => v.correction)) {
     if (validated.length !== 1) throw Error('Append one correction at a time');
-    return core.appendCorrection(validated[0].base.start_id, validated[0].text!, callId);
+    return core.appendCorrection(validated[0].base.start_id, validated[0].text!, callId, adopt);
   }
   if (preset === 'paper-v1') {
     for (const { chosen, text } of validated) measure(chosen, text);
@@ -329,6 +331,15 @@ export function replaceRanges(
     return items;
   }
   const created: string[] = [];
+  const cleanupCatalog = () => {
+    for (const path of created) {
+      try {
+        unlinkSync(path);
+      } catch {
+        // Preserve the original publication error.
+      }
+    }
+  };
   const primary = validated.findIndex((v) => v.text !== null);
   const deleted = primary < 0 ? [] : validated.flatMap((v) => (v.text === null ? spans(v.chosen) : []));
   try {
@@ -358,9 +369,10 @@ export function replaceRanges(
       return { ...base, replacement_markdown: markdown };
     });
     if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
-    return core.replace(edits, undefined, callId, '', false, false);
+    if (adopt) return core.replace(edits, undefined, callId, '', false, false);
+    return { ...core.prepare(edits, undefined, undefined, callId, '', false, false), cleanupCatalog };
   } catch (error) {
-    for (const path of created) unlinkSync(path);
+    cleanupCatalog();
     throw error;
   }
 }
