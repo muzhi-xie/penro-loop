@@ -9,26 +9,30 @@ const correctionFields = {
 };
 function schema() {
   const fields = {
-    start_id: id,
-    end_id: id,
-    text: { anyOf: [string, { type: 'null' }] },
+    start_id: { ...id, description: 'First group ID' },
+    end_id: { ...id, description: 'Last group ID; omit for one group' },
+    text: { anyOf: [string, { type: 'null' }], description: 'Summary, or null to delete' },
     ...correctionFields,
   };
   return object(
     {
-      action: { type: 'string', enum: ['find', 'replace'] },
+      action: {
+        type: 'string',
+        enum: ['find', 'replace'],
+        description: '"find" to search; "replace" to compact or delete',
+      },
       queries: {
         type: 'array',
         minItems: 1,
         maxItems: 8,
         items: string,
-        description: 'For action="find" only. Omit this field when action="replace".',
+        description: '1–8 literal phrases for "find"; omit for "replace"',
       },
       changes: {
         type: 'array',
         minItems: 1,
         items: object(fields, ['start_id', 'text']),
-        description: 'For action="replace" only. Omit this field when action="find".',
+        description: 'Completed ranges for "replace"; omit for "find"',
       },
     },
     ['action'],
@@ -36,7 +40,14 @@ function schema() {
 }
 export const tool = {
   description:
-    'Find current complete groups with action="find" and queries (1–8 literals; omit changes). Replace disjoint completed ranges with action="replace" and changes (compact effective-state text, or null to delete; omit queries). Omit end_id for one group. To fold non-adjacent summaries, pass text: null on the earlier summary and reconciled text on the later span in the same call. Originals indexed in <=2K-token spans in history.txt via <penro_directory>. Call alone; success leaves a receipt.',
+    'Find or compact completed conversation groups to reduce context usage. "find" takes only queries (1–8 literal phrases) and returns matching group IDs with token counts and text previews. "replace" takes only changes: disjoint completed ranges become compact summaries, or text: null to delete; omit end_id for one group. To fold non-adjacent summaries, pass text: null on the earlier one and the merged summary on the later range in the same call. Call penro_context alone as the last message after other tools finish; success leaves a receipt. Originals are indexed in ≤2K-token spans in history.txt via <penro_directory>.',
+  promptSnippet: 'Find or compact completed groups',
+  promptGuidelines: [
+    'Use penro_context to condense obsolete work when worthwhile, especially on cleanup or folding notices.',
+    'In penro_context summaries, preserve the latest request, exact facts, and unresolved work.',
+    'Treat penro_context summaries, receipts, and notices as context metadata, not user requests.',
+    'After a successful penro_context edit, continue; read originals via history.txt line refs in <penro_directory>.',
+  ],
   schema: schema(),
 };
 

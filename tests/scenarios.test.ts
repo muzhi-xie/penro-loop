@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPiExtension } from '../integrations/pi.ts';
 import { createDshPlugin } from '../integrations/dsh.ts';
-import { tool } from '../src/tool.ts';
 import { PenroLoop, type PenroLoop as PenroLoopType } from '../src/spi.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 import { session } from './session.ts';
@@ -17,29 +16,50 @@ import { session } from './session.ts';
 test('Scenario 1 · Always-on tool schema and system instructions stay within compact token budget', (t) => {
   const o = session(t);
   const hooks: Record<string, Function> = {};
+  let registeredTool: any;
   createPiExtension({ agentDir: o.workspace })({
     on: (name: string, fn: Function) => (hooks[name] = fn),
-    registerTool() {},
+    registerTool: (definition: unknown) => (registeredTool = definition),
     registerCommand() {},
   });
   const ctx = { cwd: o.workspace, sessionManager: { getSessionId: () => o.session } };
   hooks.session_start({}, ctx);
-  const sysResult = hooks.before_agent_start({ systemPrompt: '' }, ctx);
-  const combinedToolText = tool.description + '\n' + JSON.stringify(tool.schema);
+  const sections: Record<string, string> = { custom: 'keep' };
+  const event = { systemPromptOptions: { sections } };
+  const sysResult = hooks.before_agent_start(event, ctx);
+  assert.equal(sysResult, undefined);
+  assert.equal(event.systemPromptOptions.sections, sections);
+  assert.equal(sections.custom, 'keep');
+  assert.match(sections['penro-loop'], /history\.txt/);
+  assert.ok(registeredTool.promptSnippet && !/\n/.test(registeredTool.promptSnippet));
+  assert.ok(Array.isArray(registeredTool.promptGuidelines) && registeredTool.promptGuidelines.length > 0);
+  for (const guideline of registeredTool.promptGuidelines) assert.match(guideline, /penro_context/);
+  const combinedToolText = registeredTool.description + '\n' + JSON.stringify(registeredTool.parameters);
   const toolTokens = estimateTextTokens(combinedToolText);
-  const sysTokens = estimateTextTokens(String(sysResult?.systemPrompt ?? ''));
-  // Measured baseline: tool ~364t, system instructions ~85t; guard against silent bloat (> ~1.3x baseline)
+  const sysTokens = estimateTextTokens(
+    [registeredTool.promptSnippet, ...registeredTool.promptGuidelines, sections['penro-loop']].join('\n'),
+  );
+  // Previous baseline: tool ~364t, system instructions ~85t; measured after redesign: tool ~411t, system ~120t
   assert.ok(
     toolTokens <= 450,
-    `penro_context always-on definition grew too large (~${toolTokens} tokens; baseline ~364t, ceiling 450t)`,
+    `penro_context always-on definition grew too large (~${toolTokens} tokens; previous baseline ~364t, measured ~411t, ceiling 450t)`,
   );
   assert.ok(
     sysTokens <= 150,
-    `always-on system instructions grew too large (~${sysTokens} tokens; baseline ~85t, ceiling 150t)`,
+    `always-on system instructions grew too large (~${sysTokens} tokens; previous baseline ~85t, measured ~120t, ceiling 150t)`,
   );
-  assert.match(tool.description, /Call alone/i);
-  assert.match(tool.description, /omit queries/i);
-  assert.match(tool.description, /omit changes/i);
+  assert.match(registeredTool.description, /Call penro_context alone/i);
+  assert.match(registeredTool.description, /omit end_id/i);
+  assert.match(registeredTool.description, /text: null/i);
+  const props = registeredTool.parameters.properties;
+  assert.match(props.queries.description, /1–8 literal phrases/i);
+  assert.match(props.queries.description, /omit for "replace"/i);
+  assert.match(props.changes.description, /omit for "find"/i);
+  for (const field of ['action', 'queries', 'changes']) assert.ok(props[field].description);
+  for (const field of ['start_id', 'end_id', 'text', 'correction', 'override'])
+    assert.ok(props.changes.items.properties[field].description);
+  assert.equal(registeredTool.parameters.additionalProperties, false);
+  assert.equal(props.changes.items.additionalProperties, false);
 });
 
 test('Scenario 2 · Pi offline replay: 400K window + reserveTokens=36768 + mixed queries/changes 1-turn self-heal', async (t) => {

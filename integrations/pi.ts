@@ -12,7 +12,7 @@ import {
   type Message,
   type MessageContent,
 } from '../src/spi.ts';
-import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
+import { summaryMessage, receiptMessage } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
@@ -431,13 +431,10 @@ export function createPiExtension(options: PiOptions = {}) {
     on('before_agent_start', (event, ctx) => {
       const core = coreFor(ctx);
       newTurn = true;
-      return {
-        systemPrompt: withContextInstructions(
-          event.systemPrompt,
-          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
-            (core.fidelityContract ? '\n' + core.fidelityContract : ''),
-        ),
-      };
+      const options = event.systemPromptOptions;
+      options.sections['penro-loop'] =
+        `Read original evidence in ${core.archive}/history.txt using the indexed line numbers.` +
+        (core.fidelityContract ? '\n' + core.fidelityContract : '');
     });
     on('context', (event, ctx) => {
       const core = coreFor(ctx);
@@ -576,6 +573,8 @@ export function createPiExtension(options: PiOptions = {}) {
       name: 'penro_context',
       label: 'Penro Loop',
       description: tool.description,
+      promptSnippet: tool.promptSnippet,
+      promptGuidelines: tool.promptGuidelines,
       parameters: tool.schema,
       executionMode: 'sequential',
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {

@@ -1,7 +1,4 @@
 import type { Edit, Node } from './messages.ts';
-export function withContextInstructions(system: string | undefined, instructions: string): string {
-  return system ? `${system}\n\n${instructions}` : instructions;
-}
 export function summaryMessage(node: Node): string {
   const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const directory = /\n<penro_directory>\n([\s\S]*)\n<\/penro_directory>$/.exec(node.text!);

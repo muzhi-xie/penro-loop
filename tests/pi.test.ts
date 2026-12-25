@@ -185,14 +185,25 @@ for (const modern of [true, false])
     fire('session_start');
     await command.handler('panel on', ctx);
     await command.handler('widget off', ctx);
-    assert.match(fire('before_agent_start', { systemPrompt: 'base' }).systemPrompt, /base[\s\S]*Penro Loop/);
-    const registered = tool.parameters;
+    const sections: Record<string, string> = {};
+    assert.equal(fire('before_agent_start', { systemPrompt: 'base', systemPromptOptions: { sections } }), undefined);
+    assert.match(sections['penro-loop'], /history\.txt/);
+    assert.ok(tool.promptSnippet && !/\n/.test(tool.promptSnippet));
+    assert.ok(Array.isArray(tool.promptGuidelines) && tool.promptGuidelines.length > 0);
+    for (const guideline of tool.promptGuidelines) assert.match(guideline, /penro_context/);
     assert.equal(Object.getOwnPropertyDescriptor(tool, 'parameters')?.get, undefined);
     assert.equal(tool.name, 'penro_context');
+    const registered = tool.parameters;
     assert.doesNotMatch(JSON.stringify(tool.parameters), /"(oneOf|const|not)":/);
-    assert.deepEqual(tool.parameters.properties.changes.items.properties.text, {
-      anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }],
-    });
+    const textSchema = tool.parameters.properties.changes.items.properties.text;
+    assert.deepEqual(textSchema.anyOf, [{ type: 'string', minLength: 1 }, { type: 'null' }]);
+    assert.ok(textSchema.description);
+    assert.equal(tool.parameters.properties.changes.items.properties.start_id.pattern, '^[rx][0-9]{6,}$');
+    assert.equal(tool.parameters.properties.changes.items.properties.end_id.pattern, '^[rx][0-9]{6,}$');
+    assert.equal(tool.parameters.additionalProperties, false);
+    assert.equal(tool.parameters.properties.changes.items.additionalProperties, false);
+    assert.deepEqual(tool.parameters.properties.changes.items.required, ['start_id', 'text']);
+    for (const field of ['action', 'queries', 'changes']) assert.ok(tool.parameters.properties[field].description);
     for (const [invalid, pattern] of [
       [{ action: 'find' }, /Supply 1–8 nonempty literal search phrases/],
       [null, /expected an object with action/],
@@ -540,8 +551,12 @@ test('Pi appends a factual correction without rewriting the prefix or recording 
     on: (name: string, handler: Function) => hooks[name] = handler,
     registerTool: (value: unknown) => tool = value,
   });
-  const prompt = hooks.before_agent_start({}, ctx).systemPrompt;
-  assert.ok(prompt.endsWith(core.fidelityContract!));
+  const sections: Record<string, string> = {};
+  const event = { systemPromptOptions: { sections } };
+  const result = hooks.before_agent_start(event, ctx);
+  assert.equal(result, undefined);
+  assert.match(sections['penro-loop'], /history\.txt/);
+  assert.ok(sections['penro-loop'].endsWith(core.fidelityContract!));
   const project = () => hooks.context({ messages }, ctx).messages;
   project();
   const [summary] = core.replace([{ start_id: core.view()[0].id, text: '41 rows' }]).messages;
