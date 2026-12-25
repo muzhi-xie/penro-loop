@@ -1,4 +1,10 @@
 import type { Edit, Node } from './messages.ts';
+export function contextEvidence(archive: string, fidelityContract?: string): string {
+  return (
+    `Read original evidence in ${archive}/history.txt using the indexed line numbers.` +
+    (fidelityContract ? '\n' + fidelityContract : '')
+  );
+}
 export function summaryMessage(node: Node): string {
   const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const directory = /\n<penro_directory>\n([\s\S]*)\n<\/penro_directory>$/.exec(node.text!);

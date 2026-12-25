@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { session as tmpSession } from './session.ts';
 import { createDshPlugin, observeUsage, publicMessage } from '../integrations/dsh.ts';
 import type { PenroLoop } from '../src/spi.ts';
+import { tool } from '../src/tool.ts';
 
 type AnyObj = Record<string, any>;
 
@@ -282,6 +283,9 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
   const promptText = sections[0].text({ session });
   assert.match(promptText, /penro_context/);
   assert.match(promptText, /history\.txt/);
+  assert.match(promptText, /Read original evidence in .*history\.txt/);
+  for (const guideline of tool.promptGuidelines) assert.ok(promptText.includes(guideline));
+  assert.match(sections[0].text({}), /penro_context/);
 
   // Model calls penro_context find
   const penroTool = tools.get('penro_context')!;

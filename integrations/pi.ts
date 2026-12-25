@@ -12,7 +12,7 @@ import {
   type Message,
   type MessageContent,
 } from '../src/spi.ts';
-import { summaryMessage, receiptMessage } from '../src/prompts.ts';
+import { summaryMessage, receiptMessage, contextEvidence } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
@@ -432,9 +432,7 @@ export function createPiExtension(options: PiOptions = {}) {
       const core = coreFor(ctx);
       newTurn = true;
       const options = event.systemPromptOptions;
-      options.sections['penro-loop'] =
-        `Read original evidence in ${core.archive}/history.txt using the indexed line numbers.` +
-        (core.fidelityContract ? '\n' + core.fidelityContract : '');
+      options.sections['penro-loop'] = contextEvidence(core.archive, core.fidelityContract);
     });
     on('context', (event, ctx) => {
       const core = coreFor(ctx);

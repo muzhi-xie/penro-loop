@@ -12,7 +12,7 @@ import {
   type Node,
 } from '../src/spi.ts';
 import type { Preset } from '../src/presets.ts';
-import { summaryMessage, receiptMessage } from '../src/prompts.ts';
+import { summaryMessage, receiptMessage, contextEvidence } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { textBlocks } from '../src/content.ts';
@@ -957,15 +957,10 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       order: baseOptions.promptOrder ?? 200,
       text: (assembleCtx?: Host) => {
         const session = assembleCtx?.session;
-        if (!session) {
-          return 'Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work.';
-        }
+        if (!session) return tool.promptGuidelines.join('\n');
         const state = stateFor(session);
         if (state.frozen) return '';
-        return (
-          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${state.core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
-          (state.core.fidelityContract ? '\n' + state.core.fidelityContract : '')
-        );
+        return [...tool.promptGuidelines, contextEvidence(state.core.archive, state.core.fidelityContract)].join('\n');
       },
     });
 
