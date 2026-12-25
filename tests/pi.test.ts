@@ -257,6 +257,9 @@ for (const modern of [true, false])
     const saved = /saved at (.+?) —/.exec(output.content[0].text);
     assert.ok(saved);
     assert.equal(readFileSync(resolve(o.workspace, saved[1]), 'utf8'), first + '\n' + last);
+    const sparse: any[] = [{ type: 'text', text: first }, , image];
+    const sparseOutput = fire('tool_result', { toolName: 'bash', content: sparse });
+    assert.deepEqual(sparseOutput.content.slice(1), [image]);
     fire('session_compact');
     fire('agent_settled');
     assert.equal(core.status().native_compaction_count, 1);

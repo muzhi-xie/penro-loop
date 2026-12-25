@@ -4,7 +4,10 @@ import type { PenroLoop, ToolOutput } from '../src/spi.ts';
 type Host = Record<string, any>;
 
 export function toolText(parts: Host[]) {
-  if (parts.length === 1 && parts[0]?.type === 'text' && typeof parts[0].text === 'string') return parts[0].text;
+  if (parts.length === 1 && parts[0]?.type === 'text') {
+    const text = parts[0].text;
+    if (typeof text === 'string') return text;
+  }
   return parts
     .filter((b) => b.type === 'text')
     .map((b) => b.text)
@@ -23,7 +26,9 @@ export function toolOutput(event: Host, text: string): ToolOutput {
 
 export function previewResult(parts: Host[], preview: string) {
   const content: Host[] = [{ type: 'text', text: preview }];
-  for (const part of parts) if (part.type !== 'text') content.push(part);
+  parts.forEach((part) => {
+    if (part.type !== 'text') content.push(part);
+  });
   return { content };
 }
 
