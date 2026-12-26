@@ -174,13 +174,19 @@ function createFakeCordis() {
     for (const fn of listeners.get(event) ?? []) fn(...args);
   }
 
-  async function runPreStep(agent: AnyObj, messages: AnyObj[], turn = 1, step = 1) {
+  async function runPreStep(
+    agent: AnyObj,
+    messages: AnyObj[],
+    turn = 1,
+    step = 1,
+    modelSelection: AnyObj = { provider: 'mock', model: 'gpt-6-astra' },
+  ) {
     const list = listeners.get('agent/pre-step') ?? [];
     let idx = 0;
     const next = async (): Promise<AnyObj> => {
       if (idx < list.length) {
         const fn = list[idx++];
-        return fn({ agent, messages, turn, step, modelSelection: { provider: 'mock', model: 'gpt-6-astra' } }, next);
+        return fn({ agent, messages, turn, step, modelSelection }, next);
       }
       return { kind: 'enter', messages };
     };
@@ -1001,4 +1007,23 @@ test('DSH penro_context reports actionable errors when queries and changes are m
     penroTool.execute({ action: 'find', queries: ['old'], extra: true }, { callId: 'c3', agent }),
     /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/,
   );
+});
+
+test('DSH preserves provider identity when resolving GPT-6.2+ active-work hysteresis defaults', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, runPreStep, emitSync } = createFakeCordis();
+  let capturedCore: any;
+  createDshPlugin({ dshHome: directory, onCore: (core) => (capturedCore = core) }).apply(ctx);
+  const session = new FakeDshSession('dsh-provider-hyst', workspace, (s, ev) => emitSync('session/event', s, ev), 200000, 'gpt-6.2-sol');
+  const agent = { session, options: { provider: 'openrouter', model: 'openai/gpt-6.2-sol' } };
+  await runPreStep(agent, [userMsg('hi')], 1, 1, { provider: 'openrouter', model: 'openai/gpt-6.2-sol' });
+  assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 2, 'non-OpenAI provider must stay at 2x');
+
+  // Switching session modelSelection to official openai activates 4x default on latest
+  await runPreStep(agent, [], 1, 2, { provider: 'openai', model: 'gpt-6.2-sol' });
+  assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 4, 'OpenAI GPT-6.2+ must use 4x');
+
+  // Switching to github-copilot drops back to 2x
+  await runPreStep(agent, [], 1, 3, { provider: 'github-copilot', model: 'gpt-6.2-astra' });
+  assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 2, 'github-copilot must stay at 2x');
 });

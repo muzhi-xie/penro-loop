@@ -26,6 +26,15 @@ import { summaryMessage, receiptMessage, withContextInstructions } from '../src/
 import { PiSession } from './pi-session.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
+import { qualifyModelId } from '../src/policy-types.ts';
+import {
+  applyOpenAIResponsesNotice,
+  extractTailAnchor,
+  sanitizeInstructionsNotice,
+  usesOpenAIResponsesInstructionsNotice,
+  type PendingInstructionsNotice,
+} from './pi-openai-responses.ts';
+export { sanitizeInstructionsNotice, usesOpenAIResponsesInstructionsNotice } from './pi-openai-responses.ts';
 
 // Only the host-owned event boundary is dynamic. No SDK resolution at load time.
 type Host = Record<string, any>;
@@ -299,6 +308,8 @@ export function createPiExtension(options: PiOptions = {}) {
     };
     try { display.prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
     let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
+    let pendingInstructionsNotice: PendingInstructionsNotice | undefined;
+    let beforeProviderRequestObserved = false;
     let active: PenroLoop | undefined,
       identity = '',
       newTurn = false,
@@ -310,7 +321,7 @@ export function createPiExtension(options: PiOptions = {}) {
       return {
         agentDir,
         settings: {
-          model: model?.id ?? options.model,
+          model: qualifyModelId(model?.provider, model?.id) ?? options.model,
           cost: model?.cost ?? options.cost,
           usableWindow: options.usableWindow ?? Math.max(1, window - reserve),
         },
@@ -349,6 +360,7 @@ export function createPiExtension(options: PiOptions = {}) {
         }
         active = new PiSession({ ...options, session, directory, workspace, ...settings });
         identity = directory;
+        pendingInstructionsNotice = undefined;
         display.noticeKind = '';
         display.action = '';
         lastAssistant = undefined;
@@ -361,7 +373,17 @@ export function createPiExtension(options: PiOptions = {}) {
       try {
         pi.on(name, fn);
       } catch (error) {
-        if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown'].includes(name)) throw error;
+        if (
+          ![
+            'agent_settled',
+            'before_provider_request',
+            'message_end',
+            'turn_end',
+            'model_select',
+            'session_shutdown',
+          ].includes(name)
+        )
+          throw error;
       }
     }
     let unregister: (() => void) | undefined;
@@ -385,6 +407,7 @@ export function createPiExtension(options: PiOptions = {}) {
       }
     });
     on('model_select', (event, ctx) => {
+      pendingInstructionsNotice = undefined;
       // A model selection can precede session_start, which owns fork initialization.
       if (active) {
         const selected = event.model ?? ctx.model;
@@ -393,12 +416,14 @@ export function createPiExtension(options: PiOptions = {}) {
       }
     });
     on('session_shutdown', (_, ctx) => {
+      pendingInstructionsNotice = undefined;
       disposeStarline();
       display.panel = false;
       ctx.ui?.setStatus?.('penro-loop', undefined);
       ctx.ui?.setWidget?.('penro-loop', undefined);
     });
     on('before_agent_start', (event, ctx) => {
+      pendingInstructionsNotice = undefined;
       const core = coreFor(ctx);
       newTurn = true;
       return {
@@ -412,22 +437,74 @@ export function createPiExtension(options: PiOptions = {}) {
     on('context', (event, ctx) => {
       const core = coreFor(ctx);
       const messages = exchange(event.messages, core, ctx);
-      const transient = core.buildTransientNotice(newTurn);
+      const generated = core.buildTransientNotice(newTurn);
       newTurn = false;
+      const currentRequests = core.status().requests;
+      // Preserve an undelivered notice across a pre-dispatch abort/rebuilt retry on the same request.
+      const retryNotice =
+        !generated &&
+        pendingInstructionsNotice &&
+        pendingInstructionsNotice.core === core &&
+        pendingInstructionsNotice.requestsAtCreate === currentRequests
+          ? pendingInstructionsNotice.rawText
+          : undefined;
+      const transient = generated ?? retryNotice;
+      pendingInstructionsNotice = undefined;
       display.noticeKind = noticeKind(transient);
-      if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
+      if (transient) {
+        if (beforeProviderRequestObserved && usesOpenAIResponsesInstructionsNotice(ctx.model)) {
+          const sessionId =
+            ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
+          pendingInstructionsNotice = {
+            core,
+            rawText: transient,
+            instructionsText: sanitizeInstructionsNotice(transient),
+            provider: typeof ctx.model.provider === 'string' ? ctx.model.provider : '',
+            modelId: String(ctx.model.id),
+            api: String(ctx.model.api),
+            sessionId: String(sessionId),
+            requestsAtCreate: currentRequests,
+            tailAnchor: extractTailAnchor(messages),
+            injected: false,
+          };
+        } else {
+          messages.push({ role: 'user', content: transient, timestamp: 0 });
+        }
+      }
       refresh(ctx, core, display);
       return { messages };
+    });
+    on('before_provider_request', (event, ctx) => {
+      beforeProviderRequestObserved = true;
+      const currentSessionId =
+        ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionManager?.getHeader?.()?.id;
+      const result = applyOpenAIResponsesNotice(
+        event?.payload,
+        ctx,
+        pendingInstructionsNotice,
+        active,
+        currentSessionId !== undefined ? String(currentSessionId) : undefined,
+      );
+      if (!result.applied) return;
+      // Keep the retry copy until request completion or lifecycle reset, while preventing duplicate injection on this attempt.
+      if (pendingInstructionsNotice) pendingInstructionsNotice.injected = true;
+      return result.payload;
     });
     on('message_end', (e, ctx) => {
       const core = coreFor(ctx);
       if (e.message?.role === 'assistant') {
+        if (!['error', 'aborted'].includes(e.message.stopReason)) {
+          pendingInstructionsNotice = undefined;
+        }
         observe(core, e.message);
         lastAssistant = messageKey(e.message);
       }
       refresh(ctx, core, display);
     });
     on('turn_end', (e, ctx) => {
+      if (!e.message || !['error', 'aborted'].includes(e.message.stopReason)) {
+        pendingInstructionsNotice = undefined;
+      }
       const core = coreFor(ctx);
       if (e.message && messageKey(e.message) !== lastAssistant) observe(core, e.message);
       lastAssistant = undefined;
@@ -447,6 +524,7 @@ export function createPiExtension(options: PiOptions = {}) {
     });
     on('session_before_compact', (e, ctx) => {
       pendingPrefix = undefined;
+      pendingInstructionsNotice = undefined;
       const raw = projection(ctx);
       if (!raw?.length) return;
       const core = coreFor(ctx),
@@ -469,6 +547,7 @@ export function createPiExtension(options: PiOptions = {}) {
         return { cancel: true };
     });
     on('session_compact', (event, ctx) => {
+      pendingInstructionsNotice = undefined;
       const core = coreFor(ctx);
       const saved = event.compactionEntry;
       const prefix = pendingPrefix;
@@ -484,6 +563,7 @@ export function createPiExtension(options: PiOptions = {}) {
       refresh(ctx, core, display);
     });
     on('agent_settled', (_, ctx) => {
+      pendingInstructionsNotice = undefined;
       const messages = projection(ctx);
       const core = coreFor(ctx);
       if (messages) exchange(messages, core, ctx);
@@ -526,6 +606,7 @@ export function createPiExtension(options: PiOptions = {}) {
         if (messages) exchange(messages, core, ctx);
         if (actionName === 'find') return findResult(core, callId, args.queries);
         const result = core.replace(args.changes, callId);
+        pendingInstructionsNotice = undefined;
         display.noticeKind = '';
         display.action = replacementAction(core.preset, args.changes, result.receipt);
         refresh(ctx, core, display);

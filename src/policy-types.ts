@@ -1,4 +1,4 @@
-import type { PolicyOptions } from './presets.ts';
+import { DEFAULT_ACTIVE_WORK_HYSTERESIS, type PolicyOptions } from './presets.ts';
 export type PriceRates = [number, number, number]; // [uncachedIn, cachedIn, output] per 1M
 export type CompactionCommitEvent = {
   kind: 'append' | 'fold' | 'delete' | 'native';
@@ -29,7 +29,11 @@ export type ModelCard = {
   rates: PriceRates;
   pricingCliffTokens?: number;
   defaultLambda?: number;
+  defaultActiveWorkHysteresis?: number;
 };
+
+/** Default active-work hysteresis for GPT-6.2+ models whose encrypted reasoning binds to the exact prompt prefix. */
+export const PREFIX_BOUND_OPENAI_ACTIVE_WORK_HYSTERESIS = 4;
 
 /** Built-in reference cards: standard USD per million text tokens [input, cache read, output].
  * Host-supplied priceRates or cost always take precedence.
@@ -62,17 +66,73 @@ const SNAPSHOT_SUFFIX =
   /-(?:20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|(?:preview|exp)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$/;
 
 export type ModelCost = { input: number; cacheRead: number; output: number; cacheWrite?: number };
+export function qualifyModelId(provider?: string, id?: string): string | undefined {
+  const trimmedId = id?.trim();
+  if (!trimmedId) return undefined;
+  const trimmedProvider = provider?.trim();
+  if (!trimmedProvider) return trimmedId;
+  return trimmedId.toLowerCase().startsWith(trimmedProvider.toLowerCase() + '/')
+    ? trimmedId
+    : `${trimmedProvider}/${trimmedId}`;
+}
 export function normalizeModelId(model?: string): string {
   const bare = (model?.toLowerCase().split('/').at(-1) ?? '').replace(/\[[0-9]+[km]\]$/, '');
   if (!bare || Object.hasOwn(MODEL_CATALOG, bare)) return bare;
   return bare.replace(SNAPSHOT_SUFFIX, '');
 }
+const ALLOWED_OPENAI_PROVIDERS = new Set([
+  'openai',
+  'openai-codex',
+  'azure',
+  'azure-openai',
+  'azure-openai-responses',
+]);
+const GPT_VERSION_RE = /^(?:chat:)?gpt-(\d+)(?:\.(\d+))?(?:\.(\d+))?(?=$|[-:])/;
+
+function parseNormalizedModel(model?: string): { provider?: string; key: string } {
+  const trimmed = model?.trim().toLowerCase() ?? '';
+  if (!trimmed) return { key: '' };
+  const slash = trimmed.lastIndexOf('/');
+  const provider = slash >= 0 ? trimmed.slice(0, slash) : undefined;
+  const bare = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).replace(/\[[0-9]+[km]\]$/, '');
+  const key = !bare || Object.hasOwn(MODEL_CATALOG, bare) ? bare : bare.replace(SNAPSHOT_SUFFIX, '');
+  return { provider, key };
+}
+
+function isPrefixBoundParsed(provider: string | undefined, key: string): boolean {
+  if (provider !== undefined && !ALLOWED_OPENAI_PROVIDERS.has(provider)) return false;
+  const match = GPT_VERSION_RE.exec(key);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = match[2] !== undefined ? Number(match[2]) : 0;
+  return major > 6 || (major === 6 && minor >= 2);
+}
+
+/** True for OpenAI GPT-6.2+ models that enforce prefix-bound reasoning verification. */
+export function isPrefixBoundOpenAIModel(model?: string): boolean {
+  const { provider, key } = parseNormalizedModel(model);
+  return isPrefixBoundParsed(provider, key);
+}
+
 export function resolveDefaultLambda(model?: string): number {
   const key = normalizeModelId(model);
   if (Object.hasOwn(MODEL_CATALOG, key) && MODEL_CATALOG[key].defaultLambda !== undefined) {
     return MODEL_CATALOG[key].defaultLambda!;
   }
   return key.includes('deepseek') && key.includes('flash') ? 2 : 1;
+}
+export function resolveDefaultActiveWorkHysteresis(model?: string): number {
+  const { provider, key } = parseNormalizedModel(model);
+  if (
+    (provider === undefined || ALLOWED_OPENAI_PROVIDERS.has(provider)) &&
+    Object.hasOwn(MODEL_CATALOG, key) &&
+    MODEL_CATALOG[key].defaultActiveWorkHysteresis !== undefined
+  ) {
+    return MODEL_CATALOG[key].defaultActiveWorkHysteresis!;
+  }
+  return isPrefixBoundParsed(provider, key)
+    ? PREFIX_BOUND_OPENAI_ACTIVE_WORK_HYSTERESIS
+    : DEFAULT_ACTIVE_WORK_HYSTERESIS;
 }
 export function resolvePricingCliff(model?: string): number | undefined {
   const key = normalizeModelId(model);

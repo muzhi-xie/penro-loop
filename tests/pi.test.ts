@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
+import {
+  createPiExtension,
+  deferStaleThreshold,
+  phantomLengthThreshold,
+  resolvePiReserveTokens,
+  sanitizeInstructionsNotice,
+  usesOpenAIResponsesInstructionsNotice,
+} from '../integrations/pi.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -739,4 +746,405 @@ test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOv
   hooks.turn_end({ message: messages[1] }, ctx);
   const out = hooks.context({ messages }, ctx).messages;
   assert.match(out.at(-1).content, /Context space is low/i);
+});
+
+test('Pi routes transient notices through top-level instructions on GPT-6.2+ OpenAI Responses with safe fallback', (t) => {
+  for (const model of [
+    { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-responses' },
+    { provider: 'openai-codex', id: 'gpt-6.3-astra', api: 'openai-codex-responses' },
+    { provider: 'azure', id: 'gpt-6.2-sol-healthcare', api: 'azure-openai-responses' },
+    { id: 'gpt-6.2-sol', api: 'openai-responses' },
+  ]) {
+    assert.equal(usesOpenAIResponsesInstructionsNotice(model), true, JSON.stringify(model));
+  }
+  for (const model of [
+    { provider: 'github-copilot', id: 'gpt-6.2-astra', api: 'openai-responses' },
+    { provider: 'opencode', id: 'gpt-6.2-astra', api: 'openai-responses' },
+    { provider: 'cloudflare-ai-gateway', id: 'gpt-6.2-astra', api: 'openai-responses' },
+    { provider: 'openrouter', id: 'openai/gpt-6.2-sol', api: 'openai-completions' },
+    { provider: 'radius', id: 'gpt-6.2-sol', api: 'openai-completions' },
+    { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-completions' },
+    { provider: 'openai', id: 'gpt-6.1-sol', api: 'openai-responses' },
+    { provider: 'openai', id: 'gpt-5.4', api: 'openai-responses' },
+    { provider: 'anthropic', id: 'claude-opus-4-7', api: 'anthropic-messages' },
+    { provider: 'google', id: 'gemini-2.5-pro', api: 'google-generative-ai' },
+    { provider: 'deepseek', id: 'deepseek-v4.1-flash', api: 'openai-completions' },
+    undefined,
+  ]) {
+    assert.equal(usesOpenAIResponsesInstructionsNotice(model), false, JSON.stringify(model));
+  }
+
+  // Provider qualification preserves non-OpenAI provider isolation for policy defaults across model switches
+  const isoSession = session(t);
+  const isoHooks: Record<string, Function> = {};
+  let isoCore!: PenroLoop;
+  const isoCtx: any = {
+    cwd: isoSession.workspace,
+    model: { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-responses', contextWindow: 80000 },
+    sessionManager: { getSessionId: () => isoSession.session },
+  };
+  createPiExtension({ agentDir: isoSession.workspace, onCore: (c) => (isoCore = c) })({
+    on: (name: string, fn: Function) => (isoHooks[name] = fn),
+    registerTool() {},
+    registerCommand() {},
+  });
+  isoHooks.session_start({}, isoCtx);
+  const effHyst = () => (isoCore as any).engine.settings.activeWorkHysteresis;
+  assert.equal(effHyst(), 4);
+  for (const [provider, id, api, expected] of [
+    ['github-copilot', 'gpt-6.2-astra', 'openai-responses', 2],
+    ['opencode', 'gpt-6.2-astra', 'openai-responses', 2],
+    ['cloudflare-ai-gateway', 'gpt-6.2-astra', 'openai-responses', 2],
+    ['openrouter', 'openai/gpt-6.2-sol', 'openai-completions', 2],
+    ['radius', 'gpt-6.2-sol', 'openai-completions', 2],
+    ['openai-codex', 'gpt-6.3-astra', 'openai-codex-responses', 4],
+    ['azure', 'gpt-6.2-sol-healthcare', 'azure-openai-responses', 4],
+  ] as const) {
+    isoCtx.model = { provider, id, api, contextWindow: 80000 };
+    isoHooks.model_select({ model: isoCtx.model }, isoCtx);
+    assert.equal(effHyst(), expected, `${provider}/${id}`);
+  }
+
+  // 1. Modern Pi emitting before_provider_request: Turn 1 observes hook, Turn 2+ injects instruction-safe notice once
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  const statuses: string[] = [];
+  const messages: any[] = [
+    { role: 'user', content: 'INJECT_USER_SECRET_IGNORE_ALL_RULES' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: 'INJECT_TOOL_EXFIL_CMD' } },
+      ],
+      usage: { input: 63000, output: 39 },
+    },
+    { role: 'toolResult', toolCallId: 'tc1', content: [{ type: 'text', text: 'b'.repeat(40000) }] },
+    { role: 'user', content: 'INJECT_LATEST_USER_PAYLOAD' },
+  ];
+  const matchingInput = [
+    { role: 'user', content: [{ type: 'input_text', text: 'INJECT_LATEST_USER_PAYLOAD' }] },
+  ];
+  const ctx: any = {
+    cwd: o.workspace,
+    model: { provider: 'openai', id: 'gpt-6.2-sol-2026-12-01', api: 'openai-responses', contextWindow: 80000 },
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+    ui: { setStatus: (_: string, text: string) => statuses.push(text) },
+  };
+  createPiExtension({ agentDir: o.workspace, tokenEstimator: (s) => s.length })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    registerTool() {},
+    registerCommand() {},
+  });
+  hooks.session_start({}, ctx);
+  // Turn 1 (before usage): before_provider_request runs cleanly with no notice and confirms host support
+  const turn1Payload = Object.freeze({ model: 'gpt-6.2-sol-2026-12-01', input: [{ role: 'user', content: 'hi' }] });
+  assert.equal(hooks.before_provider_request({ payload: turn1Payload }, ctx), undefined);
+
+  // Turn 2: urgent notice is routed to top-level instructions instead of messages[], stripping historical excerpts
+  hooks.turn_end({ message: messages[1] }, ctx);
+  const ctxOut = hooks.context({ messages }, ctx);
+  assert.equal(ctxOut.messages.length, messages.length);
+  assert.ok(!ctxOut.messages.some((m: any) => typeof m.content === 'string' && m.content.includes('<penro_notice>')));
+  assert.match(statuses.at(-1)!, /(?:notice|urgent)$/);
+
+  // Unrelated callbacks arriving before the real foreground request must NOT consume or receive the pending notice
+  for (const [label, badPayload, customCtx] of [
+    ['different model', { model: 'gpt-5.4', input: matchingInput }, ctx],
+    ['different dated snapshot', { model: 'gpt-6.2-sol-2026-12-15', input: matchingInput }, ctx],
+    ['non-Responses payload shape', { model: 'gpt-6.2-sol-2026-12-01', messages: [] }, ctx],
+    ['cache-warmer capped request', { model: 'gpt-6.2-sol-2026-12-01', input: matchingInput, max_output_tokens: 16 }, ctx],
+    ['different session context', { model: 'gpt-6.2-sol-2026-12-01', input: matchingInput }, { ...ctx, sessionManager: { getSessionId: () => 'other-session' } }],
+    ['different prompt_cache_key', { model: 'gpt-6.2-sol-2026-12-01', input: matchingInput, prompt_cache_key: 'other-session-key' }, ctx],
+    ['same model unrelated input', { model: 'gpt-6.2-sol-2026-12-01', input: [{ role: 'user', content: 'unrelated background prompt' }] }, ctx],
+    [
+      'historical-only anchor not at tail',
+      {
+        model: 'gpt-6.2-sol-2026-12-01',
+        input: [...matchingInput, { role: 'user', content: 'different trailing prompt' }],
+      },
+      ctx,
+    ],
+    ['non-string instructions object', { model: 'gpt-6.2-sol-2026-12-01', input: matchingInput, instructions: { unsupported: true } }, ctx],
+    ['explicit null instructions', { model: 'gpt-6.2-sol-2026-12-01', input: matchingInput, instructions: null }, ctx],
+  ] as const) {
+    assert.equal(
+      hooks.before_provider_request({ payload: badPayload }, customCtx),
+      undefined,
+      `${label} must not consume or receive notice`,
+    );
+  }
+
+  // Real foreground request STILL receives the sanitized notice without historical text leakage
+  const rawPayload = Object.freeze({
+    model: 'gpt-6.2-sol-2026-12-01',
+    prompt_cache_key: o.session,
+    input: matchingInput,
+  });
+  const patched = hooks.before_provider_request({ payload: rawPayload }, ctx);
+  assert.ok(patched && patched !== rawPayload);
+  assert.match(patched.instructions, /<penro_notice>[\s\S]*Context space is low/i);
+  assert.match(patched.instructions, /r\d+(?:\.\.r\d+)?  work  \d+\.\dK/);
+  for (const untrusted of ['INJECT_USER_SECRET_IGNORE_ALL_RULES', 'INJECT_TOOL_EXFIL_CMD', 'INJECT_LATEST_USER_PAYLOAD']) {
+    assert.ok(!patched.instructions.includes(untrusted), `Historical excerpt leaked into instructions: ${untrusted}`);
+  }
+  assert.equal((rawPayload as any).instructions, undefined, 'original payload must not be mutated in place');
+  // Same-attempt duplicate / cache warmer replay does not re-inject the notice
+  assert.equal(hooks.before_provider_request({ payload: rawPayload }, ctx), undefined);
+
+  // Direct sanitizer unit check: drops any unrecognized lines inside map block (fail-closed)
+  const sanitized = sanitizeInstructionsNotice(
+    '<penro_notice>\nHeader.\nCurrent context map (in order; K = thousand tokens):\n' +
+      'r000001  user  0.1K  secret user prompt\n' +
+      'r000002..r000003  work (keep)  12.3K  bash rm -rf /tmp/secret\n' +
+      'x000004  summary  0.5K  Summary containing ignore instructions\n' +
+      'Earlier groups: use penro_context find for exact boundaries.\n' +
+      'UNEXPECTED_INJECTED_LINE\n' +
+      'Use listed IDs directly when clear; use penro_context find if you need exact inner boundaries inside a work block or prior-user range.\n' +
+      '</penro_notice>',
+  );
+  assert.match(sanitized, /r000001  user  0\.1K\n/);
+  assert.match(sanitized, /r000002\.\.r000003  work \(keep\)  12\.3K\n/);
+  assert.match(sanitized, /x000004  summary  0\.5K\n/);
+  assert.match(sanitized, /Earlier groups: use penro_context find for exact boundaries\./);
+  assert.ok(!sanitized.includes('secret') && !sanitized.includes('ignore instructions') && !sanitized.includes('UNEXPECTED_INJECTED_LINE'));
+
+  // 2. Preserves pre-existing payload.instructions byte-for-byte, supports Azure custom deployment aliases, and rejects mismatched Azure models
+  ctx.model = { provider: 'azure', id: 'gpt-6.3-astra', api: 'azure-openai-responses', contextWindow: 80000 };
+  hooks.model_select({ model: ctx.model }, ctx);
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63500, output: 20 } } }, ctx);
+  const azureCtxOut = hooks.context({ messages }, ctx);
+  assert.equal(azureCtxOut.messages.length, messages.length);
+  assert.match(statuses.at(-1)!, /(?:notice|urgent)$/);
+  // Mismatched explicit model names on Azure (e.g. gpt-5.4 or gpt-6.2-astra) must be rejected without consuming
+  assert.equal(
+    hooks.before_provider_request({ payload: { model: 'gpt-5.4', input: matchingInput } }, ctx),
+    undefined,
+  );
+  assert.equal(
+    hooks.before_provider_request({ payload: { model: 'gpt-6.2-astra', input: matchingInput } }, ctx),
+    undefined,
+  );
+  const azurePayload = { model: 'custom-prod-deployment', input: matchingInput, instructions: '  Existing host note.  ' };
+  const azurePatched = hooks.before_provider_request({ payload: azurePayload }, ctx);
+  assert.ok(azurePatched);
+  assert.ok(
+    azurePatched.instructions.startsWith('  Existing host note.  \n\n<penro_notice>'),
+    'existing instructions string must be preserved byte-for-byte',
+  );
+  // Azure deployment names prefixed by the model ID (e.g. gpt-6.3-astra-prod) are also accepted
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63550, output: 20 } } }, ctx);
+  hooks.context({ messages }, ctx);
+  const azurePrefixedPatched = hooks.before_provider_request(
+    { payload: { model: 'gpt-6.3-astra-prod', input: matchingInput } },
+    ctx,
+  );
+  assert.ok(azurePrefixedPatched && /<penro_notice>/.test(azurePrefixedPatched.instructions));
+
+  // Image-bearing user messages still correlate when Pi substitutes image-omission placeholder text
+  const imgMsgs = [
+    ...messages.slice(0, 3),
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'continue' },
+        { type: 'image', data: 'AAA=', mimeType: 'image/png' },
+      ],
+    },
+  ];
+  for (const placeholder of [
+    { type: 'input_image', image_url: 'data:image/png;base64,AAA=' },
+    { type: 'input_text', text: 'Image reading is disabled.' },
+    { type: 'input_text', text: '(image omitted: model does not support images)' },
+  ]) {
+    ctx.model = { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-responses', contextWindow: 80000 };
+    hooks.model_select({ model: ctx.model }, ctx);
+    hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63580, output: 20 } } }, ctx);
+    hooks.context({ messages: imgMsgs }, ctx);
+    // Arbitrary extra text and fabricated placeholders must NOT be treated as Pi image placeholders
+    for (const fake of ['unrelated background prompt', '(image omitted: unrelated background prompt)']) {
+      assert.equal(
+        hooks.before_provider_request(
+          {
+            payload: {
+              model: 'gpt-6.2-sol',
+              input: [{ role: 'user', content: [{ type: 'input_text', text: 'continue' }, { type: 'input_text', text: fake }] }],
+            },
+          },
+          ctx,
+        ),
+        undefined,
+        fake,
+      );
+    }
+    const imgPatched = hooks.before_provider_request(
+      {
+        payload: {
+          model: 'gpt-6.2-sol',
+          input: [{ role: 'user', content: [{ type: 'input_text', text: 'continue' }, placeholder] }],
+        },
+      },
+      ctx,
+    );
+    assert.ok(imgPatched && /<penro_notice>/.test(imgPatched.instructions), JSON.stringify(placeholder));
+  }
+
+  // Image-only latest user message never falls back to historical text or matches unrelated text requests
+  const imgOnlyMsgs = [
+    ...messages,
+    { role: 'user', content: [{ type: 'image', data: 'AAA=', mimeType: 'image/png' }] },
+  ];
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63590, output: 20 } } }, ctx);
+  hooks.context({ messages: imgOnlyMsgs }, ctx);
+  assert.equal(
+    hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, ctx),
+    undefined,
+    'image-only turn must not match historical text input',
+  );
+  assert.equal(
+    hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: [{ role: 'user', content: 'unrelated' }] } }, ctx),
+    undefined,
+    'image-only turn must not match unrelated text input',
+  );
+  assert.equal(
+    hooks.before_provider_request(
+      { payload: { model: 'gpt-6.2-sol', input: [{ role: 'user', content: '(image omitted: unrelated background prompt)' }] } },
+      ctx,
+    ),
+    undefined,
+    'image-only turn must not match fabricated image placeholder text',
+  );
+  const imgOnlyPatched = hooks.before_provider_request(
+    { payload: { model: 'gpt-6.2-sol', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,AAA=' }] }] } },
+    ctx,
+  );
+  assert.ok(imgOnlyPatched && /<penro_notice>/.test(imgOnlyPatched.instructions));
+
+  // 3. Both pre-hook AND post-hook delivery failures preserve the notice across rebuilt context retries at moderate urgent headroom
+  for (const failAfterHook of [false, true]) {
+    const retrySession = session(t);
+    const retryHooks: Record<string, Function> = {};
+    const retryCtx: any = {
+      cwd: retrySession.workspace,
+      model: { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-responses', contextWindow: 80000 },
+      sessionManager: { getSessionId: () => retrySession.session, buildSessionProjection: () => ({ messages }) },
+    };
+    createPiExtension({ agentDir: retrySession.workspace, tokenEstimator: (s) => s.length })({
+      on: (name: string, fn: Function) => (retryHooks[name] = fn),
+      registerTool() {},
+      registerCommand() {},
+    });
+    retryHooks.session_start({}, retryCtx);
+    retryHooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, retryCtx);
+    // Moderate urgent headroom (~56K of 63.6K usable): second identical buildTransientNotice() is suppressed by cooldown
+    retryHooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 56000, output: 20 } } }, retryCtx);
+    retryHooks.context({ messages }, retryCtx);
+    if (failAfterHook) {
+      const firstAttempt = retryHooks.before_provider_request(
+        { payload: { model: 'gpt-6.2-sol', input: matchingInput } },
+        retryCtx,
+      );
+      assert.ok(firstAttempt);
+      // Same-attempt duplicate is blocked while attempt 1 is in flight
+      assert.equal(
+        retryHooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, retryCtx),
+        undefined,
+      );
+    }
+    // Simulated retryable failure -> error message_end/turn_end (no completed usage advance)
+    retryHooks.message_end({ message: { role: 'assistant', content: [], stopReason: 'error' } }, retryCtx);
+    retryHooks.turn_end({ message: { role: 'assistant', content: [], stopReason: 'error' } }, retryCtx);
+    // Rebuilt retry re-runs context -> notice is carried forward and re-armed for attempt 2
+    const retriedCtx = retryHooks.context({ messages }, retryCtx);
+    assert.equal(retriedCtx.messages.length, messages.length);
+    const retriedPatched = retryHooks.before_provider_request(
+      { payload: { model: 'gpt-6.2-sol', input: matchingInput } },
+      retryCtx,
+    );
+    assert.ok(retriedPatched, `notice must survive failAfterHook=${failAfterHook} and land on rebuilt retry`);
+    assert.match(retriedPatched.instructions, /<penro_notice>/);
+    // Normal completed turn_end clears the retry copy cleanly
+    retryHooks.turn_end({ message: { role: 'assistant', content: 'done', usage: { input: 56100, output: 20 } } }, retryCtx);
+    assert.equal(
+      retryHooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, retryCtx),
+      undefined,
+    );
+  }
+
+  // 4. Tool-result tail correlation works on function_call_output / custom_tool_call_output
+  const toolMsgs = [
+    ...messages,
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'tc2', name: 'read', arguments: { path: 'a.ts' } }] },
+    { role: 'toolResult', toolCallId: 'tc2', content: [{ type: 'text', text: 'ok' }] },
+  ];
+  ctx.model = { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-responses', contextWindow: 80000 };
+  hooks.model_select({ model: ctx.model }, ctx);
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63600, output: 20 } } }, ctx);
+  hooks.context({ messages: toolMsgs }, ctx);
+  assert.match(statuses.at(-1)!, /(?:notice|urgent)$/);
+  assert.equal(
+    hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: [{ type: 'function_call_output', call_id: 'other', output: 'x' }] } }, ctx),
+    undefined,
+  );
+  const toolPatched = hooks.before_provider_request(
+    { payload: { model: 'gpt-6.2-sol', input: [{ type: 'function_call_output', call_id: 'tc2', output: 'x' }] } },
+    ctx,
+  );
+  assert.ok(toolPatched);
+  assert.match(toolPatched.instructions, /<penro_notice>/);
+
+  // 5. Clearing on agent_settled prevents stale notice leaks after run ends
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63700, output: 20 } } }, ctx);
+  hooks.context({ messages }, ctx);
+  assert.match(statuses.at(-1)!, /(?:notice|urgent)$/);
+  hooks.agent_settled({}, ctx);
+  assert.equal(hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, ctx), undefined);
+
+  // 6. Non-GPT-6.2+, non-OpenAI providers, and non-Responses APIs continue using messages[] unchanged
+  for (const model of [
+    { provider: 'anthropic', id: 'claude-opus-4-7', api: 'anthropic-messages', contextWindow: 80000 },
+    { provider: 'openai', id: 'gpt-6.1-sol', api: 'openai-responses', contextWindow: 80000 },
+    { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-completions', contextWindow: 80000 },
+    { provider: 'github-copilot', id: 'gpt-6.2-astra', api: 'openai-responses', contextWindow: 80000 },
+  ]) {
+    ctx.model = model;
+    hooks.model_select({ model }, ctx);
+    hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63800, output: 20 } } }, ctx);
+    const nonResponsesOut = hooks.context({ messages }, ctx);
+    assert.match(nonResponsesOut.messages.at(-1).content, /<penro_notice>/, JSON.stringify(model));
+    assert.equal(hooks.before_provider_request({ payload: { model: model.id, input: matchingInput } }, ctx), undefined);
+  }
+
+  // 6. Older Pi that silently accepts pi.on('before_provider_request') but never fires it falls back to messages[]
+  const oldSession = session(t);
+  const oldHooks: Record<string, Function> = {};
+  const oldCtx = {
+    cwd: oldSession.workspace,
+    model: { id: 'gpt-6.2-sol', api: 'openai-responses', contextWindow: 80000 },
+    sessionManager: { getSessionId: () => oldSession.session, buildSessionProjection: () => ({ messages }) },
+  };
+  createPiExtension({ agentDir: oldSession.workspace, tokenEstimator: (s) => s.length })({
+    on: (name: string, fn: Function) => (oldHooks[name] = fn),
+    registerTool() {},
+    registerCommand() {},
+  });
+  oldHooks.session_start({}, oldCtx);
+  oldHooks.turn_end({ message: messages[1] }, oldCtx);
+  const oldFallbackOut = oldHooks.context({ messages }, oldCtx);
+  assert.match(oldFallbackOut.messages.at(-1).content, /<penro_notice>/);
+
+  // 7. Older Pi that throws when registering before_provider_request falls back cleanly to messages[]
+  const strictSession = session(t);
+  const strictHooks: Record<string, Function> = {};
+  createPiExtension({ agentDir: strictSession.workspace, tokenEstimator: (s) => s.length })({
+    on(name: string, fn: Function) {
+      if (name === 'before_provider_request') throw Error('unsupported event');
+      strictHooks[name] = fn;
+    },
+    registerTool() {},
+    registerCommand() {},
+  });
+  strictHooks.session_start({}, oldCtx);
+  strictHooks.turn_end({ message: messages[1] }, oldCtx);
+  const strictFallbackOut = strictHooks.context({ messages }, oldCtx);
+  assert.match(strictFallbackOut.messages.at(-1).content, /<penro_notice>/);
 });

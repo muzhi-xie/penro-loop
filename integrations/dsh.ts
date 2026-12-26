@@ -16,6 +16,7 @@ import { summaryMessage, receiptMessage } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { textBlocks } from '../src/content.ts';
+import { qualifyModelId } from '../src/policy-types.ts';
 
 // Only the host-owned Cordis/DSH event boundary is dynamic. Zero runtime imports of DSH packages.
 type Host = Record<string, any>;
@@ -473,10 +474,27 @@ function safeRead<T>(fn: (() => T) | undefined): T | undefined {
   }
 }
 
-function modelSettingsFor(session: Host, agent: Host | undefined, options: DshOptions, selectedModel?: string) {
+function modelSettingsFor(
+  session: Host,
+  agent: Host | undefined,
+  options: DshOptions,
+  selectedModel?: string,
+  selectedProvider?: string,
+) {
   const reqCtx = safeRead(() => session?.requestContext?.());
   const header = safeRead(() => session?.requestHeader?.());
-  const model = selectedModel ?? reqCtx?.model ?? header?.config?.model ?? agent?.options?.model ?? options.model;
+  const rawModel = selectedModel ?? reqCtx?.model ?? header?.config?.model ?? agent?.options?.model ?? options.model;
+  const provider =
+    selectedModel !== undefined
+      ? selectedProvider ?? reqCtx?.provider ?? header?.config?.provider ?? agent?.options?.provider
+      : reqCtx?.model !== undefined
+        ? reqCtx?.provider
+        : header?.config?.model !== undefined
+          ? header?.config?.provider
+          : agent?.options?.model !== undefined
+            ? agent?.options?.provider
+            : undefined;
+  const model = qualifyModelId(provider, rawModel) ?? rawModel;
   const rawWindow = Number.isSafeInteger(reqCtx?.contextWindow) && reqCtx.contextWindow > 0 ? (reqCtx.contextWindow as number) : undefined;
   const requestedReserve =
     Number.isSafeInteger(options.reserveTokens) && options.reserveTokens! >= 0
@@ -830,12 +848,12 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       return sessionDirectory(resolveDshHome(baseOptions.dshHome), sessionId, baseOptions.storageRoot);
     }
 
-    function stateFor(session: Host, agent?: Host, selectedModel?: string): SessionState {
+    function stateFor(session: Host, agent?: Host, selectedModel?: string, selectedProvider?: string): SessionState {
       const sessionId = String(session.id);
       if (agent) agentBySession.set(sessionId, agent);
       const resolvedAgent = agent ?? agentBySession.get(sessionId);
       const existing = sessions.get(sessionId);
-      const settings = modelSettingsFor(session, resolvedAgent, baseOptions, selectedModel);
+      const settings = modelSettingsFor(session, resolvedAgent, baseOptions, selectedModel, selectedProvider);
       if (existing) {
         if (
           existing.model !== settings.model ||
@@ -1034,7 +1052,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const agent = payload?.agent ?? this?.agent ?? this;
       const session = payload?.session ?? agent?.session;
       if (!session) return next();
-      const state = stateFor(session, agent, payload?.modelSelection?.model);
+      const state = stateFor(session, agent, payload?.modelSelection?.model, payload?.modelSelection?.provider);
       await ensureHydrated(state, session);
 
       const turn = Number.isSafeInteger(payload?.turn) ? (payload.turn as number) : 0;
