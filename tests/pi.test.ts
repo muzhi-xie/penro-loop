@@ -186,6 +186,11 @@ for (const modern of [true, false])
     await command.handler('panel on', ctx);
     await command.handler('widget off', ctx);
     assert.match(fire('before_agent_start', { systemPrompt: 'base' }).systemPrompt, /base[\s\S]*Penro Loop/);
+    const promptSections: Record<string, string> = { custom: 'keep' };
+    assert.equal(fire('before_agent_start', { systemPrompt: 'base', systemPromptOptions: { sections: promptSections } }), undefined);
+    assert.equal(promptSections.custom, 'keep');
+    assert.match(promptSections['penro-loop'], /history\.txt/);
+    assert.ok(tool.parameters.properties.action.description);
     const registered = tool.parameters;
     assert.equal(Object.getOwnPropertyDescriptor(tool, 'parameters')?.get, undefined);
     assert.equal(tool.name, 'penro_context');
@@ -543,6 +548,11 @@ test('Pi appends a factual correction without rewriting the prefix or recording 
   });
   const prompt = hooks.before_agent_start({}, ctx).systemPrompt;
   assert.ok(prompt.endsWith(core.fidelityContract!));
+  const fcSections: Record<string, string> = {};
+  assert.equal(hooks.before_agent_start({ systemPromptOptions: { sections: fcSections } }, ctx), undefined);
+  const fcText = fcSections['penro-loop'];
+  assert.ok(fcText.endsWith(core.fidelityContract!));
+  assert.equal(fcText.split(core.fidelityContract!).length - 1, 1);
   const project = () => hooks.context({ messages }, ctx).messages;
   project();
   const [summary] = core.replace([{ start_id: core.view()[0].id, text: '41 rows' }]).messages;

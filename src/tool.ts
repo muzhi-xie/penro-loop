@@ -19,7 +19,7 @@ function schema() {
   };
   return object(
     {
-      action: { type: 'string', enum: ['find', 'replace'] },
+      action: { type: 'string', enum: ['find', 'replace'], description: 'find to search; replace to compact or delete.' },
       queries: {
         type: 'array',
         minItems: 1,
@@ -39,7 +39,7 @@ function schema() {
 }
 export const tool = {
   description:
-    'Find complete groups in the current context or condense disjoint ranges of obsolete work. Call alone. For find, omit changes. For replace, omit queries. A successful replace leaves a receipt.',
+    'Find complete groups in the current context or condense disjoint ranges of obsolete work. Use for a penro_notice cleanup or folding call, or clearly obsolete work; skip if finishing soon or too little is obsolete. Call alone. For find, omit changes. For replace, omit queries. A successful replace leaves a receipt.',
   schema: schema(),
 };
 

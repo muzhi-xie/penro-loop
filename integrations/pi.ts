@@ -912,11 +912,15 @@ export function createPiExtension(options: PiOptions = {}) {
     on('before_agent_start', (event, ctx) => {
       const core = coreFor(ctx);
       newTurn = true;
+      const instructions =
+        contextInstructions(core.archive) + (core.fidelityContract ? '\n' + core.fidelityContract : '');
+      const options = event.systemPromptOptions;
+      if (options && typeof options === 'object' && options.sections && typeof options.sections === 'object') {
+        options.sections['penro-loop'] = instructions;
+        return;
+      }
       return {
-        systemPrompt: withContextInstructions(
-          event.systemPrompt,
-          contextInstructions(core.archive) + (core.fidelityContract ? '\n' + core.fidelityContract : ''),
-        ),
+        systemPrompt: withContextInstructions(event.systemPrompt, instructions),
       };
     });
     on('context', (event, ctx) => {

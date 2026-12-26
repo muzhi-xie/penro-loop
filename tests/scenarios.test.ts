@@ -24,18 +24,21 @@ test('Scenario 1 · Always-on tool schema and system instructions stay within co
   });
   const ctx = { cwd: o.workspace, sessionManager: { getSessionId: () => o.session } };
   hooks.session_start({}, ctx);
-  const sysResult = hooks.before_agent_start({ systemPrompt: '' }, ctx);
+  const sections: Record<string, string> = { custom: 'keep' };
+  const sysResult = hooks.before_agent_start({ systemPrompt: '', systemPromptOptions: { sections } }, ctx);
+  assert.equal(sysResult, undefined);
+  assert.equal(sections.custom, 'keep');
   const combinedToolText = tool.description + '\n' + JSON.stringify(tool.schema);
   const toolTokens = estimateTextTokens(combinedToolText);
-  const sysTokens = estimateTextTokens(String(sysResult?.systemPrompt ?? ''));
-  // Measured baseline: tool ~364t, system instructions ~85t; guard against silent bloat (> ~1.3x baseline)
+  const sysTokens = estimateTextTokens(sections['penro-loop']);
+  // Measured baseline: tool ~380t, system instructions ~75t; guard against silent bloat (> ~1.3x baseline)
   assert.ok(
     toolTokens <= 450,
-    `penro_context always-on definition grew too large (~${toolTokens} tokens; baseline ~364t, ceiling 450t)`,
+    `penro_context always-on definition grew too large (~${toolTokens} tokens; baseline ~380t, ceiling 450t)`,
   );
   assert.ok(
     sysTokens <= 150,
-    `always-on system instructions grew too large (~${sysTokens} tokens; baseline ~85t, ceiling 150t)`,
+    `always-on system instructions grew too large (~${sysTokens} tokens; baseline ~75t, ceiling 150t)`,
   );
   assert.match(tool.description, /Call alone/i);
   assert.match(tool.description, /omit queries/i);
