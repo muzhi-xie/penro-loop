@@ -24,6 +24,11 @@
       "./integrations/pi.ts"
     ]
   },
+  "omp": {
+    "extensions": [
+      "./integrations/omp.ts"
+    ]
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

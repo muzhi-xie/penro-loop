@@ -1,0 +1,312 @@
+import { isDeepStrictEqual } from 'node:util';
+import { receiptMessage, summaryMessage } from '../src/prompts.ts';
+import type { Message, Node } from '../src/spi.ts';
+import { ompArguments, replacesPrefix, retainedBudget } from './omp-compat.ts';
+import { publicMessage } from './pi.ts';
+
+export type Host = Record<string, any>;
+export function blocks(m: Host): Host[] {
+  return Array.isArray(m.content) ? m.content : [];
+}
+export function callKey(id: string, wire: string) {
+  return `${id}:${wire}`;
+}
+function calls(m: Host) {
+  return blocks(m).filter(b => b.type === 'toolCall');
+}
+function interrupt(m?: Host) {
+  return m?.role === 'custom' && m.customType === 'interrupted-thinking';
+}
+function transient(m: Host, next?: Host) {
+  return m.excludeFromContext || m.role === 'system' || m.role === 'compactionSummary' || interrupt(m) ||
+    (m.role === 'assistant' && interrupt(next)) || (m.role === 'custom' &&
+      ['prewalk-plan', 'plan-mode-context', 'vibe-mode-context'].includes(m.customType));
+}
+
+function task(sdk: Host, m: Host) {
+  if (m.synthetic) return false;
+  if (m.role === 'custom') {
+    if (m.customType === 'irc:incoming') return m.details?.fromParent === true && !m.details.wakeRelay;
+    return m.customType === 'live-delegation' || sdk.isUserWrittenPrompt(m);
+  }
+  if (m.role !== 'user') return false;
+  // Subagent tasks are agent-authored too. Automatic steers and MCP notices aren't new tasks.
+  if (m.attribution !== 'agent' || m.parentIrc) return true;
+  const text = typeof m.content === 'string' ? m.content : blocks(m)[0]?.text;
+  return !m.steering && !/^\[(MCP notification|budget notice)\]/.test(text);
+}
+
+const notices = ['ultrathink-notice', 'chillax-notice', 'orchestrate-notice', 'workflow-notice',
+  'jevify-notice', 'image-attachment-description', 'image-attachment', 'audio-attachment'];
+function hidden(m?: Host) {
+  return m?.role === 'custom' && m.display === false;
+}
+function converted(sdk: Host, m: Host, model: Host) {
+  if (!['bashExecution', 'pythonExecution', 'fileMention'].includes(m.role)) return m;
+  // One file mention can expand to several frames. Don't archive inline media bytes.
+  const content = sdk.convertToLlm([m], model).flatMap((frame: Host) => blocks(frame))
+    .map((b: Host) => b.type === 'text' ? b : { type: b.type, mimeType: b.mimeType });
+  return { role: m.role, content };
+}
+
+// A changed assistant cannot replay bound signatures or an opaque provider snapshot.
+function crop(m: Host, keep?: Set<string>): Host {
+  const content = blocks(m).filter(b => keep
+    ? b.type !== 'redactedThinking' && (b.type !== 'toolCall' || keep.has(b.id))
+    : b.type === 'text').map(({ thinkingSignature, textSignature, thoughtSignature, ...block }) => block);
+  const { providerPayload, ...frame } = m;
+  if (!content.some(b => b.type === 'toolCall')) frame.stopReason = 'stop';
+  return { ...frame, content };
+}
+type Crop = { before: Host; after: Host; keep?: Set<string> };
+type Originals = Map<string, Host> & { crops?: Map<string, Crop>; companions?: Map<string, Host[]> };
+
+// Native replay reuses persisted messages (or surviving blocks of a stripped assistant),
+// but reconstructs custom and branch-summary envelopes. Never assign IDs by context position.
+function persisted(branch: Host[]) {
+  const rows = new Map<Host | string, Host[]>();
+  function add(key: Host | string, row: Host) {
+    const bucket = rows.get(key);
+    if (bucket) bucket.push(row);
+    else rows.set(key, [row]);
+  }
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const row = branch[i];
+    if (row.type === 'reset_boundary') break;
+    if (row.type === 'message') {
+      const m = row.message;
+      add(m, row);
+      if (m.role === 'assistant' && calls(m).length)
+        for (const b of blocks(m)) if (b.type === 'toolCall' || b.type === 'text') add(b, row);
+    } else if (row.type === 'custom_message' && !row.excludeFromContext || row.type === 'branch_summary') {
+      add(`${Date.parse(row.timestamp)}:${row.customType ?? row.fromId}`, row);
+    }
+  }
+  return (m: Host) => {
+    const row = rows.get(m)?.pop();
+    if (row) return row;
+    if (m.role === 'assistant') {
+      const block = calls(m)[0] ?? blocks(m).find(b => b.type === 'text');
+      if (block) return rows.get(block)?.pop();
+    } else if (m.role === 'custom' || m.role === 'branchSummary') {
+      const bucket = rows.get(`${m.timestamp}:${m.customType ?? m.fromId}`);
+      const i = bucket?.findLastIndex(e => isDeepStrictEqual(e.content ?? e.summary, m.content ?? m.summary));
+      if (bucket && i !== undefined && i >= 0) return bucket.splice(i, 1)[0];
+    }
+  };
+}
+
+export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string, string>>, callId?: string) {
+  const sm = ctx.sessionManager;
+  const branch: Host[] = sm.getModelBranchView();
+  const last = callId && branch.findLast(e => e.type === 'message' && e.message.role === 'assistant');
+  const batch = last ? calls(last.message) : [];
+  const pending = batch.some(b => b.id === callId) ? last : undefined;
+  const { messages }: { messages: Host[] } = sm.buildSessionContext({
+    model: ctx.model, retainedMessageTokenBudget: retainedBudget(sdk, ctx),
+    inFlightToolCallIds: pending ? new Set(batch.map(b => b.id)) : undefined,
+  });
+  const rows = messages.map(persisted(branch));
+  const records: Message[] = [];
+  const originals: Originals = new Map();
+  const results = new Map<Host, string>();
+  let verified: Host | undefined, matched = 0;
+  let scoped: string | undefined, stale: Host | undefined, group: Host[] | undefined, videoEnd = -1;
+  for (const [i, m] of messages.entries()) {
+    const prelude = group;
+    if (!hidden(m)) group = undefined;
+    if (transient(m, messages[i + 1])) continue;
+    const row = rows[i];
+    if (!row) continue;
+    // Video lookup crosses every hidden notice up to the prompt, not earlier catalog notices.
+    if (hidden(m)) {
+      if (m.customType === 'video-attachment' && i >= videoEnd) {
+        videoEnd = i + 1;
+        while (hidden(messages[videoEnd])) videoEnd++;
+      }
+      if (m.customType === 'video-attachment' || m.customType === 'session-agent-notice' ||
+          m.attribution === 'user' && notices.includes(m.customType) || i < videoEnd && messages[videoEnd]?.role === 'user') {
+        (group ??= []).push(m);
+        continue;
+      }
+    }
+    const id = row.id + ':0';
+    originals.set(id, m);
+    if (m === stale) continue;
+    let frame = m;
+    const prompt = task(sdk, m);
+    if (prelude && prompt) {
+      (originals.companions ??= new Map()).set(id, prelude);
+      frame = { ...m, content: [...prelude, m].flatMap(p =>
+        typeof p.content === 'string' ? [{ type: 'text', text: p.content }] : blocks(p)) };
+    }
+    if (m.role === 'assistant') {
+      results.clear();
+      stale = verified = undefined;
+      // OMP pairs wire IDs globally. A later reuse must not revive an abandoned sibling.
+      const local = new Map<string, Host>();
+      for (let j = i + 1; j < messages.length && messages[j].role !== 'assistant'; j++) {
+        const r = messages[j];
+        if (rows[j] && r.role === 'toolResult' && !transient(r)) local.set(r.toolCallId, r);
+      }
+      const all = calls(row.message);
+      const solo = all.length === 1 && all[0].name === 'penro_context' ? all[0] : undefined;
+      const result = solo && local.get(solo.id), args = solo?.arguments;
+      if (row === pending) {
+        scoped = callKey(id, callId!);
+        frame = row.message;
+      }
+      if (solo && result && !result.isError && (!result.details?.status || result.details.status === 'replaced')) {
+        const collapsed = args && !Object.keys(args).length;
+        const saved = Object.hasOwn(receipts, callKey(id, solo.id));
+        if (args?.action === 'replace' || (collapsed && (saved || result.details?.status === 'replaced'))) {
+          if (saved) verified = result;
+          else stale = result;
+        }
+      }
+      if (stale) {
+        // A reset can retain the exchange but not its edit. Keep independent prose only.
+        frame = crop(m);
+        (originals.crops ??= new Map()).set(id, { before: row.message, after: frame });
+      } else if (row !== pending && (m !== row.message || all.some(b => !local.has(b.id)))) {
+        const keep = new Set(local.keys());
+        frame = crop(m, keep);
+        (originals.crops ??= new Map()).set(id, { before: row.message, after: frame, keep });
+      }
+      if (frame !== m && !blocks(frame).length) continue;
+      const record = publicMessage(frame, id);
+      const contents = record.callContents!;
+      record.callContents = {};
+      record.calls = calls(frame).map(b => {
+        const key = callKey(id, b.id), output = local.get(b.id);
+        if (output) results.set(output, key);
+        const args = ompArguments(b.name, b.arguments, output?.details);
+        record.callContents![key] = args === b.arguments ? contents[b.id] : `${b.name} ${JSON.stringify(args)}`;
+        return key;
+      });
+      records.push(record);
+      continue;
+    }
+    const key = results.get(m);
+    if (key && m === verified) {
+      matched++;
+      records.push(publicMessage({ role: 'user', content: receiptMessage(receipts[key]) }, id));
+      continue;
+    }
+    const record = publicMessage(converted(sdk, frame, ctx.model), id);
+    if (prompt) record.role = 'user';
+    else if (m.role === 'user') record.role = 'custom';
+    if (key) record.resultFor = key;
+    records.push(record);
+  }
+  return { records, originals, callId: scoped, matched };
+}
+
+function synthetic(content: string, timestamp: number, historyRewriteAt: number) {
+  return { role: 'user', attribution: 'agent', synthetic: true, content, timestamp, historyRewriteAt };
+}
+function key(m: Host) {
+  return `${m.timestamp}:${m.role}:${m.customType ?? m.toolCallId ?? m.fromId ?? ''}`;
+}
+function matches(m: Host, original: Host, change?: Crop) {
+  if (m === original || m.role === 'toolResult') return true;
+  if (m.role === 'assistant') {
+    const wire = calls(m);
+    if (wire.length) {
+      const ids = calls(change?.before ?? original);
+      if (!change) return wire.length === ids.length && wire.every((b, i) => b.id === ids[i].id);
+      return wire.every(b => ids.some(c => c.id === b.id)) && calls(change.after).every(c => wire.some(b => b.id === c.id));
+    }
+    if (change) return isDeepStrictEqual(crop(m, change.keep).content, change.after.content);
+  }
+  if (m.role === 'branchSummary') return m.summary === original.summary;
+  if ('content' in m) return isDeepStrictEqual(m.content, original.content);
+  return isDeepStrictEqual(m, original);
+}
+
+/** Compile once per sync. Requests may be clones, prefixes, or contain unsynced messages. */
+export function projection(originals: Originals, nodes: Node[], sources: (id: string) => Message[]) {
+  const active = new Set<string>(), summaries = new Map<string, Node>(), receipts = new Map<string, string>();
+  const text = new Map<Node, string>();
+  for (const node of nodes) {
+    if (!node.messages) text.set(node, summaryMessage(node));
+    for (const m of node.messages ?? sources(node.id)) {
+      if (!node.messages) summaries.set(m.id, node);
+      else active.add(m.id);
+      if (m.role === 'user' && originals.get(m.id)?.role === 'toolResult' && typeof m.content === 'string')
+        receipts.set(m.id, m.content);
+    }
+  }
+  if (!originals.crops && active.size === originals.size && !receipts.size)
+    return (request: Host[]) => request.some(m => m.excludeFromContext && !interrupt(m))
+      ? request.filter(m => !m.excludeFromContext || interrupt(m)) : request;
+
+  type Entry = { id: string; frame: Host };
+  const index = new Map<string, Entry[]>(), gaps = new Set<string | Node>();
+  let anchor: string | Node | undefined, cutoff = 0;
+  for (const [id, m] of originals) {
+    const summary = summaries.get(id);
+    if (!active.has(id) || receipts.has(id)) cutoff = Math.max(cutoff, m.timestamp ?? 0);
+    // Anchor deletions in the full view so a native prefix cut gets the same rewrite marker.
+    if (!summary && !active.has(id)) {
+      if (anchor) gaps.add(anchor);
+    } else {
+      if (anchor && receipts.has(id)) gaps.delete(anchor);
+      anchor = summary ?? id;
+    }
+    for (const frame of [...originals.companions?.get(id) ?? [], m]) {
+      const k = key(frame), bucket = index.get(k), entry = { id, frame };
+      if (bucket) bucket.push(entry);
+      else index.set(k, [entry]);
+    }
+  }
+  const removed = receiptMessage('Earlier context removed.');
+  return (request: Host[]) => {
+    const out: Host[] = [], used = new Set<Entry>(), emitted = new Set<Node>();
+    let edited = false, leading = false, started = false;
+    for (const [i, m] of request.entries()) {
+      if (m.excludeFromContext && !interrupt(m)) continue;
+      const entry = transient(m, request[i + 1]) ? undefined : index.get(key(m))?.find(e =>
+        !used.has(e) && matches(m, e.frame, originals.crops?.get(e.id)));
+      let frame = m;
+      if (entry) {
+        used.add(entry);
+        const { id } = entry, summary = summaries.get(id), receipt = receipts.get(id), change = originals.crops?.get(id);
+        if (summary) {
+          if (emitted.has(summary)) continue;
+          emitted.add(summary);
+          frame = synthetic(text.get(summary)!, originals.get(id)!.timestamp ?? 0, cutoff);
+        } else if (!active.has(id)) {
+          if (!started) leading = true;
+          edited = true;
+          continue;
+        } else if (receipt) frame = synthetic(receipt, m.timestamp ?? 0, cutoff);
+        else if (change) frame = crop(m, change.keep);
+        started = true;
+        if (frame !== m) edited = true;
+      }
+      // OMP checks an assistant's signed prefix before consuming its own marker.
+      if (leading && cutoff && (entry || frame.role === 'assistant')) {
+        if (frame.role === 'user') {
+          if (!(frame.historyRewriteAt >= cutoff)) frame = { ...frame, historyRewriteAt: cutoff };
+        } else out.push(synthetic(removed, cutoff, cutoff));
+        leading = false;
+      }
+      if (edited && frame.role === 'assistant' && replacesPrefix(frame.providerPayload)) {
+        const { providerPayload, ...rest } = frame;
+        frame = rest;
+      }
+      out.push(frame);
+      if (entry && gaps.has(summaries.get(entry.id) ?? entry.id) && (frame !== m || entry.frame === originals.get(entry.id))) {
+        edited = true;
+        if (frame.role === 'custom' && ['collab-prompt', 'btw-inject'].includes(frame.customType))
+          out.push(synthetic(removed, cutoff, cutoff));
+        else if (cutoff) {
+          const marker = frame.role === 'user' ? 'historyRewriteAt' : 'shakeRewriteAt';
+          out[out.length - 1] = { ...frame, [marker]: Math.max(frame[marker] ?? 0, cutoff) };
+        }
+      }
+    }
+    return out;
+  };
+}
