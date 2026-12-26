@@ -35,10 +35,17 @@ test('optional alias, Git exclusion and paginated references never exceed chunk 
   assert.match(result.text!, /\.penro\/catalog/);
   const catalog = readFileSync(join(o.directory, 'catalog', result.id + '.md'), 'utf8');
   const lines = readFileSync(join(o.directory, 'history.txt'), 'utf8').split('\n');
-  for (const dir of [o.directory, join(o.directory, 'catalog'), join(o.directory, 'tool-out')])
-    assert.equal(statSync(dir).mode & 0o777, 0o700);
-  for (const name of ['history.jsonl', 'history.txt', 'active.json', 'catalog/' + result.id + '.md'])
-    assert.equal(statSync(join(o.directory, name)).mode & 0o777, 0o600);
+  // Windows stat modes do not represent Unix owner/group/other permissions.
+  for (const dir of [o.directory, join(o.directory, 'catalog'), join(o.directory, 'tool-out')]) {
+    const stat = statSync(dir);
+    assert.ok(stat.isDirectory());
+    if (process.platform !== 'win32') assert.equal(stat.mode & 0o777, 0o700);
+  }
+  for (const name of ['history.jsonl', 'history.txt', 'active.json', 'catalog/' + result.id + '.md']) {
+    const stat = statSync(join(o.directory, name));
+    assert.ok(stat.isFile());
+    if (process.platform !== 'win32') assert.equal(stat.mode & 0o777, 0o600);
+  }
   const refs = [...catalog.matchAll(/history\.txt:(\d+)-(\d+)/g)];
   assert.ok(refs.length > 40);
   assert.ok(catalog.includes('## 2:'));
@@ -84,10 +91,11 @@ test('unwritable Git exclude does not block archive startup', (t) => {
 test('dangling aliases are preserved and the session uses its absolute archive path', (t) => {
   const o = session(t);
   const alias = join(o.workspace, '.penro');
-  symlinkSync('missing', alias);
+  const target = process.platform === 'win32' ? join(o.workspace, 'missing') : 'missing';
+  symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
   const core = new PenroLoop({ ...o, workspaceLink: true });
   assert.equal(core.archive, o.directory);
-  assert.equal(readlinkSync(alias), 'missing');
+  assert.equal(readlinkSync(alias), target);
 });
 
 test('ordinary prose about edits remains a protected request', (t) => {
