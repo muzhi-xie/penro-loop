@@ -4,8 +4,8 @@ function object(properties: Record<string, unknown>, required: string[]) {
   return { type: 'object', properties, required, additionalProperties: false };
 }
 const correctionFields = {
-  correction: { type: 'boolean', description: 'Experimental preset only. Append a factual correction to one summary at the tail.' },
-  override: { type: 'boolean', description: 'Experimental preset only. Permit a non-shrinking in-place summary rewrite.' },
+  correction: { type: 'boolean', description: 'Omit unless experimental preset. Append a factual correction to one summary at the tail.' },
+  override: { type: 'boolean', description: 'Omit unless experimental preset. Permit a non-shrinking in-place summary rewrite.' },
 };
 function schema() {
   const fields = {
@@ -40,15 +40,25 @@ export const tool = {
   schema: schema(),
 };
 
-const ALLOWED_TOOL_KEYS = new Set(['action', 'queries', 'changes']);
+const ALLOWED_TOOL_KEYS: ReadonlySet<string> = new Set(['action', 'queries', 'changes']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const own = (record: Record<string, unknown>, key: string): unknown =>
+  Object.hasOwn(record, key) ? record[key] : undefined;
+
+function isEmptyDirectionalField(value: unknown): boolean {
+  return value === undefined || value === null || (Array.isArray(value) && value.length === 0);
+}
 
 /** Validate shared `penro_context` envelope & mutually exclusive fields across host adapters. */
 export function validatePenroContextArgs(args: unknown): 'find' | 'replace' {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  if (!isRecord(args)) {
     throw Error('Invalid penro_context arguments: expected an object with action ("find" or "replace").');
   }
-  const record = args as Record<string, unknown>;
-  const unexpected = Object.keys(record).filter((key) => !ALLOWED_TOOL_KEYS.has(key));
+  const unexpected = Object.keys(args).filter((key) => !ALLOWED_TOOL_KEYS.has(key));
   if (unexpected.length) {
     const shown = unexpected
       .slice(0, 3)
@@ -58,21 +68,19 @@ export function validatePenroContextArgs(args: unknown): 'find' | 'replace' {
       `Invalid penro_context arguments: unexpected field(s) ${shown.join(', ')}${more} (allowed: action, queries, changes).`,
     );
   }
-  if (record.action === 'find') {
-    if (record.changes !== undefined) {
-      throw Error(
-        'Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).',
-      );
-    }
-    return 'find';
+  const action = own(args, 'action');
+  if (action !== 'find' && action !== 'replace') {
+    throw Error('Invalid penro_context action: expected "find" or "replace".');
   }
-  if (record.action === 'replace') {
-    if (record.queries !== undefined) {
-      throw Error(
-        'Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).',
-      );
+  const [needed, extra] =
+    action === 'find' ? (['queries', 'changes'] as const) : (['changes', 'queries'] as const);
+  if (!isEmptyDirectionalField(own(args, extra))) {
+    if (isEmptyDirectionalField(own(args, needed))) {
+      throw Error(`Invalid penro_context arguments: action="${action}" requires "${needed}", not "${extra}".`);
     }
-    return 'replace';
+    throw Error(
+      `Invalid penro_context arguments: omit "${extra}" when action is "${action}" (pass only action and ${needed}).`,
+    );
   }
-  throw Error('Invalid penro_context action: expected "find" or "replace".');
+  return action;
 }

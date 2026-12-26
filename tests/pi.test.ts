@@ -198,8 +198,10 @@ for (const modern of [true, false])
       [null, /expected an object with action/],
       [{ action: 'find', queries: ['x'], extra: true }, /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/],
       [{ action: 'replace' }, /No selected changes/],
-      [{ action: 'find', queries: ['x'], changes: [] }, /omit "changes" when action is "find"/],
-      [{ action: 'replace', queries: ['x'], changes: [] }, /omit "queries" when action is "replace"/],
+      [{ action: 'find', queries: ['x'], changes: [{ start_id: 'r000001', text: 's' }] }, /omit "changes" when action is "find"/],
+      [{ action: 'find', changes: [{ start_id: 'r000001', text: 's' }] }, /action="find" requires "queries", not "changes"/],
+      [{ action: 'replace', queries: ['x'], changes: [] }, /action="replace" requires "changes", not "queries"/],
+      [{ action: 'replace', queries: ['x'], changes: [{ start_id: 'r000001', text: 's' }] }, /omit "queries" when action is "replace"/],
     ] as const) await assert.rejects(tool.execute('bad', invalid, null, null, ctx), pattern);
     messages.push(
       { role: 'system', content: 'prefix' },
@@ -260,7 +262,10 @@ for (const modern of [true, false])
       const change = { start_id: core.view()[0].id, text: 'new', [field]: true };
       messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: field, name: tool.name,
         arguments: { action: 'replace', changes: [change] } }] });
-      await assert.rejects(tool.execute(field, { action: 'replace', changes: [change] }, null, null, ctx), /Invalid range/);
+      await assert.rejects(
+        tool.execute(field, { action: 'replace', changes: [change] }, null, null, ctx),
+        /requires the experimental preset/,
+      );
       messages.pop();
     }
     assert.match(await command.handler('preset experimental', ctx), /experimental active/);
@@ -707,4 +712,53 @@ test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOv
   hooks.turn_end({ message: messages[1] }, ctx);
   const out = hooks.context({ messages }, ctx).messages;
   assert.match(out.at(-1).content, /Context space is low/i);
+});
+
+test('Pi penro_context accepts strict-schema empty placeholders and false/null optional change flags without mutating input', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop, registeredTool: any;
+  const messages: any[] = [
+    { role: 'user', content: 'Old task' },
+    { role: 'assistant', content: 'Verbose findings from old task' },
+    { role: 'user', content: 'Current task' },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    model: { provider: 'openai', id: 'gpt-6.3-astra', contextWindow: 400000 },
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+  };
+  createPiExtension({ preset: 'latest', agentDir: o.workspace, onCore: (c) => (core = c) })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    registerTool: (val: unknown) => (registeredTool = val),
+    registerCommand() {},
+  });
+  hooks.session_start({}, ctx);
+  hooks.context({ messages }, ctx);
+
+  for (const changes of [null, []] as const) {
+    const findArgs = Object.freeze({ action: 'find', queries: ['Verbose findings'], changes });
+    const res = await registeredTool.execute('find-placeholder', findArgs, null, null, ctx);
+    assert.equal(res.details.status, 'context_lookup');
+    assert.match(res.content[0].text, /Verbose findings/);
+    assert.equal(findArgs.changes, changes);
+  }
+
+  const targetId = core.find(['Verbose findings'])[0].id;
+  for (const [idx, queries] of ([null, []] as const).entries()) {
+    const change = Object.freeze({
+      start_id: idx === 0 ? targetId : core.view()[0].id,
+      end_id: null,
+      text: idx === 0 ? 'Condensed findings' : 'Condensed old task',
+      correction: false,
+      override: false,
+    });
+    const replaceArgs = Object.freeze({ action: 'replace', queries, changes: Object.freeze([change]) });
+    const callId = `replace-placeholder-${idx}`;
+    messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: callId, name: registeredTool.name, arguments: replaceArgs }] });
+    const res = await registeredTool.execute(callId, replaceArgs, null, null, ctx);
+    assert.equal(res.details.status, 'replaced');
+    assert.equal(replaceArgs.queries, queries);
+    messages.push({ role: 'toolResult', toolCallId: callId, content: res.content });
+  }
 });

@@ -143,7 +143,10 @@ test('experimental guards summary rewrites and supports tail corrections while l
   ];
   const [oldLatest] = latestLoop.sync(raw);
   const beforeLatest = latestLoop.replace([{ start_id: oldLatest.id, text: 'count 41' }]).messages;
-  assert.throws(() => latestLoop.replace([{ start_id: beforeLatest[0].id, text: 'count 42', correction: true }]), /Invalid range/);
+  assert.throws(
+    () => latestLoop.replace([{ start_id: beforeLatest[0].id, text: 'count 42', correction: true }]),
+    /requires the experimental preset/,
+  );
   const afterLatest = latestLoop.replace([{ start_id: beforeLatest[0].id, text: 'count 42' }]).messages;
   assert.equal(afterLatest.length, beforeLatest.length);
   assert.match(afterLatest[0].text!, /^count 42/);
