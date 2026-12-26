@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { canonical, projection, type Host } from '../integrations/omp-messages.ts';
+import type { Message, Node } from '../src/spi.ts';
+
+const sdk = { isUserWrittenPrompt: (m: Host) => m.attribution === 'user' && m.customType === 'skill-prompt' };
+function context(messages: Host[], branch = messages.map((message, i): Host => ({ type: 'message', id: `m${i}`, message }))) {
+  return { sessionManager: { getModelBranchView: () => branch, buildSessionContext: () => ({ messages }) } };
+}
+function raw(...messages: Message[]): Node {
+  return { id: messages[0].id, messages, complete: true, sources: [] };
+}
+function unexpectedSource(id: string): never {
+  throw Error(`Unexpected summary ${id}`);
+}
+const edit = { type: 'toolCall', id: 'wire', name: 'penro_context', arguments: { action: 'replace', text: 'old edit' } };
+const read = { type: 'toolCall', id: 'wire', name: 'read', arguments: { path: 'src/index.ts:10-20' } };
+const success = { role: 'toolResult', toolCallId: 'wire', content: 'done', timestamp: 40 };
+
+test('OMP protects real tasks, including delegated prompts and parent wakes, not automated turns', () => {
+  const agent = { role: 'user', attribution: 'agent', content: 'delegated step' };
+  const incoming = { role: 'custom', customType: 'irc:incoming', attribution: 'agent', content: 'wake' };
+  const tasks = [
+    { role: 'user', content: 'ask' }, agent, { ...agent, steering: true, parentIrc: { from: 'Main' } },
+    { role: 'custom', customType: 'skill-prompt', attribution: 'user', content: '/skill:x' },
+    { ...incoming, customType: 'live-delegation' }, { ...incoming, details: { fromParent: true } },
+  ];
+  const messages = [...tasks, { ...agent, synthetic: true }, { ...agent, steering: true },
+    { ...agent, content: '[budget notice] Wrap up' },
+    { ...agent, content: [{ type: 'text', text: '[MCP notification] 1 resource(s) updated:' }] },
+    { ...incoming, details: { fromParent: true, wakeRelay: true } }, incoming,
+    { role: 'developer', synthetic: true, content: 'continue' }];
+  const { records } = canonical(sdk, context(messages), {});
+  assert.deepEqual(records.filter(m => m.role === 'user').map(m => m.id), tasks.map((_, i) => `m${i}:0`));
+});
+
+test('OMP resolves rebuilt custom envelopes, keeps native and interrupted controls, excludes private output', () => {
+  const interrupted = { role: 'assistant', stopReason: 'aborted', content: [{ type: 'thinking', thinking: 'partial' }] };
+  const note = { role: 'custom', customType: 'interrupted-thinking', content: 'resume', excludeFromContext: true };
+  const controls = ['plan-mode-context', 'prewalk-plan', 'vibe-mode-context'].map(customType =>
+    ({ role: 'custom', customType, content: 'one run' }));
+  const native = { role: 'compactionSummary', summary: 'native', timestamp: 1 };
+  const prompt = { role: 'custom', customType: 'skill-prompt', content: 'skill', attribution: 'user', timestamp: 25 };
+  const entry = { ...prompt, type: 'custom_message', id: 'prompt', timestamp: new Date(25).toISOString() };
+  const excluded = { role: 'bashExecution', output: 'secret', excludeFromContext: true };
+  const temporary = { role: 'custom', customType: 'notebook', content: 'temporary' };
+  const messages = [native, ...controls, interrupted, note, prompt, excluded];
+  const branch = [...context(messages).sessionManager.getModelBranchView().filter(e => e.message !== prompt), entry];
+  const { records, originals } = canonical(sdk, context([...messages, temporary], branch), {});
+  assert.deepEqual(records.map(m => [m.id, m.role]), [['prompt:0', 'user']]);
+  const render = projection(originals, [], unexpectedSource);
+  assert.deepEqual(render(structuredClone(messages)), [native, ...controls, interrupted, note]);
+  assert.deepEqual(render([temporary, excluded, ...controls]), [temporary, ...controls]);
+  const unchanged = projection(originals, [raw(...records)], unexpectedSource);
+  assert.deepEqual(unchanged(messages), messages.slice(0, -1));
+});
+
+test('OMP uses the scoped retained window and the complete pending batch, namespacing reused wire IDs', () => {
+  const failure = { ...success, isError: true, timestamp: 20 };
+  const messages = [{ role: 'user', content: 'expired' }, { role: 'assistant', content: [read] }, failure,
+    { role: 'assistant', content: [edit] }, success, { role: 'assistant', content: [edit, { ...read, id: 'other' }] }];
+  const scoped = { ...sdk, findScopedSettings: () => ({ rawValue: () => 2048 }) };
+  const { sessionManager } = context(messages);
+  const model = { id: 'model' };
+  const ctx = { model, cwd: '/project', sessionManager: { ...sessionManager, buildSessionContext(options: Host) {
+    assert.equal(options.model, model);
+    assert.deepEqual(options.inFlightToolCallIds, new Set(['wire', 'other']));
+    return { messages: options.retainedMessageTokenBudget === 2048 ? messages.slice(1) : messages };
+  } } };
+  const { records, originals, callId, matched } = canonical(scoped, ctx, { 'm1:0:wire': 'wrong', 'm3:0:wire': 'edited' }, 'wire');
+  assert.equal(callId, 'm5:0:wire');
+  assert.equal(matched, 1);
+  assert.deepEqual(records[4].calls, ['m5:0:wire', 'm5:0:other']);
+  assert.equal(records[0].callContents?.['m1:0:wire'], 'read {"path":"src/index.ts"}');
+  assert.equal(read.arguments.path, 'src/index.ts:10-20');
+  assert.equal(records[1].resultFor, 'm1:0:wire');
+  assert.equal(records[3].content, '<penro_receipt>edited</penro_receipt>');
+  assert.equal(originals.get(records[3].id), success);
+});
+
+test('OMP suppresses stale successful solo replacements, preserving unrelated prose and non-successes', () => {
+  const call = { role: 'assistant', content: [edit], stopReason: 'toolUse' };
+  const mixed = { ...call, content: [{ type: 'text', text: 'independent', textSignature: 'bound' }, edit],
+    providerPayload: { replay: 'stale payload' } };
+  const note = { role: 'custom', customType: 'status', content: 'status' };
+  const messages = [{ role: 'user', content: 'ask' }, call, success, mixed, note, structuredClone(success)];
+  const { records, originals, matched } = canonical(sdk, context(messages), {});
+  assert.equal(matched, 0);
+  assert.deepEqual(records.map(m => m.id), ['m0:0', 'm3:0', 'm4:0']);
+  assert.deepEqual(records[1].content, [{ type: 'text', text: 'independent' }]);
+  const view = projection(originals, [raw(...records)], unexpectedSource)(structuredClone(messages));
+  assert.deepEqual(view.map(m => m.role), ['user', 'assistant', 'custom']);
+  assert.deepEqual(view[1].content, records[1].content);
+  assert.doesNotMatch(JSON.stringify([view, records]), /old edit|bound|stale payload|done/);
+  const lookup = { ...call, content: [{ ...edit, arguments: { action: 'find' } }] };
+  const parallel = { ...call, content: [edit, { ...read, id: 'other' }] };
+  const collapsed = { ...call, content: [{ ...edit, arguments: {} }] };
+  const replaced = { ...success, details: { status: 'replaced' } };
+  assert.deepEqual(canonical(sdk, context([collapsed, replaced]), {}).records, []);
+  for (const keep of [[call], [call, { ...success, isError: true }], [lookup, success], [parallel, success],
+    [collapsed, { ...replaced, isError: true }], [lookup, replaced]]) {
+    const retained = canonical(sdk, context(keep), { 'm0:0:wire': 'old' }, 'wire');
+    assert.equal(retained.matched, 0);
+    assert.equal(retained.records[0].calls?.[0], 'm0:0:wire');
+    assert.deepEqual(projection(retained.originals, [raw(...retained.records)], unexpectedSource)(keep), keep);
+  }
+});
+
+test('OMP scopes a reanswered partial batch to its persisted owner despite earlier and later wire reuse', () => {
+  const ask = { type: 'toolCall', id: 'ask', name: 'ask', arguments: { prompt: 'which?' } };
+  const signed = { type: 'thinking', thinking: 'choose', thinkingSignature: 'bound' };
+  const batch = { role: 'assistant', timestamp: 2, stopReason: 'toolUse', providerPayload: { bound: true },
+    content: [signed, { type: 'redactedThinking', data: 'secret' }, ask, read] };
+  const partial = { ...batch, content: [{ type: 'thinking', thinking: 'choose' }, ask] };
+  const messages: Host[] = [{ role: 'assistant', timestamp: 1, content: [read] }, success, batch,
+    { role: 'toolResult', toolCallId: 'ask', content: 'changed' },
+    { role: 'assistant', timestamp: 3, content: [read] }, structuredClone(success)];
+  const branch = context(messages).sessionManager.getModelBranchView();
+  const live = messages.with(2, partial);
+  for (const replay of [messages, live]) {
+    const { records, originals } = canonical(sdk, context([structuredClone(partial), ...replay], branch), {});
+    assert.deepEqual(records.map(m => m.calls?.[0] ?? m.resultFor),
+      ['m0:0:wire', 'm0:0:wire', 'm2:0:ask', 'm2:0:ask', 'm4:0:wire', 'm4:0:wire']);
+    const render = projection(originals, [raw(...records)], unexpectedSource);
+    const summary = { id: 'x1', sources: ['r2'], complete: true, text: 'new answer' };
+    const folded = projection(originals, [raw(...records.slice(0, 2)), summary, raw(...records.slice(4))], () => records.slice(2, 4));
+    for (const request of [messages, live]) {
+      const view = render(structuredClone(request));
+      assert.deepEqual(view[2], { role: 'assistant', timestamp: 2, stopReason: 'toolUse', content: partial.content });
+      assert.deepEqual(view.slice(3), messages.slice(3));
+      const projected = folded(structuredClone(request));
+      assert.deepEqual(projected.slice(0, 2), messages.slice(0, 2));
+      assert.match(projected[2].content, /new answer/);
+      assert.deepEqual(projected.slice(3), messages.slice(4));
+    }
+  }
+});
+
+test('OMP renders a summary once per request, without reloading sources or changing unrelated envelopes', () => {
+  const facts = { role: 'assistant', timestamp: 10, content: [{ type: 'text', text: 'same' }] };
+  const messages = [facts, structuredClone(facts), { role: 'user', timestamp: 20, content: 'more' },
+    { role: 'assistant', timestamp: 30, content: [edit] }, success];
+  const { records, originals } = canonical(sdk, context(messages), { 'm3:0:wire': 'folded' });
+  const summary = { id: 'x3', sources: ['x1', 'r2'], text: 'short', complete: true };
+  let loads = 0;
+  const render = projection(originals, [raw(records[0]), summary, raw(records[4])], id => {
+    assert.equal(id, 'x3');
+    loads++;
+    return records.slice(1, 3);
+  });
+  const native = { role: 'compactionSummary', summary: 'native', providerPayload: { encrypted_content: 'opaque' } };
+  const side = { role: 'custom', customType: 'plan-mode-context', content: 'live' };
+  const extra = { role: 'user', content: 'unsynced', timestamp: 20 };
+  const request: Host[] = [native, ...structuredClone(messages), extra];
+  request.splice(3, 0, side);
+  const before = structuredClone(request);
+  const view = render(request);
+  assert.equal(view[0], native);
+  assert.equal(view[1], request[1]);
+  assert.match(view[2].content, /<penro_summary id="x3"[\s\S]*short/);
+  assert.equal(view[3], side);
+  assert.equal(view[4].content, '<penro_receipt>folded</penro_receipt>');
+  for (const frame of [view[2], view[4]]) {
+    assert.equal(frame.synthetic, true);
+    assert.equal(frame.attribution, 'agent');
+    assert.equal(frame.historyRewriteAt, 40);
+  }
+  assert.equal(view[5], extra);
+  assert.deepEqual(render(structuredClone(request)), view);
+  assert.deepEqual(render([side, extra]), [side, extra]);
+  assert.equal(loads, 1);
+  assert.deepEqual(request, before);
+});
+
+test('OMP marks deletions before signed turns and invalidates only downstream full Responses snapshots', () => {
+  const turn = (timestamp: number, flags: Host) => ({ role: 'assistant', timestamp,
+    content: [{ type: 'thinking', thinkingSignature: 'bound' }],
+    providerPayload: { type: 'openaiResponsesHistory', items: [{ role: 'user', content: 'old' }], ...flags } });
+  const messages = [turn(1, {}), { role: 'user', timestamp: 2, content: 'old' },
+    turn(3, { dt: false }), turn(4, { dt: true }), turn(5, { type: 'other' })];
+  const { records, originals } = canonical(sdk, context(messages), {});
+  const request: Host[] = [...messages, turn(6, {})];
+  const before = structuredClone(request);
+  const render = projection(originals, [raw(records[0], ...records.slice(2))], unexpectedSource);
+  const view = render(request);
+  assert.deepEqual(view[0], { ...request[0], shakeRewriteAt: 2 });
+  assert.deepEqual(render(request.slice(0, 1)), view.slice(0, 1));
+  assert.equal(view[1].providerPayload, undefined);
+  assert.equal(view[2], request[3]);
+  assert.equal(view[3], request[4]);
+  assert.equal(view[4].providerPayload, undefined);
+  assert.deepEqual(request, before);
+  const leading = render(request.slice(1));
+  assert.equal(leading[0].historyRewriteAt, 2);
+  assert.equal(leading[0].synthetic, true);
+  assert.equal(leading[1].providerPayload, undefined);
+});
+
+test('OMP binds hidden attachments and the video lookup span to the user, not earlier notices', () => {
+  const notice = { role: 'custom', display: false, customType: 'catalog', content: 'unrelated', timestamp: 1 };
+  const video = { ...notice, customType: 'video-attachment', content: 'movie', details: { index: 1, path: 'movie.mp4' } };
+  const image = { ...notice, attribution: 'user', customType: 'image-attachment-description', content: 'preview' };
+  const update = { ...notice, content: 'catalog update', timestamp: 2 };
+  const user = { role: 'user', timestamp: 3, content: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] };
+  const messages = [notice, video, update, image, user];
+  const { records, originals } = canonical(sdk, context(messages), {});
+  assert.deepEqual(records.map(m => [m.id, m.role]), [['m0:0', 'custom'], ['m4:0', 'user']]);
+  assert.deepEqual(records[1].content, [
+    ...['movie', 'catalog update', 'preview'].map(text => ({ type: 'text', text })), ...user.content,
+  ]);
+  const folded = { id: 'x1', sources: ['r1'], complete: true, text: 'movie' };
+  const render = projection(originals, [raw(records[0]), folded], () => [records[1]]);
+  const view = render(structuredClone(messages));
+  assert.equal(view[0].content, 'unrelated');
+  assert.match(view[1].content, /penro_summary/);
+  assert.deepEqual(view.slice(2), []);
+  assert.deepEqual(render([notice, video]), view);
+});
+
+test('OMP archives all converted execution and file-mention frames without inline media payloads', () => {
+  const bash = { role: 'bashExecution', command: 'false', output: '', exitCode: 1 };
+  const python = { role: 'pythonExecution', code: 'print(42)', output: '42', exitCode: 2 };
+  const video = { type: 'video', mimeType: 'video/mp4', preview: { type: 'image', data: 'private bytes' } };
+  const mention = { role: 'fileMention', files: [{ path: 'notes', content: 'memo' }, { path: 'movie', video }] };
+  const messages = [bash, python, mention];
+  const native = { ...sdk, convertToLlm([m]: Host[]) {
+    if (m === mention) return [
+      { role: 'developer', content: [{ type: 'text', text: 'memo' }] },
+      { role: 'user', content: [{ type: 'text', text: 'movie' }, video] },
+    ];
+    return [{ role: 'user', content: [{ type: 'text', text: `${m.command ?? m.code} exit ${m.exitCode}` }] }];
+  } };
+  const { records, originals } = canonical(native, context(messages), {});
+  assert.deepEqual(records.map(m => m.content), [
+    [{ type: 'text', text: 'false exit 1' }], [{ type: 'text', text: 'print(42) exit 2' }],
+    [{ type: 'text', text: 'memo' }, { type: 'text', text: 'movie' }, { type: 'video', mimeType: 'video/mp4' }],
+  ]);
+  assert.deepEqual(projection(originals, [raw(...records)], unexpectedSource)(messages), messages);
+});
