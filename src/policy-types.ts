@@ -19,6 +19,7 @@ export type EngineOptions = PolicyOptions & {
   unified: {
     priceRates?: PriceRates;
     pricingCliffTokens?: number;
+    tierSchedule?: import('./tier-pricing.ts').TierSchedule;
     cacheWriteMultiplier?: number;
     showTargetK?: boolean;
   };

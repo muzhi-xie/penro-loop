@@ -1,4 +1,5 @@
 import { PenroLoop, type ContextOptions } from '../src/spi.ts';
+import { piPricing } from './pi-pricing.ts';
 import { SessionCache } from './pi-cache.ts';
 
 function counters(cache: SessionCache) {
@@ -23,10 +24,36 @@ export class PiSession extends PenroLoop {
   private readonly cache: SessionCache;
   private readonly base: ReturnType<typeof counters>;
 
-  constructor(options: ContextOptions) {
-    super(options);
+  private readonly pricingOptions: Pick<ContextOptions, 'priceRates'> & { useModelCostTiers?: boolean };
+  private card: ContextOptions['cost'];
+  private modelId?: string;
+
+  constructor(options: ContextOptions & { useModelCostTiers?: boolean }) {
+    super({ ...options, cost: piPricing(options, options.cost) });
+    this.pricingOptions = { priceRates: options.priceRates, useModelCostTiers: options.useModelCostTiers };
+    this.card = options.cost;
+    this.modelId = options.model;
     this.cache = new SessionCache(options.directory, options.session, 'counters');
     this.base = counters(this.cache);
+  }
+
+  // Keep the provider card in Pi, not in disabled core pricing state. A preset
+  // switch can happen between host hooks, including after a direct model change.
+  override setPreset(preset: Parameters<PenroLoop['setPreset']>[0]) {
+    const previous = this.preset;
+    super.setPreset(preset);
+    if (this.card && previous !== this.preset)
+      super.updateModel({ cost: piPricing(this.pricingOptions, this.card, this.preset) });
+  }
+
+  override updateModel(change: Parameters<PenroLoop['updateModel']>[0]) {
+    const model = 'model' in change ? change.model : this.modelId;
+    const card = 'cost' in change ? change.cost : model === this.modelId ? this.card : undefined;
+    super.updateModel('cost' in change
+      ? { ...change, cost: piPricing(this.pricingOptions, card, this.preset) }
+      : change);
+    this.card = card;
+    this.modelId = model;
   }
 
   private totals(live: ReturnType<PenroLoop['status']>) {

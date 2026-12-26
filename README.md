@@ -53,6 +53,23 @@ Footer changes apply immediately and persist in `penro-loop.json` in the Pi agen
 Penro and active notices stay visible. The detailed panel is independent. **Restore footer defaults**
 returns to the original layout. The menu uses Starline when available or Pi's native selector.
 
+### Pi request pricing
+
+On `experimental`, Penro reads Pi's `model.cost.tiers` (including `models.json` overrides).
+The last measured request input, including cache reads and writes, estimates the next request's tier.
+The highest strictly exceeded `inputTokensAbove` applies to the whole request. A fresh session starts
+at base rates. The controller weighs both a return to cheaper input and a delay before the next
+increase. It counts each price only for the interval it covers, including temporary discounts
+and surcharges. Equal cache-read prices (including zero) do not create a cliff. Changing the
+model ID or repricing an affected boundary resets its reminder cooldown; switching providers
+at identical prices does not. This does not change Pi billing.
+
+Custom Pi entry points can pass `useModelCostTiers: true` to `createPiExtension` on `latest`, or
+`false` to opt out. Explicit `priceRates` bypass tier selection. Explicit `pricingCliffTokens` and
+`cacheWriteMultiplier` take precedence. A manual cliff uses the nearest tier's cache-read price
+jump (lower threshold on ties) without changing the rates selected for the request. The frozen
+`paper-v1` preset ignores tiers.
+
 ## Use with DeepSeek Harness (`dsh`)
 
 Penro Loop ships a native [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`@deepseek-ai/dsh >=0.3.0-rc.4`) Cordis bundle (`cordis.patch.yml` + `penro-loop` + `penro-loop/client`) with zero host runtime dependencies:

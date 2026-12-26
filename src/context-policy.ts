@@ -11,6 +11,7 @@ import { POLICY_PRIORS, SessionEstimators } from './policy-estimators.ts';
 export { POLICY_PRIORS, SessionEstimators } from './policy-estimators.ts';
 
 import { policySettings, type PolicyOptions, type RentCost } from './presets.ts';
+import { forwardSavings, recoverySavings, tierPricing, type Recovery, type PriceBoundary, type TierSchedule } from './tier-pricing.ts';
 import type { PriceRates } from './policy-types.ts';
 export type { PriceRates } from './policy-types.ts';
 
@@ -25,6 +26,11 @@ export type PolicyConfig = PolicyOptions & {
   usableWindow: number;
   cliff?: number;
   cliffMultiplier?: number;
+  model?: string;
+  boundaries?: readonly PriceBoundary[];
+  recovery?: Recovery;
+  schedule?: TierSchedule;
+  accountingRates?: PriceRates;
   rates: PriceRates;
   cacheWriteMultiplier?: number;
   readHardCapTokens?: number;
@@ -54,6 +60,7 @@ export type ContextInventory = {
 
 export type PolicyDecision = {
   shouldNotify: boolean;
+  pricingBoundary?: number;
   mode: 'none' | 'done' | 'active' | 'fold' | 'cliff' | 'urgent';
   urgent: boolean;
   piggybackFold: boolean;
@@ -248,7 +255,9 @@ export class PolicyController {
   private rentMixed = 0;
   private justCompacted = false;
   private lastUrgentHeadroom?: number;
-  private lastCliffHeadroom?: number;
+  private readonly lastCliffHeadroom = new Map<number, {
+    headroom: number; net: number;
+  }>();
   private activeSplitUnlocked = false;
   private foldAuthorized = false;
   private foldOnlyLatch = false;
@@ -267,14 +276,48 @@ export class PolicyController {
   updateConfig(cfg: PolicyConfig): void {
     const settings = policySettings({ ...cfg, preset: cfg.preset ?? this.settings.preset });
     if (settings.preset !== this.settings.preset) throw Error('Create a new controller to switch presets');
-    this.settings = settings;
     if (cfg.usableWindow !== this.cfg.usableWindow) this.lastUrgentHeadroom = undefined;
-    if (cfg.cliff !== this.cfg.cliff) this.lastCliffHeadroom = undefined;
+    if (cfg.cliff !== this.cfg.cliff) this.lastCliffHeadroom.clear();
+    if (this.lastCliffHeadroom.size) this.refreshCliffCooldown(cfg, settings.lambda);
+    this.settings = settings;
     this.cfg = cfg;
   }
 
+  private refreshCliffCooldown(cfg: PolicyConfig, lambda: number) {
+    const prior = this.cfg;
+    const { preset } = this.settings;
+    if (preset === 'paper-v1' || (preset === 'latest' && !prior.boundaries && !cfg.boundaries)) return;
+    if (cfg.model !== prior.model || lambda !== this.settings.lambda ||
+        !!cfg.schedule !== !!prior.schedule || !!cfg.boundaries !== !!prior.boundaries) {
+      this.lastCliffHeadroom.clear();
+      return;
+    }
+    if (cfg.schedule && cfg.schedule.cost === prior.schedule?.cost &&
+        cfg.schedule.threshold === prior.schedule.threshold &&
+        cfg.schedule.writeMultiplier === prior.schedule.writeMultiplier) return;
+    for (const [threshold, last] of this.lastCliffHeadroom) {
+      // Compare both schedules at the original decision point: growth across a
+      // boundary changes the active rates but is not a change in the price card.
+      const input = threshold - last.headroom;
+      const economics = (config: PolicyConfig) => {
+        const at = config.schedule && tierPricing(config.schedule, preset, input);
+        const prices = at ?? config;
+        const gain = prices.boundaries ? prices.boundaries.find(b => b.threshold === threshold)?.gain
+          : (config.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT) - 1;
+        const recovery = prices.recovery;
+        return [...prices.rates, prices.cacheWriteMultiplier ?? 1, gain,
+          recovery && recoverySavings(recovery, input, last.net),
+          recovery && last.headroom >= 0 && forwardSavings(recovery, threshold, last.net)];
+      };
+      const earlier = economics(prior);
+      if (economics(cfg).some((value, i) => value !== earlier[i])) this.lastCliffHeadroom.delete(threshold);
+    }
+  }
+
   updateRates(rates: PriceRates): void {
-    this.cfg = { ...this.cfg, rates };
+    const cfg = { ...this.cfg, rates };
+    if (this.lastCliffHeadroom.size) this.refreshCliffCooldown(cfg, this.settings.lambda);
+    this.cfg = cfg;
   }
 
   getCompactOut(): number {
@@ -299,7 +342,7 @@ export class PolicyController {
     this.rentActive = 0;
     this.activeSplitUnlocked = false;
     this.emergencyTailStartId = undefined;
-    this.lastCliffHeadroom = undefined;
+    this.lastCliffHeadroom.clear();
   }
 
   onReuseObserved(distanceSteps: number, isArchiveMiss = false) {
@@ -332,7 +375,7 @@ export class PolicyController {
       }
     }
     this.lastUrgentHeadroom = undefined;
-    this.lastCliffHeadroom = undefined;
+    this.lastCliffHeadroom.clear();
   }
 
   decide(nodes: readonly PolicyNode[], latestTokens: number): PolicyDecision {
@@ -348,7 +391,10 @@ export class PolicyController {
     const brakingMargin = this.est.getBrakingMargin(this.cfg.usableWindow, readHardCap);
 
     // --- 1. Emergent Protection via Global Prefix Optimum k* = argmax(tau*D(k) - E_rework(k)) ---
-    const [rInRate, rCachedRate, rOutRate] = this.cfg.rates;
+    const boundaries = this.settings.preset === 'paper-v1' ? undefined : this.cfg.boundaries;
+    const adaptiveCliff = this.settings.preset === 'experimental' || !!boundaries;
+    const rates = (boundaries && this.cfg.accountingRates) ?? this.cfg.rates;
+    const [rInRate, rCachedRate, rOutRate] = rates;
     const rCEff = Math.max(1e-9, rCachedRate);
     const kInReload = (rInRate * cw) / rCEff;
     const kRewriteRate = Math.max(0, kInReload - 1);
@@ -368,7 +414,7 @@ export class PolicyController {
       cumD += node.tokens;
       cumQ += q;
       cumReload += q * reloadTok;
-      const kRtBase = computeReworkCost(this.cfg.rates, cw, Math.max(0, latestTokens - cumD), 0);
+      const kRtBase = computeReworkCost(rates, cw, Math.max(0, latestTokens - cumD), 0);
       const eRework = Math.min(1, cumQ) * kRtBase + (kInReload + tau) * cumReload;
       const netCumD = cumD * (1 - this.est.getSummaryRatio());
       const val = tau * netCumD - eRework;
@@ -421,16 +467,16 @@ export class PolicyController {
     const compactOut = this.est.getCompactOut();
     const suffixDone = POLICY_PRIORS.SUFFIX_TEXT_TOKENS + inv.postDoneNonWorkTokens + inv.activeTotalTokens;
     const suffixActive = POLICY_PRIORS.SUFFIX_TEXT_TOKENS + protectedTokens;
-    const cFixDone = computeFixedCompactionCost(this.cfg.rates, cw, latestTokens, compactOut, suffixDone);
+    const cFixDone = computeFixedCompactionCost(rates, cw, latestTokens, compactOut, suffixDone);
     const cFixActiveAll = computeFixedCompactionCost(
-      this.cfg.rates,
+      rates,
       cw,
       latestTokens,
       compactOut,
       suffixActive,
     );
     const cFixFold = lambda * computeFixedCompactionCost(
-      this.cfg.rates,
+      rates,
       cw,
       latestTokens,
       foldOut,
@@ -448,7 +494,7 @@ export class PolicyController {
         ? Math.round(
             doneMissRate *
               computeReworkCost(
-                this.cfg.rates,
+                rates,
                 cw,
                 Math.max(0, latestTokens - inv.completedTokens),
                 POLICY_PRIORS.DEFAULT_RELOAD_SLICE_TOKENS,
@@ -498,17 +544,7 @@ export class PolicyController {
           this.lastUrgentHeadroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90)) ||
         hardHeadroom <= gMax + POLICY_PRIORS.USER_TURN_PADDING);
 
-    const cliff = this.cfg.cliff;
-    const cliffMult = this.cfg.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT;
-    const cliffHeadroom = cliff !== undefined ? cliff - latestTokens : Infinity;
-    const cliffEligible =
-      cliff !== undefined &&
-      cliff < this.cfg.usableWindow &&
-      cliffMult > 1 &&
-      cliffHeadroom <= brakingMargin &&
-      (this.lastCliffHeadroom === undefined ||
-        cliffHeadroom <=
-          this.lastCliffHeadroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90)));
+    let pricingBoundary: number | undefined;
 
     let mode: PolicyDecision['mode'] = 'none';
     let selected: PolicyNode[] = [];
@@ -613,19 +649,49 @@ export class PolicyController {
       if (mode !== 'none') this.lastUrgentHeadroom = hardHeadroom;
     }
 
-    if (mode === 'none' && cliffEligible && cliff !== undefined) {
-      const cliffDeltaPerTurn = latestTokens * (cliffMult - 1);
+    if (mode === 'none' && (boundaries?.length || this.cfg.cliff !== undefined)) {
+      const candidates = boundaries ?? [{
+        threshold: this.cfg.cliff!, gain: (this.cfg.cliffMultiplier ?? POLICY_PRIORS.DEFAULT_CLIFF_MULT) - 1,
+      }];
       const tryCliff = (net: number, cost: number) => {
         if (net <= 0) return false;
-        const subCliffSaved = Math.max(0, Math.min(net, cliff - (latestTokens - net)));
-        return subCliffSaved > 0 && (subCliffSaved / Math.max(1, gMean)) * cliffDeltaPerTurn >= cost;
+        const recovery = boundaries && this.cfg.recovery;
+        let discount = recovery ? recoverySavings(recovery, latestTokens, net) : 0;
+        for (const { threshold, gain } of candidates) {
+          const headroom = threshold - latestTokens;
+          if (threshold >= this.cfg.usableWindow || gain <= 0 || headroom > brakingMargin) continue;
+          const last = this.lastCliffHeadroom.get(threshold);
+          if (last && headroom > last.headroom - Math.max(POLICY_PRIORS.USER_TURN_PADDING, Math.round(gP90))) {
+            // An upcoming boundary cannot claim a cooled recovery a second time.
+            if (headroom < 0) discount = Math.min(0, discount);
+            continue;
+          }
+          // Ahead of an increase we also avoid paying the new price for net
+          // tokens of growth. Behind it only the actual recovery area counts.
+          const saved = Math.max(0, Math.min(net, threshold - (latestTokens - net)));
+          const benefit = recovery
+            ? ((discount + (headroom >= 0 ? forwardSavings(recovery, threshold, net) : 0)) / Math.max(1, gMean)) * latestTokens
+            : (saved / Math.max(1, gMean)) * (latestTokens * gain);
+          if (saved > 0 && benefit >= cost) {
+            this.lastCliffHeadroom.set(threshold, { headroom, net });
+            if (boundaries) pricingBoundary = threshold;
+            return true;
+          }
+        }
+        return false;
       };
+      // Adding older work to a completed prefix still leaves users, receipts
+      // and summaries in the rewritten suffix. Without older work do not retry.
+      const combinedCost = adaptiveCliff && inv.completedTokens > 0 && activeOlderTokens > 0
+        ? lambda * (computeFixedCompactionCost(rates, cw, latestTokens, compactOut,
+            suffixActive + inv.postDoneNonWorkTokens) + Math.round(expectedReworkActive))
+        : activeTotalCost;
       if (tryCliff(netDone, lambda * cFixDone)) {
         mode = 'cliff';
         selected = inv.completedNodes;
         protectedTailStartId = activeOlderNodes[0]?.id ?? protectedNodes[0]?.id;
         this.rentDone = 0;
-      } else if (tryCliff(netDoneAndOlder, activeTotalCost)) {
+      } else if ((!adaptiveCliff || activeOlderTokens > 0) && tryCliff(netDoneAndOlder, combinedCost)) {
         mode = 'cliff';
         this.activeSplitUnlocked = true;
         selected = [...inv.completedNodes, ...activeOlderNodes];
@@ -638,7 +704,6 @@ export class PolicyController {
         this.foldAuthorized = true;
         this.rentSummary = this.rentMixed = 0;
       }
-      if (mode !== 'none') this.lastCliffHeadroom = cliffHeadroom;
     }
 
     if (mode === 'none') {
@@ -719,6 +784,7 @@ export class PolicyController {
 
     const decision: PolicyDecision = {
       shouldNotify,
+      ...(pricingBoundary !== undefined ? { pricingBoundary } : {}),
       mode: shouldNotify ? mode : 'none',
       urgent: shouldNotify && hardUrgent,
       piggybackFold: shouldNotify && piggybackFold,

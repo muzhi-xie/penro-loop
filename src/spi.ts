@@ -10,6 +10,7 @@ import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
+import { TieredCost } from './tier-pricing.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
@@ -51,6 +52,9 @@ function modelSettings(options: HostOptions) {
   if (!Number.isSafeInteger(window) || window <= 0) throw Error('Invalid usable window');
   const rates = resolvePriceRates(options.model, options.priceRates, options.cost);
   const pricingCliffTokens = options.pricingCliffTokens ?? resolvePricingCliff(options.model);
+  const tierSchedule = options.cost instanceof TieredCost && !options.priceRates
+    ? { cost: options.cost, threshold: options.pricingCliffTokens, writeMultiplier: options.cacheWriteMultiplier }
+    : undefined;
   const cacheWriteMultiplier =
     options.cacheWriteMultiplier ??
     (options.cost?.cacheWrite && options.cost.input > 0 ? options.cost.cacheWrite / options.cost.input : 1);
@@ -61,7 +65,7 @@ function modelSettings(options: HostOptions) {
       (!Number.isSafeInteger(pricingCliffTokens) || pricingCliffTokens <= 0))
   )
     throw Error('Invalid pricing configuration');
-  return { window, unified: { priceRates: rates, pricingCliffTokens, cacheWriteMultiplier } };
+  return { window, unified: { priceRates: rates, pricingCliffTokens, tierSchedule, cacheWriteMultiplier } };
 }
 
 export class PenroLoop {
@@ -103,6 +107,13 @@ export class PenroLoop {
   }
   /** Refresh host pricing and capacity without resetting the session's observations. */
   updateModel(change: Pick<HostOptions, 'model' | 'cost' | 'usableWindow'>) {
+    // Discard provider tiers on a direct switch. If the preset was just changed
+    // before Pi could refresh, preserve the same scalar card as an untiered host.
+    const cost = this.options.cost;
+    if (cost instanceof TieredCost && 'model' in change && change.model !== this.options.model && !('cost' in change)) {
+      const { input, cacheRead, cacheWrite, output } = cost;
+      change = { ...change, cost: cost.enabled(this.preset) ? undefined : { input, cacheRead, cacheWrite, output } };
+    }
     const next = { ...this.options, ...change };
     const settings = modelSettings(next);
     this.engine.updateModel(next.model, settings);
