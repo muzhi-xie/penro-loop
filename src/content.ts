@@ -11,6 +11,11 @@ export function textBlocks(content: unknown): string {
   return parts.join('\n');
 }
 
+/** Text alone can never prove a receipt; strict hosts use internal provenance instead. */
+export function looksLikeReceipt(content: unknown): boolean {
+  return /^\s*<penro_receipt>[^<>]+<\/penro_receipt>\s*$/.test(textBlocks(content));
+}
+
 export function firstToolCall(content: MessageContent): { name: string; arguments?: unknown } | undefined {
   if (!Array.isArray(content)) return undefined;
   const call = content.find(

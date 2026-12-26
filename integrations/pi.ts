@@ -12,7 +12,7 @@ import {
   type Message,
   type MessageContent,
 } from '../src/spi.ts';
-import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
+import { summaryMessage, receiptMessage, withContextInstructions, contextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
@@ -84,13 +84,18 @@ export function publicMessage(message: AgentMessage, id: string): Message {
   };
 }
 
-export function deferStaleThreshold(event: Host, receipts: Readonly<Record<string, string>>) {
+export function deferStaleThreshold(
+  event: Host,
+  receipts: Readonly<Record<string, string>> | ReadonlySet<string>,
+) {
   if (event.reason !== 'threshold') return false;
+  const has = (id: string) =>
+    receipts instanceof Set ? receipts.has(id) : Object.hasOwn(receipts, id);
   for (const entry of [...(event.branchEntries ?? [])].reverse()) {
     if (entry.type === 'compaction') return false;
     const m = entry.message;
     if (m?.role !== 'assistant' || !m.usage || ['error', 'aborted'].includes(m.stopReason)) continue;
-    return blocks(m).some((b) => b.type === 'toolCall' && Object.hasOwn(receipts, b.id));
+    return blocks(m).some((b) => b.type === 'toolCall' && has(b.id));
   }
   return false;
 }
@@ -119,29 +124,273 @@ export function phantomLengthThreshold(
     .join('');
   return thinking.length < 1000 && text.length < 64 && hasRoom(messages, window, estimate);
 }
-function projection(ctx: Host): AgentMessage[] | undefined {
-  const sm = ctx.sessionManager;
-  return (
-    sm?.buildSessionProjection?.()?.messages ??
-    sm?.buildSessionContext?.()?.messages ??
-    sm?.getBranch?.()?.flatMap((e: Host) => (e.type === 'message' ? [e.message] : []))
-  );
+interface SnapshotEntry {
+  sourceEntry: Host;
+  messages: AgentMessage[];
 }
-// Match cloned context messages by content and occurrence, then use persisted
-// entry IDs so equal messages stay distinct after host compaction or branching.
-function identities(ctx: Host) {
-  const ids = new Map<string, string[]>();
-  for (const entry of ctx.sessionManager?.buildSessionProjection?.()?.entries ?? []) {
-    if (!entry.sourceEntry?.id) continue;
-    entry.messages?.forEach((m: AgentMessage, i: number) => {
-      const key = messageKey(m),
-        values = ids.get(key) ?? [];
-      values.push(entry.sourceEntry.id + ':' + i);
-      ids.set(key, values);
-    });
+interface Snapshot {
+  messages: AgentMessage[];
+  entries?: SnapshotEntry[];
+  scope?: { branch: string[]; boundary?: string };
+  pathVerified?: boolean;
+}
+interface FallbackState {
+  nonce?: string;
+  current?: { ids: string[]; keys: string[]; open: string[] };
+}
+function entryMessages(entry: Host): AgentMessage[] {
+  if (entry.type === 'message') return entry.message ? [entry.message] : [];
+  if (entry.type === 'custom_message')
+    return [
+      {
+        role: 'custom',
+        customType: entry.customType,
+        content: entry.content ?? [],
+        display: entry.display,
+        details: entry.details,
+        timestamp: entry.timestamp ? new Date(entry.timestamp).getTime() : undefined,
+      },
+    ];
+  if (entry.type === 'branch_summary')
+    return entry.summary
+      ? [
+          {
+            role: 'branchSummary',
+            summary: entry.summary,
+            fromId: entry.fromId,
+            timestamp: entry.timestamp ? new Date(entry.timestamp).getTime() : undefined,
+          },
+        ]
+      : [];
+  if (entry.type === 'compaction') {
+    const summary = {
+      role: 'compactionSummary',
+      summary: entry.summary,
+      tokensBefore: entry.tokensBefore,
+      timestamp: entry.timestamp ? new Date(entry.timestamp).getTime() : undefined,
+    };
+    return entry.systemMessage ? [entry.systemMessage, summary] : [summary];
   }
+  return [];
+}
+function contextPath(path: Host[]): Host[] {
+  let compaction: Host | undefined;
+  for (const entry of path) if (entry?.type === 'compaction') compaction = entry;
+  if (!compaction) return path;
+  const index = path.findIndex((entry) => entry.id === compaction!.id);
+  if (index < 0) return path;
+  const out: Host[] = [compaction];
+  let found = false;
+  for (let i = 0; i < index; i++) {
+    const entry = path[i];
+    if (entry.id === compaction.firstKeptEntryId) found = true;
+    if (found && !(entry.type === 'message' && entry.message?.role === 'system')) out.push(entry);
+  }
+  for (let i = index + 1; i < path.length; i++) out.push(path[i]);
+  return out;
+}
+function projectEntries(path: Host[]): SnapshotEntry[] {
+  const context = contextPath(path);
+  const edits = new Map<string, Host>();
+  for (const entry of context)
+    if (entry.type === 'context_edit' && typeof entry.id === 'string') edits.set(entry.targetId, entry);
+  return context.map((sourceEntry, index) => {
+    let messages = sourceEntry.type === 'compaction' && index > 0 ? [] : entryMessages(sourceEntry);
+    const edit = edits.get(sourceEntry.id);
+    if (edit && messages.length) {
+      const replacement = edit.replacement;
+      if (replacement === null) messages = [];
+      else
+        messages = messages.map((message) => {
+          if (!['user', 'assistant', 'toolResult', 'custom'].includes(message.role)) return message;
+          const content =
+            (message.role === 'assistant' || message.role === 'toolResult') &&
+            typeof replacement.content === 'string'
+              ? [{ type: 'text', text: replacement.content }]
+              : replacement.content;
+          return { ...message, content };
+        });
+    }
+    return { sourceEntry, messages };
+  });
+}
+function snapshot(ctx: Host): Snapshot | undefined {
+  const sm = ctx.sessionManager;
+  const proj = sm?.buildSessionProjection?.();
+  const branch = sm?.getBranch?.();
+  const branchIds = Array.isArray(branch) && branch.length > 0 && branch.every((e: Host) => typeof e?.id === 'string');
+  const projEntries =
+    Array.isArray(proj?.entries) &&
+    proj.entries.length > 0 &&
+    proj.entries.every((e: Host) => typeof e?.sourceEntry?.id === 'string')
+      ? proj.entries.map((e: Host) => ({
+          sourceEntry: e.sourceEntry,
+          messages: Array.isArray(e.messages) ? e.messages : [],
+        }))
+      : undefined;
+  const builtContext = sm?.buildContextEntries?.();
+  let entries: SnapshotEntry[] | undefined = projEntries;
+  let messages: AgentMessage[] | undefined;
+  if (entries) messages = Array.isArray(proj?.messages) ? proj.messages : entries.flatMap((e) => e.messages);
+  else if (
+    Array.isArray(builtContext) &&
+    builtContext.length > 0 &&
+    builtContext.every((e: Host) => typeof e?.id === 'string')
+  ) {
+    entries = projectEntries(builtContext);
+    messages = entries.flatMap((e) => e.messages);
+  } else if (branchIds) {
+    entries = projectEntries(branch);
+    messages = entries.flatMap((e) => e.messages);
+  } else if (Array.isArray(proj?.messages)) {
+    messages = proj.messages;
+  } else {
+    const context = sm?.buildSessionContext?.();
+    if (Array.isArray(context?.messages)) messages = context.messages;
+    else if (Array.isArray(branch) && branch.every((e: Host) => e?.type === 'message' || !e?.type)) {
+      messages = branch.flatMap((e: Host) => (e.type === 'message' ? [e.message] : e.type ? [] : [e]));
+    } else if (Array.isArray(branch)) {
+      messages = projectEntries(branch).flatMap((e) => e.messages);
+    }
+  }
+  if (!Array.isArray(messages)) return undefined;
+  if (entries) {
+    const pathIds: string[] = [];
+    if (branchIds) {
+      for (const entry of branch) if (entry.type !== 'label') pathIds.push(entry.id);
+    } else {
+      for (const entry of entries) if (typeof entry.sourceEntry?.id === 'string') pathIds.push(entry.sourceEntry.id);
+    }
+    const ids = [...new Set(pathIds)];
+    const boundary = branchIds
+      ? ids.at(-1)
+      : entries[0]?.sourceEntry?.type === 'compaction'
+        ? entries[0].sourceEntry.id
+        : ids.at(-1);
+    return {
+      messages,
+      entries,
+      scope: ids.length ? { branch: ids, boundary } : undefined,
+      pathVerified: branchIds,
+    };
+  }
+  return { messages };
+}
+function resultText(message: Host): string {
+  if (typeof message?.content === 'string') return message.content;
+  return blocks(message)
+    .filter((block) => block?.type === 'text')
+    .map((block) => String(block.text ?? ''))
+    .join('\n');
+}
+function validateReceipts(core: PenroLoop, messages: AgentMessage[], toolName = 'penro_context'): Set<string> {
+  const valid = new Set<string>();
+  const receipts = core.receipts;
+  for (const callId of Object.keys(receipts)) {
+    const calls: { message: AgentMessage; call: Host }[] = [];
+    const results: Host[] = [];
+    for (const message of messages) {
+      if (message?.role === 'assistant') {
+        for (const block of blocks(message))
+          if (block?.type === 'toolCall' && block.id === callId) calls.push({ message, call: block });
+      }
+      if (message?.role === 'toolResult' && message.toolCallId === callId) results.push(message);
+    }
+    if (calls.length !== 1 || results.length !== 1) continue;
+    const { message: assistant, call } = calls[0];
+    if (call.name !== toolName) continue;
+    if (blocks(assistant).filter((block) => block?.type === 'toolCall').length !== 1) continue;
+    let args: Host | undefined;
+    try {
+      args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments;
+    } catch {
+      args = undefined;
+    }
+    if (!args || args.action !== 'replace') continue;
+    const commit = core.receiptCommit(callId);
+    if (!commit) continue;
+    if (!core.receiptActive(callId)) continue;
+    const result = results[0];
+    if (result.isError === true) continue;
+    const details =
+      result.details && typeof result.details === 'object' ? (result.details as Host) : undefined;
+    const resultName = result.toolName ?? details?.toolName;
+    if (resultName !== undefined && resultName !== toolName) continue;
+    if (details?.commit !== undefined && details.commit !== commit) continue;
+    if (details?.status !== undefined && details.status !== 'replaced') continue;
+    const stored = receipts[callId];
+    const text = resultText(result).trim();
+    if (text === '' || text !== stored.trim()) continue;
+    valid.add(callId);
+  }
+  return valid;
+}
+function openToolCalls(messages: AgentMessage[]): Set<string> {
+  const open = new Set<string>();
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      for (const block of blocks(message))
+        if (block?.type === 'toolCall' && block.id) open.add(String(block.id));
+    } else if (message.role === 'toolResult' && message.toolCallId) {
+      open.delete(String(message.toolCallId));
+    }
+  }
+  return open;
+}
+function fallbackIds(body: AgentMessage[], state: FallbackState): string[] {
+  const keys = body.map(messageKey);
+  const previous = state.current;
+  const nonce = (state.nonce ??= randomUUID().slice(0, 12));
+  const snapshotHash = createHash('sha256').update(JSON.stringify(keys)).digest('hex').slice(0, 16);
+  const fresh = (index: number) => `fb:${nonce}:${snapshotHash}:${index}`;
+  if (
+    previous &&
+    previous.keys.length === keys.length &&
+    previous.keys.every((key, index) => key === keys[index])
+  )
+    return previous.ids;
+  let ids: string[] | undefined;
+  if (previous && previous.keys.length > 0 && previous.keys.length < keys.length) {
+    let isPrefix = true;
+    for (let i = 0; i < previous.keys.length; i++) {
+      if (previous.keys[i] !== keys[i]) {
+        isPrefix = false;
+        break;
+      }
+    }
+    if (isPrefix) {
+      const open = new Set(previous.open);
+      let inTurnAppend = true;
+      for (let i = previous.keys.length; i < body.length; i++) {
+        const message = body[i];
+        if (message.role === 'toolResult') {
+          const id = String(message.toolCallId ?? '');
+          if (!id || !open.has(id)) {
+            inTurnAppend = false;
+            break;
+          }
+          open.delete(id);
+        } else if (message.role === 'assistant') {
+          if (open.size) {
+            inTurnAppend = false;
+            break;
+          }
+          for (const block of blocks(message))
+            if (block?.type === 'toolCall' && block.id) open.add(String(block.id));
+        } else {
+          inTurnAppend = false;
+          break;
+        }
+      }
+      if (inTurnAppend)
+        ids = keys.map((_, index) => (index < previous.ids.length ? previous.ids[index] : fresh(index)));
+    }
+  }
+  if (!ids) ids = keys.map((_, index) => fresh(index));
+  state.current = { ids, keys, open: [...openToolCalls(body)] };
   return ids;
 }
+
 function previousSession(path: string) {
   const fd = openSync(path, 'r');
   try {
@@ -152,44 +401,246 @@ function previousSession(path: string) {
     closeSync(fd);
   }
 }
-function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
-  const ids = identities(ctx);
+function prepareHostRecords(
+  snap: Snapshot,
+  core: PenroLoop,
+  options: { messages?: AgentMessage[]; fallback?: FallbackState } = {},
+) {
+  core.setHostContext({ strict: true, scope: snap.scope });
+  const override = Array.isArray(options.messages) ? options.messages : undefined;
   const prefix: AgentMessage[] = [],
     originals = new Map<string, AgentMessage>(),
-    counts = new Map<string, number>();
-  const receipts = core.receipts;
-  const records: Message[] = [];
-  for (const original of messages) {
-    if (original.role === 'system' && !records.length) {
-      prefix.push(original);
+    records: Message[] = [];
+  let receipts = new Set<string>();
+  let includePrefix = true;
+  if (snap.entries) {
+    const sourceMessages = override ?? snap.messages;
+    let same = !override || override === snap.messages;
+    let prefixBodyCount: number | undefined;
+    if (override && !same) {
+      let expected = snap.messages;
+      if (expected[0]?.role === 'system' && override[0]?.role !== 'system') {
+        const firstNonSystem = expected.findIndex((message) => message.role !== 'system');
+        expected = firstNonSystem < 0 ? [] : expected.slice(firstNonSystem);
+      }
+      same =
+        override.length === expected.length &&
+        override.every((message, index) => messageKey(message) === messageKey(expected[index]));
+      if (
+        !same &&
+        override[0]?.role !== 'system' &&
+        override.length < expected.length &&
+        override.every((message, index) => messageKey(message) === messageKey(expected[index]))
+      )
+        prefixBodyCount = override.length;
+    }
+    const buildSlots = (maxBody?: number) => {
+      const retained = new Set<string>();
+      for (const entry of snap.entries!)
+        entry.messages.forEach((_, index) => retained.add(entry.sourceEntry.id + ':' + index));
+      let seen = false;
+      let bodyCount = 0;
+      const slots: { id: string; original: AgentMessage }[] = [];
+      for (const entry of snap.entries!) {
+        const idBase = entry.sourceEntry.id;
+        for (let index = 0; index < entry.messages.length; index++) {
+          const original = entry.messages[index];
+          const id = idBase + ':' + index;
+          if (original.role === 'system') {
+            if (!seen) prefix.push(original);
+            continue;
+          }
+          seen = true;
+          if (maxBody !== undefined && bodyCount >= maxBody) continue;
+          bodyCount++;
+          slots.push({ id, original });
+          if (original.role === 'compactionSummary') {
+            const replacement = core.resolveHostReplacement(id, {
+              summary: original.summary,
+              retainedIds: retained,
+            });
+            originals.set(id, original);
+            const record = publicMessage(original, id);
+            if (replacement) record.replacement = replacement;
+            records.push(record);
+            continue;
+          }
+          let message = original;
+          let isReceipt = false;
+          if (original.role === 'toolResult' && receipts.has(original.toolCallId)) {
+            message = {
+              role: 'user',
+              content: receiptMessage(core.receipts[original.toolCallId]),
+              timestamp: original.timestamp,
+            };
+            isReceipt = true;
+          }
+          originals.set(id, message);
+          const record = publicMessage(message, id);
+          if (isReceipt) record.receipt = true;
+          records.push(record);
+        }
+      }
+      return slots;
+    };
+    if (same || prefixBodyCount !== undefined) {
+      receipts = validateReceipts(core, sourceMessages);
+      buildSlots(prefixBodyCount);
+      includePrefix = !override || override[0]?.role === 'system';
+      return { prefix, originals, records, receipts, includePrefix };
+    }
+    receipts = validateReceipts(core, override!);
+    const slots = buildSlots();
+    const ov = override!.filter((message) => message.role !== 'system');
+    const matched: (string | undefined)[] = new Array(ov.length).fill(undefined);
+    const n = ov.length,
+      m = slots.length;
+    const keyOf = (message: AgentMessage) =>
+      message.role === 'compactionSummary'
+        ? 'cs:' + String(message.summary ?? '')
+        : messageKey(message);
+    if (n && m) {
+      if (n * m <= 4_000_000) {
+        const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+        for (let i = n - 1; i >= 0; i--) {
+          for (let j = m - 1; j >= 0; j--) {
+            dp[i][j] =
+              keyOf(ov[i]) === keyOf(slots[j].original)
+                ? dp[i + 1][j + 1] + 1
+                : Math.max(dp[i + 1][j], dp[i][j + 1]);
+          }
+        }
+        let i = 0,
+          j = 0;
+        while (i < n && j < m) {
+          if (keyOf(ov[i]) === keyOf(slots[j].original)) {
+            matched[i] = slots[j].id;
+            i++;
+            j++;
+          } else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
+          else j++;
+        }
+      } else {
+        let j = 0;
+        for (let i = 0; i < n && j < m; i++) {
+          while (j < m && keyOf(ov[i]) !== keyOf(slots[j].original)) j++;
+          if (j < m) {
+            matched[i] = slots[j].id;
+            j++;
+          }
+        }
+      }
+    }
+    includePrefix = override![0]?.role === 'system';
+    return {
+      prefix,
+      originals,
+      records,
+      receipts,
+      includePrefix,
+      overrideView: { messages: ov, matched },
+    };
+  }
+  const source = override ?? snap.messages;
+  let start = 0;
+  while (start < source.length && source[start]?.role === 'system') prefix.push(source[start++]);
+  const body = source.slice(start).filter((message) => message.role !== 'system');
+  receipts = validateReceipts(core, source);
+  const ids = fallbackIds(body, options.fallback ?? {});
+  const retained = new Set(ids);
+  for (let index = 0; index < body.length; index++) {
+    const original = body[index];
+    const id = ids[index];
+    if (original.role === 'compactionSummary') {
+      const replacement = core.resolveHostReplacement(id, {
+        summary: original.summary,
+        retainedIds: retained,
+      });
+      originals.set(id, original);
+      const record = publicMessage(original, id);
+      if (replacement) record.replacement = replacement;
+      records.push(record);
       continue;
     }
-    const key = messageKey(original),
-      count = counts.get(key) ?? 0;
-    counts.set(key, count + 1);
-    const id = ids.get(key)?.shift() ?? key + ':' + count;
-    const message =
-      original.role === 'toolResult' && !original.isError && Object.hasOwn(receipts, original.toolCallId)
-        ? {
-            role: 'user',
-            content: receiptMessage(receipts[original.toolCallId]),
-            timestamp: original.timestamp,
-          }
-        : original;
+    let message = original;
+    let isReceipt = false;
+    if (original.role === 'toolResult' && receipts.has(original.toolCallId)) {
+      message = {
+        role: 'user',
+        content: receiptMessage(core.receipts[original.toolCallId]),
+        timestamp: original.timestamp,
+      };
+      isReceipt = true;
+    }
     originals.set(id, message);
     const record = publicMessage(message, id);
-    if (original.role === 'compactionSummary') record.replacement = core.replacementFor(id);
+    if (isReceipt) record.receipt = true;
     records.push(record);
   }
-  const nodes = core.sync(records);
-  return [
-    ...prefix,
-    ...renderMessages(nodes, originals, (node) => ({
+  includePrefix = !override || override[0]?.role === 'system';
+  return { prefix, originals, records, receipts, includePrefix };
+}
+function exchangeDetailed(
+  snap: Snapshot,
+  core: PenroLoop,
+  options: { messages?: AgentMessage[]; fallback?: FallbackState } = {},
+) {
+  const built = prepareHostRecords(snap, core, options);
+  const nodes = core.syncFromHost(built.records, { strict: true, scope: snap.scope }, built.receipts);
+  let rendered: AgentMessage[];
+  if ('overrideView' in built && built.overrideView) {
+    const summaryByMessage = new Map<string, (typeof nodes)[number]>();
+    const visibleRaw = new Set<string>();
+    for (const node of nodes) {
+      if (node.text !== undefined) {
+        for (const source of core.sources(node.id)) summaryByMessage.set(source.id, node);
+      } else {
+        for (const message of node.messages ?? []) visibleRaw.add(message.id);
+      }
+    }
+    const emitted = new Set<string>();
+    rendered = [];
+    built.overrideView.messages.forEach((message, index) => {
+      const slotId = built.overrideView.matched[index];
+      if (slotId === undefined) {
+        rendered.push(message);
+        return;
+      }
+      const summaryNode = summaryByMessage.get(slotId);
+      if (summaryNode) {
+        if (!emitted.has(summaryNode.id)) {
+          emitted.add(summaryNode.id);
+          rendered.push({ role: 'user', content: summaryMessage(summaryNode), timestamp: 0 });
+        }
+        return;
+      }
+      if (visibleRaw.has(slotId)) {
+        const original = built.originals.get(slotId);
+        if (original) rendered.push(original);
+      }
+    });
+  } else {
+    rendered = renderMessages(nodes, built.originals, (node) => ({
       role: 'user',
       content: summaryMessage(node),
       timestamp: 0,
-    })),
-  ];
+    }));
+  }
+  return {
+    messages: built.includePrefix ? [...built.prefix, ...rendered] : rendered,
+    receipts: built.receipts,
+  };
+}
+function exchange(
+  snap: Snapshot,
+  core: PenroLoop,
+  _ctx: Host,
+  options: { messages?: AgentMessage[]; fallback?: FallbackState } = {},
+) {
+  return exchangeDetailed(snap, core, options).messages;
+}
+function notifyDegraded(ctx: Host, core: PenroLoop) {
+  for (const warning of core.drainWarnings()) ctx.ui?.notify?.(warning, 'warning');
 }
 function observe(core: PenroLoop, m: Host) {
   if (m?.role !== 'assistant' || !m.usage || ['error', 'aborted'].includes(m.stopReason)) return;
@@ -289,7 +740,20 @@ export function createPiExtension(options: PiOptions = {}) {
     const file = join(agentDir, 'penro-loop.json');
     let prefs = defaults;
     try { prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
-    let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
+    let pendingCompaction:
+      | {
+          core: PenroLoop;
+          session: string;
+          preBranch: string[];
+          pathVerified: boolean;
+          kept: string;
+          prefixIds: string[];
+          retainedIds: string[];
+          retainedEntries: { id: string; keys: string[] }[];
+        }
+      | undefined;
+    const fallbackState: FallbackState = { nonce: randomUUID().slice(0, 12) };
+    const seenCompactions = new Set<string>();
     let active: PenroLoop | undefined,
       identity = '',
       newTurn = false,
@@ -364,16 +828,26 @@ export function createPiExtension(options: PiOptions = {}) {
           start.previousSessionFile &&
           !existsSync(join(directory, 'history.jsonl'))
         ) {
-          const entries = ctx.sessionManager?.buildSessionProjection?.()?.entries ?? [];
-          const last = entries.findLast((e: Host) => e.sourceEntry?.id && e.messages?.length);
-          const parent = last && previousSession(start.previousSessionFile);
-          if (parent && existsSync(join(dirFor(parent), 'history.jsonl'))) {
-            const source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
-            source.fork({
+          const parent = previousSession(start.previousSessionFile);
+          const snap = snapshot(ctx);
+          if (parent && snap && existsSync(join(dirFor(parent), 'history.jsonl'))) {
+            const source = new PenroLoop({
+              ...settings,
+              preset: options.preset,
+              tokenEstimator: options.tokenEstimator,
+              session: parent,
+              directory: dirFor(parent),
+              workspace,
+              workspaceLink: false,
+            });
+            source.setHostContext({ strict: true, scope: snap.scope });
+            const built = prepareHostRecords(snap, source);
+            source.forkFromHost({
               session,
               directory,
-              workspace,
-              point: { through: last.sourceEntry.id + ':' + (last.messages.length - 1) },
+              messages: built.records,
+              host: { strict: true, scope: snap.scope },
+              consumed: built.receipts,
             });
           }
         }
@@ -383,6 +857,8 @@ export function createPiExtension(options: PiOptions = {}) {
         action = '';
         lastAssistant = undefined;
         newTurn = false;
+        pendingCompaction = undefined;
+        fallbackState.current = undefined;
         options.onCore?.(active);
       } else active.updateModel(settings);
       return active;
@@ -391,7 +867,7 @@ export function createPiExtension(options: PiOptions = {}) {
       try {
         pi.on(name, fn);
       } catch (error) {
-        if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown'].includes(name)) throw error;
+        if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown', 'session_tree', 'session_compact_failed'].includes(name)) throw error;
       }
     }
     let unregister: (() => void) | undefined;
@@ -401,6 +877,11 @@ export function createPiExtension(options: PiOptions = {}) {
     };
     on('session_start', (event, ctx) => {
       const core = coreFor(ctx, event);
+      const snap = snapshot(ctx);
+      if (snap) {
+        exchange(snap, core, ctx, { fallback: fallbackState });
+        notifyDegraded(ctx, core);
+      }
       refresh(ctx, core);
       disposeStarline();
       try {
@@ -431,23 +912,45 @@ export function createPiExtension(options: PiOptions = {}) {
     on('before_agent_start', (event, ctx) => {
       const core = coreFor(ctx);
       newTurn = true;
+      const instructions =
+        contextInstructions(core.archive) + (core.fidelityContract ? '\n' + core.fidelityContract : '');
+      const options = event.systemPromptOptions;
+      if (options && typeof options === 'object' && options.sections && typeof options.sections === 'object') {
+        options.sections['penro-loop'] = instructions;
+        return;
+      }
       return {
-        systemPrompt: withContextInstructions(
-          event.systemPrompt,
-          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
-            (core.fidelityContract ? '\n' + core.fidelityContract : ''),
-        ),
+        systemPrompt: withContextInstructions(event.systemPrompt, instructions),
       };
     });
     on('context', (event, ctx) => {
       const core = coreFor(ctx);
-      const messages = exchange(event.messages, core, ctx);
+      const snap = snapshot(ctx) ?? { messages: [] };
+      const messages = exchange(snap, core, ctx, {
+        messages: Array.isArray(event.messages) ? event.messages : undefined,
+        fallback: fallbackState,
+      });
+      notifyDegraded(ctx, core);
       const transient = core.buildTransientNotice(newTurn);
       newTurn = false;
       noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
       if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
       refresh(ctx, core);
       return { messages };
+    });
+    on('session_tree', (_, ctx) => {
+      pendingCompaction = undefined;
+      noticeKind = '';
+      action = '';
+      lastAssistant = undefined;
+      newTurn = false;
+      const core = coreFor(ctx);
+      const snap = snapshot(ctx);
+      if (snap) {
+        exchange(snap, core, ctx, { fallback: fallbackState });
+        notifyDegraded(ctx, core);
+      }
+      refresh(ctx, core);
     });
     on('message_end', (e, ctx) => {
       const core = coreFor(ctx);
@@ -465,6 +968,7 @@ export function createPiExtension(options: PiOptions = {}) {
       refresh(ctx, core);
     });
     on('tool_result', (e, ctx) => {
+      if (e.parentToolCallId) return;
       const parts = blocks(e),
         text = parts
           .filter((b) => b.type === 'text')
@@ -487,40 +991,161 @@ export function createPiExtension(options: PiOptions = {}) {
       };
     });
     on('session_before_compact', (e, ctx) => {
-      pendingPrefix = undefined;
-      const raw = projection(ctx);
-      if (!raw?.length) return;
-      const core = coreFor(ctx),
-        messages = exchange(raw, core, ctx),
-        window = ctx.model?.contextWindow ?? 128000;
+      pendingCompaction = undefined;
+      const snap = snapshot(ctx);
+      if (!snap?.messages.length) return;
+      const core = coreFor(ctx);
+      const { messages, receipts } = exchangeDetailed(snap, core, { fallback: fallbackState });
+      notifyDegraded(ctx, core);
+      const window = ctx.model?.contextWindow ?? 128000;
       const kept = e.preparation?.firstKeptEntryId;
-      const entries = ctx.sessionManager?.buildSessionProjection?.()?.entries ?? [];
-      const index = kept ? entries.findIndex((row: Host) => row.sourceEntry?.id === kept) : -1;
-      if (index > 0) {
-        const ids = entries
-          .slice(0, index)
-          .flatMap((row: Host) => row.messages.map((_: unknown, i: number) => row.sourceEntry.id + ':' + i));
-        pendingPrefix = { core, ids, kept };
+      const session = ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
+      if (kept && snap.entries && snap.scope) {
+        const index = snap.entries.findIndex((row) => row.sourceEntry?.id === kept);
+        if (index >= 0) {
+          const prefixIds: string[] = [];
+          const retainedIds: string[] = [];
+          snap.entries.forEach((row, rowIndex) => {
+            row.messages.forEach((message, i) => {
+              if (message?.role === 'system') return;
+              const id = row.sourceEntry.id + ':' + i;
+              if (rowIndex < index) prefixIds.push(id);
+              else retainedIds.push(id);
+            });
+          });
+          pendingCompaction = {
+            core,
+            session,
+            preBranch: [...snap.scope.branch],
+            pathVerified: snap.pathVerified === true,
+            kept,
+            prefixIds,
+            retainedIds,
+            retainedEntries: snap.entries
+              .slice(index)
+              .map((row) => ({
+                id: row.sourceEntry.id,
+                keys: row.messages
+                  .filter((message) => message?.role !== 'system')
+                  .map((message) => messageKey(message)),
+              }))
+              .filter((row) => row.keys.length > 0),
+          };
+        }
       }
       if (e.reason !== 'threshold') return;
       if (
-        (deferStaleThreshold(e, core.receipts) && hasRoom(messages, window, options.tokenEstimator)) ||
+        (deferStaleThreshold(e, receipts) && hasRoom(messages, window, options.tokenEstimator)) ||
         phantomLengthThreshold(messages, window, options.tokenEstimator)
-      )
+      ) {
+        pendingCompaction = undefined;
         return { cancel: true };
+      }
+    });
+    on('session_compact_failed', () => {
+      pendingCompaction = undefined;
     });
     on('session_compact', (event, ctx) => {
       const core = coreFor(ctx);
       const saved = event.compactionEntry;
-      const prefix = pendingPrefix;
-      pendingPrefix = undefined;
-      core.nativeCompacted(
-        prefix?.core === core && saved?.id && saved.summary && saved.firstKeptEntryId === prefix.kept
-          ? { key: saved.id + ':0', summary: saved.summary, prefixIds: prefix.ids }
-          : undefined,
-      );
-      const messages = projection(ctx);
-      if (messages) exchange(messages, core, ctx);
+      const pending = pendingCompaction;
+      pendingCompaction = undefined;
+      const snap = snapshot(ctx);
+      const session = ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
+      let binding:
+        | {
+            key: string;
+            summary: string;
+            prefixIds: string[];
+            retainedIds: string[];
+            branch: string;
+            checkpointId: string;
+          }
+        | undefined;
+      if (saved?.id && typeof saved.summary === 'string' && saved.summary) {
+        if (seenCompactions.has(saved.id)) {
+          if (snap) {
+            exchange(snap, core, ctx, { fallback: fallbackState });
+            notifyDegraded(ctx, core);
+          }
+          refresh(ctx, core);
+          return;
+        }
+        seenCompactions.add(saved.id);
+        if (
+          pending &&
+          pending.core === core &&
+          pending.session === session &&
+          snap?.entries &&
+          snap.scope &&
+          saved.firstKeptEntryId === pending.kept
+        ) {
+          const pre = pending.preBranch;
+          const post = snap.scope.branch;
+          const branchOk =
+            !pending.pathVerified ||
+            (post.length === pre.length + 1 &&
+              pre.every((id, index) => post[index] === id) &&
+              post[pre.length] === saved.id);
+          const postTail = snap.entries
+            .slice(1)
+            .map((row) => ({
+              id: row.sourceEntry?.id,
+              keys: row.messages
+                .filter((message) => message?.role !== 'system')
+                .map((message) => messageKey(message)),
+            }))
+            .filter((row) => row.keys.length > 0);
+          const retainedOk =
+            postTail.length === pending.retainedEntries.length &&
+            postTail.every(
+              (row, rowIndex) =>
+                row.id === pending.retainedEntries[rowIndex].id &&
+                row.keys.length === pending.retainedEntries[rowIndex].keys.length &&
+                row.keys.every(
+                  (key, messageIndex) =>
+                    key === pending.retainedEntries[rowIndex].keys[messageIndex],
+                ),
+            );
+          const firstEntry = snap.entries[0];
+          let slots = 0;
+          let slotIndex = -1;
+          if (firstEntry?.sourceEntry?.id === saved.id) {
+            firstEntry.messages.forEach((message, index) => {
+              if (message?.role === 'compactionSummary' && message.summary === saved.summary) {
+                slots++;
+                slotIndex = index;
+              }
+            });
+          }
+          if (branchOk && retainedOk && firstEntry?.sourceEntry?.id === saved.id && slots === 1 && slotIndex >= 0) {
+            binding = {
+              key: saved.id + ':' + slotIndex,
+              summary: saved.summary,
+              prefixIds: pending.prefixIds,
+              retainedIds: pending.retainedIds,
+              branch: saved.id,
+              checkpointId: saved.id,
+            };
+          }
+        }
+      }
+      if (binding) {
+        core.nativeCompacted(binding);
+      } else if (saved?.id && typeof saved.summary === 'string' && saved.summary) {
+        core.nativeCompacted({
+          key: saved.id + ':0',
+          summary: saved.summary,
+          prefixIds: [],
+          checkpointId: saved.id,
+        });
+      } else {
+        core.nativeCompacted();
+      }
+      if (snap) {
+        exchange(snap, core, ctx, { fallback: fallbackState });
+        notifyDegraded(ctx, core);
+      }
       noticeKind = '';
       action = 'Native compaction';
       ctx.ui?.notify?.(
@@ -530,9 +1155,12 @@ export function createPiExtension(options: PiOptions = {}) {
       refresh(ctx, core);
     });
     on('agent_settled', (_, ctx) => {
-      const messages = projection(ctx);
       const core = coreFor(ctx);
-      if (messages) exchange(messages, core, ctx);
+      const snap = snapshot(ctx);
+      if (snap) {
+        exchange(snap, core, ctx, { fallback: fallbackState });
+      }
+      notifyDegraded(ctx, core);
       noticeKind = '';
       refresh(ctx, core);
     });
@@ -576,26 +1204,35 @@ export function createPiExtension(options: PiOptions = {}) {
       name: 'penro_context',
       label: 'Penro Loop',
       description: tool.description,
+      promptSnippet: 'Find or condense complete context groups',
       parameters: tool.schema,
       executionMode: 'sequential',
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
         const actionName = validatePenroContextArgs(args);
-        const core = coreFor(ctx),
-          messages = projection(ctx);
-        if (messages) exchange(messages, core, ctx);
+        const core = coreFor(ctx);
+        const snap = snapshot(ctx);
+        if (snap) {
+          exchange(snap, core, ctx, { fallback: fallbackState });
+          notifyDegraded(ctx, core);
+        }
         if (actionName === 'find') {
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
-          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups.'}`;
+          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups. Try a shorter case-sensitive literal from a completed group.'}`;
           return {
             content: [{ type: 'text', text }],
             details: { status: 'context_lookup', self_id: self?.id },
           };
         }
         const result = core.replace(args.changes, callId);
+        notifyDegraded(ctx, core);
         noticeKind = '';
         const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
         action = isCorrection ? 'Correction' : result.receipt.replace(/\s+/g, ' ').slice(0, 40);
-        refresh(ctx, core);
+        try {
+          refresh(ctx, core);
+        } catch {
+          notifyDegraded(ctx, core);
+        }
         return {
           content: [{ type: 'text', text: result.receipt }],
           details: { status: 'replaced', commit: result.commit },

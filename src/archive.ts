@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { estimateNodeTokens, estimateTextTokens as tokens } from './measure.ts';
 import { firstToolCall, textBlocks } from './content.ts';
-import { isReceiptContent } from './context-map.ts';
+import { protectedRequestIds } from './messages.ts';
 import { fixed, catalog, type Entry } from './catalog.ts';
 import type { Node as Group } from './messages.ts';
 function ensureGitExclude(workspace: string, entry: string) {
@@ -133,7 +133,7 @@ function targetOf(group: Group): string {
 }
 export function anchorOf(group: Group): string {
   const m = group.messages?.[0];
-  if (m && isReceiptContent(m.content)) return '';
+  if (m && m.receipt === true) return '';
   if (m?.callContents) {
     const firstVal = Object.values(m.callContents)[0];
     if (firstVal) {
@@ -225,13 +225,17 @@ export function replaceRanges(
     throw Error(
       'Run replace alone: context unchanged. Wait for sibling tools in this turn to finish, then call penro_context replace by itself.',
     );
-  const latest = groups.findLast((g) =>
-    g.messages?.some((m) => m.role === 'user' && !isReceiptContent(m.content)),
-  );
+  const latest = protectedRequestIds(groups);
   const seen = new Set<string>();
   const fields = ['start_id', 'end_id', 'text'];
   if (preset === 'experimental') fields.push('correction', 'override');
   const validated = changes.map((change) => {
+    if (
+      change &&
+      (Object.hasOwn(change, 'correction') || Object.hasOwn(change, 'override')) &&
+      preset !== 'experimental'
+    )
+      throw Error('Invalid range: correction and override require the experimental preset. Omit both fields and retry.');
     if (
       !change ||
       Object.keys(change).some((k) => !fields.includes(k)) ||
@@ -243,8 +247,9 @@ export function replaceRanges(
     const end = change.end_id ?? change.start_id;
     const chosen = selectRange(ids, change.start_id, end).map((id) => groups[ids.indexOf(id)]);
     for (const group of chosen) {
-      if (!group.complete || seen.has(group.id)) throw Error('Overlapping or incomplete groups');
-      if (group === latest) throw Error('Latest user request is protected');
+      if (!group.complete || seen.has(group.id))
+        throw Error('Overlapping or incomplete groups. Wait for pending tools to finish, then select disjoint complete ranges.');
+      if (latest.has(group.id)) throw Error('Latest user request is protected');
       seen.add(group.id);
     }
     if (
@@ -252,10 +257,12 @@ export function replaceRanges(
       (typeof change.text !== 'string' || !change.text.trim() || /<\/?penro_directory\b/.test(change.text))
     )
       throw Error('Supply nonempty plain summary text or null');
+    const explicitFields = ['correction', 'override'];
+    for (const field of explicitFields)
+      if (Object.hasOwn(change, field) && typeof (change as Record<string, unknown>)[field] !== 'boolean')
+        throw Error('Expected boolean correction or override');
     const correction = preset === 'experimental' && Object.hasOwn(change, 'correction') ? change.correction : undefined;
     const override = preset === 'experimental' && Object.hasOwn(change, 'override') ? change.override : undefined;
-    if ([correction, override].some((v) => v !== undefined && typeof v !== 'boolean'))
-      throw Error('Expected boolean correction or override');
     if ((correction || override) &&
         (chosen.length !== 1 || chosen[0].text === undefined || change.text === null || (correction && override)))
       throw Error('Choose one correction mode for a single summary');
@@ -268,8 +275,33 @@ export function replaceRanges(
   if (preset === 'paper-v1') {
     for (const { chosen, text } of validated) measure(chosen, text);
   }
-  const records = new Map(refreshOrganization(core).map((r) => [r.id, r]));
-  const lines = readFileSync(join(root, 'history.txt'), 'utf8').split('\n');
+  const historyFile = join(root, 'history.txt');
+  let records: Map<string, { id: string; revision: string; first_line: number; last_line: number; complete: boolean }>;
+  let lines: string[];
+  try {
+    records = new Map(refreshOrganization(core).map((r) => [r.id, r]));
+    lines = readFileSync(historyFile, 'utf8').split('\n');
+    if (lines.at(-1) !== '' || lines.length < 2)
+      throw Error(`Archive history projection is incomplete at ${historyFile}. Retry sync before editing.`);
+    for (const record of records.values()) {
+      if (
+        record.last_line >= lines.length ||
+        !lines[record.first_line - 2]?.startsWith(`@@ ${record.id} revision=${record.revision} body_lines=`)
+      )
+        throw Error(
+          `Archive history projection line map is stale or incomplete at ${historyFile}. Retry sync before editing.`,
+        );
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    core.reportDegraded(
+      'history.txt',
+      `history.txt projection unavailable at ${historyFile}: ${detail}; line map unverified, edit aborted before commit. Retry sync before editing.`.replace(/\.\.(?=\s|$)/g, '.'),
+    );
+    throw Error(
+      `history.txt line map unverified at ${historyFile}; edit aborted before commit. Retry sync before editing. (${detail})`,
+    );
+  }
   function spans(chosen: Group[]) {
     const items: Entry[] = [];
     let part: string[] = [],
@@ -329,6 +361,7 @@ export function replaceRanges(
     return items;
   }
   const created: string[] = [];
+  const beforeVersions = new Set(core.history());
   const primary = validated.findIndex((v) => v.text !== null);
   const deleted = primary < 0 ? [] : validated.flatMap((v) => (v.text === null ? spans(v.chosen) : []));
   try {
@@ -360,7 +393,12 @@ export function replaceRanges(
     if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
     return core.replace(edits, undefined, callId, '', false, false);
   } catch (error) {
-    for (const path of created) unlinkSync(path);
+    const committedNow = core.history().some((v) => !beforeVersions.has(v));
+    if (!core.isPoisoned() && !committedNow) {
+      for (const path of created) {
+        try { unlinkSync(path); } catch {}
+      }
+    }
     throw error;
   }
 }

@@ -1,8 +1,14 @@
 import { fidelityContract, policySettings, type PolicyOptions, type PresetInput } from './presets.ts';
 export { lightModel, resolvePreset, type Preset, type PresetInput, type RentCost } from './presets.ts';
 import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, rmSync, unlinkSync } from 'node:fs';
+import { catalog, fixed, type Entry } from './catalog.ts';
+import { readable } from './structure-view.ts';
 import { Runtime } from './runtime.ts';
-import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
+import { Storage } from './storage.ts';
+import type { ContentBlock, HostReplay, Message, MessageContent, Node } from './messages.ts';
+import { protectedRequestIds } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
 import { refreshOrganization, currentRows } from './readable.ts';
@@ -11,9 +17,9 @@ import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
-import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
-export type { ContentBlock, Message, MessageContent, Node, Replacement, ToolOutput, HistoryPoint, TokenEstimator };
+import type { State } from './messages.ts';
+export type { ContentBlock, HostReplay, Message, MessageContent, Node, Replacement, ToolOutput, HistoryPoint, TokenEstimator };
 
 export interface HostOptions extends PolicyOptions {
   fidelityContract?: boolean;
@@ -76,6 +82,7 @@ export class PenroLoop {
   private cachedHitTotal = 0;
   private lastCached: number | undefined;
   private compactionSavedTokens = 0;
+  private nativeSeen = new Set<string>();
   constructor(options: ContextOptions) {
     this.options = { ...options, preset: policySettings(options).preset };
     const settings = modelSettings(options);
@@ -111,13 +118,185 @@ export class PenroLoop {
   private measured<T>(fn: () => T) {
     return estimators.run(this.options.tokenEstimator, fn);
   }
-  /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
-  sync(messages: Message[]) {
+  setHostContext(host?: HostReplay) {
+    this.runtime.setHostContext(host);
+  }
+  drainWarnings(): string[] {
+    return this.runtime.drainWarnings();
+  }
+  resolveHostReplacement(
+    hostKey: string,
+    options?: { summary?: string; retainedIds?: ReadonlySet<string> },
+  ): string | undefined {
+    return this.runtime.resolveHostReplacement(hostKey, options);
+  }
+  receiptCommit(callId: string): string | undefined {
+    return this.runtime.receiptCommit(callId);
+  }
+
+  receiptActive(callId: string): boolean {
+    return this.runtime.receiptActive(callId);
+  }
+
+  /** Raw source messages behind each content edit of a hosted receipt call. */
+  get receiptMeta() {
+    return { ...this.runtime.receiptMeta };
+  }
+  private safeRefresh() {
+    try {
+      refreshOrganization(this.runtime);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.runtime.reportDegraded(
+        'history.txt',
+        `history.txt projection unavailable at ${resolve(this.runtime.storage.directory, 'history.txt')}: ${reason}. ` +
+          'Committed edits remain active; the readable index will be retried.',
+      );
+    }
+  }
+  private syncInternal(messages: Message[], consumed?: ReadonlySet<string>) {
     if (new Set(messages.map((m) => m.id)).size !== messages.length || messages.some((m) => !m.id))
       throw Error('Expected unique stable message IDs');
-    const nodes = this.runtime.sync(messages);
-    this.measured(() => refreshOrganization(this.runtime));
+    const nodes = this.runtime.sync(messages, consumed);
+    this.safeRefresh();
     return nodes;
+  }
+  /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
+  sync(messages: Message[]) {
+    return this.syncInternal(messages);
+  }
+  /** Pi/host entry with branch and identity provenance. */
+  syncFromHost(messages: Message[], host: HostReplay, consumed?: ReadonlySet<string>) {
+    this.runtime.setHostContext(host);
+    return this.syncInternal(messages, consumed);
+  }
+  buildForkState(options: { messages: Message[]; host: HostReplay; consumed?: ReadonlySet<string> }): State {
+    return this.runtime.forkProjection({
+      session: this.options.session,
+      messages: options.messages,
+      host: options.host,
+      consumed: options.consumed,
+    });
+  }
+  forkFromHost(options: {
+    session: string;
+    directory: string;
+    messages: Message[];
+    host: HostReplay;
+    consumed?: ReadonlySet<string>;
+  }): void {
+    const projected = this.runtime.forkProjection({
+      session: options.session,
+      messages: options.messages,
+      host: options.host,
+      consumed: options.consumed,
+    });
+    const state: State = { ...projected, nodes: structuredClone(projected.nodes) };
+    const root = resolve(options.directory);
+    const rootExisted = existsSync(root);
+    const storage = new Storage(root);
+    const created: string[] = [];
+    try {
+      const origKeys = new Map<string, string>();
+      const bases: Record<string, string> = {};
+      for (const node of Object.values(state.nodes)) {
+        const { commit, ...withoutCommit } = node;
+        origKeys.set(node.id, createHash('sha256').update(JSON.stringify(withoutCommit)).digest('hex'));
+        if (node.text !== undefined)
+          bases[node.id] = node.text.replace(/\n?<penro_directory>\n[\s\S]*?\n<\/penro_directory>$/, '');
+      }
+      const computeRecords = () => {
+        const records = new Map<string, { first_line: number; last_line: number }>();
+        const seen = new Set<string>();
+        let cursor = 0;
+        for (const node of Object.values(state.nodes)) {
+          if (!node.complete) continue;
+          const { commit, ...withoutCommit } = node;
+          const key = createHash('sha256').update(JSON.stringify(withoutCommit)).digest('hex');
+          if (seen.has(key)) continue;
+          const body =
+            node.text !== undefined
+              ? readable(node.text)
+              : node.messages
+                ?.map((message) => `message: ${message.role}\n${readable(message.content)}`)
+                .join('\n\n');
+          if (body === undefined) continue;
+          seen.add(key);
+          const count = body.split('\n').length;
+          records.set(node.id, { first_line: cursor + 2, last_line: cursor + 1 + count });
+          cursor += count + 1;
+        }
+        return records;
+      };
+      const rawNodes = (id: string, out: string[] = []): string[] => {
+        const node = state.nodes[id];
+        if (!node) return out;
+        if (node.text !== undefined) {
+          for (const source of node.sources) rawNodes(source, out);
+        } else if (node.messages && !out.includes(id)) out.push(id);
+        return out;
+      };
+      const pending = new Map<string, string>();
+      const collect = (path: string, body: string) => {
+        pending.set(path, body);
+      };
+      for (let pass = 0; pass < 4; pass++) {
+        const records = computeRecords();
+        pending.clear();
+        let changed = false;
+        for (const node of Object.values(state.nodes)) {
+          if (node.text === undefined || node.hostKey) continue;
+          const base = bases[node.id];
+          const entries: Entry[] = [];
+          for (const leafId of rawNodes(node.id)) {
+            const record = records.get(leafId);
+            if (!record) continue;
+            const leaf = state.nodes[leafId];
+            const text =
+              leaf.messages
+                ?.map((message) =>
+                  typeof message.content === 'string' ? message.content : readable(message.content),
+                )
+                .join(' ') ?? '';
+            const cue = Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 95).join('');
+            entries.push({
+              cue: cue || leafId,
+              count: 1,
+              ref: `${root}/history.txt:${record.first_line}-${record.last_line}`,
+            });
+          }
+          const directory = entries.length ? catalog(root, node.id, entries, root, collect).text : '';
+          const text = directory ? base + '\n' + directory : base;
+          if (node.text !== text) {
+            node.text = text;
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+      for (const [path, body] of pending) {
+        const existed = existsSync(path);
+        fixed(path, body);
+        if (!existed) created.push(path);
+      }
+      storage.seedProjection(state, this.runtime.storage, origKeys);
+    } catch (error) {
+      for (const path of created) {
+        try {
+          unlinkSync(path);
+        } catch {
+          /* Best effort cleanup for a fork that never published. */
+        }
+      }
+      if (!rootExisted) {
+        try {
+          rmSync(root, { recursive: true, force: true });
+        } catch {
+          /* Best effort cleanup for a fork that never published. */
+        }
+      }
+      throw error;
+    }
   }
   /** Literal lookup over complete visible groups. */
   find(queries: string[]) {
@@ -134,18 +313,17 @@ export class PenroLoop {
         if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
       }, this.preset);
       if (this.preset === 'experimental' && Object.hasOwn(changes[0], 'correction') && changes[0].correction) {
-        refreshOrganization(this.runtime);
+        this.safeRefresh();
         return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id };
       }
       const after = new Set(result.messages.map((n) => n.id));
       const removed = before.filter((n) => n.complete && !after.has(n.id));
       const removedSummaryCount = removed.filter((n) => n.text !== undefined).length;
-      const latest = before.findLastIndex((n) =>
-        n.messages?.some((m) => m.role === 'user' && !isReceiptContent(m.content)),
-      );
+      const protectedIds = protectedRequestIds(before);
+      const latest = before.findLastIndex((n) => protectedIds.has(n.id));
       const active = before
         .slice(latest + 1)
-        .some((n) => removed.includes(n) && n.messages?.some((m) => !isReceiptContent(m.content)));
+        .some((n) => removed.includes(n) && n.messages?.some((m) => m.receipt !== true));
 
       const removedTokens = removed.reduce((sum, n) => sum + sizes.get(n.id)!, 0);
       const summaryTokens = newSummaryTokens.reduce((sum, n) => sum + n, 0);
@@ -160,7 +338,7 @@ export class PenroLoop {
         removedNodeCount: removed.length,
         removedTokens,
       });
-      refreshOrganization(this.runtime);
+      this.safeRefresh();
       return { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) };
     });
   }
@@ -202,30 +380,30 @@ export class PenroLoop {
     );
   }
   /** Track a host summary only after the host has persisted it. */
-  nativeCompacted(saved?: { key: string; summary: string; prefixIds: string[] }) {
-    if (saved && !this.runtime.replacementFor(saved.key)) {
-      const selected = this.runtime.project(
-        saved.prefixIds.map((id) => ({
-          id,
-          role: 'user',
-          content: '',
-          replacement: this.runtime.replacementFor(id),
-        })),
-      );
-      if (selected.length) {
-        const candidate = this.runtime.prepare(
-          [{ start_id: selected[0].id, end_id: selected.at(-1)!.id, replacement_markdown: saved.summary }],
-          saved.key,
-        );
-        this.runtime.adopt(candidate.commit);
-      }
+  nativeCompacted(saved?: {
+    key: string;
+    summary: string;
+    prefixIds: string[];
+    retainedIds?: string[];
+    branch?: string;
+    checkpointId?: string;
+  }) {
+    const dedupeKey = saved?.checkpointId ?? saved?.key;
+    if (dedupeKey) {
+      if (this.nativeSeen.has(dedupeKey) || this.runtime.hasNativeKey(dedupeKey)) return;
+      this.nativeSeen.add(dedupeKey);
     }
+    if (saved && saved.prefixIds.length && !this.runtime.replacementFor(saved.key)) {
+      this.runtime.adoptNative(saved);
+    }
+    if (dedupeKey) this.runtime.recordNativeKey(dedupeKey);
     this.engine.compacted({
       kind: 'native',
       newSummaryTokens: [],
       removedNodeCount: 0,
       removedSummaryCount: 0,
     });
+    this.safeRefresh();
   }
   replacementFor(hostKey: string) {
     return this.runtime.replacementFor(hostKey);
@@ -273,7 +451,15 @@ export class PenroLoop {
   fork(options: Pick<ContextOptions, 'session' | 'directory' | 'workspace'> & { point: HistoryPoint }) {
     this.runtime.fork(options);
     const child = new PenroLoop({ ...this.options, ...options, workspaceLink: false });
-    refreshOrganization(child.runtime);
+    try {
+      refreshOrganization(child.runtime);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      child.runtime.reportDegraded(
+        'history.txt',
+        `history.txt projection unavailable at ${resolve(child.runtime.storage.directory, 'history.txt')}: ${reason}. The readable index will be retried.`,
+      );
+    }
     return child;
   }
 }
@@ -284,16 +470,20 @@ export function renderMessages<T>(
   summary: (node: Node) => T,
   slice: (original: T, selected: Message[], first: boolean) => T = (original) => original,
 ): T[] {
+  const order = new Map<string, number>();
+  let index = 0;
+  for (const id of originals.keys()) order.set(id, index++);
   const output: T[] = [];
   const emitted = new Set<string>();
   let selected = new Map<string, Message[]>();
   function flush() {
-    for (const [id, original] of originals) {
-      const parts = selected.get(id);
-      if (parts) {
-        output.push(slice(original, parts, !emitted.has(id)));
-        emitted.add(id);
-      }
+    if (!selected.size) return;
+    const ids = [...selected.keys()]
+      .filter((id) => order.has(id) && originals.has(id))
+      .sort((left, right) => order.get(left)! - order.get(right)!);
+    for (const id of ids) {
+      output.push(slice(originals.get(id)!, selected.get(id)!, !emitted.has(id)));
+      emitted.add(id);
     }
     selected = new Map();
   }
