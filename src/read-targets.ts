@@ -36,31 +36,36 @@ const optionValues: Record<string, string[]> = {
 };
 
 // Take only input operands. A grep pattern, sed program or output destination may itself name an archive.
-function inputs([command, ...args]: string[]): string[] {
-  if (!command) return [];
+function inputs([command, ...args]: string[]): { files: string[]; scripts: string[] } {
+  const files: string[] = [];
+  const scripts: string[] = [];
+  if (!command) return { files, scripts };
   const tool = basename(command);
-  if (nonReadCommands.has(tool) || tool.includes('=')) return [];
+  if (nonReadCommands.has(tool) || tool.includes('=')) return { files, scripts };
   const takesProgram = ['grep', 'rg', 'sed', 'awk', 'jq'].includes(tool);
   let needsProgram = takesProgram;
   let options = true;
-  const files: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (options && arg === '--') {
       options = false;
     } else if (options && arg.startsWith('-') && arg !== '-') {
-      if (tool === 'sed' && (/^-[^-]*i/.test(arg) || arg.startsWith('--in-place'))) return [];
-      if (tool === 'rg' && (arg === '--files' || arg === '--type-list')) return [];
+      if (tool === 'sed' && (/^-[^-]*i/.test(arg) || arg.startsWith('--in-place'))) return { files: [], scripts: [] };
+      if (tool === 'rg' && (arg === '--files' || arg === '--type-list')) return { files: [], scripts: [] };
       if (takesProgram && /^(-[ef]|--(regexp|expression|file)(=|$))/.test(arg)) {
         if (/^(-[ef]|--(regexp|expression|file))$/.test(arg)) i++;
         needsProgram = false;
       } else if (tool === 'jq' && ['--arg', '--argjson'].includes(arg)) i += 2;
       else if (Object.hasOwn(optionValues, tool) && optionValues[tool].includes(arg)) i++;
-      else if (!takesProgram && arg.includes('=')) files.push(arg.slice(arg.indexOf('=') + 1));
+      else if (!takesProgram && (arg === '-c' || arg === '-e' || arg === '--eval' || arg === '--command')) {
+        if (args[i + 1] !== undefined) scripts.push(args[++i]);
+      } else if (!takesProgram && (arg.startsWith('--eval=') || arg.startsWith('--command='))) {
+        scripts.push(arg.slice(arg.indexOf('=') + 1));
+      } else if (!takesProgram && arg.includes('=')) files.push(arg.slice(arg.indexOf('=') + 1));
     } else if (needsProgram) needsProgram = false;
     else files.push(arg);
   }
-  return files;
+  return { files, scripts };
 }
 
 function commandArgs(words: string[]) {
@@ -102,10 +107,17 @@ function heredoc(command: string, start: number, delimiter: string, stripTabs: b
 }
 
 // Tokenize literal commands only. Quoted operators stay in their word. Never evaluate shell input.
-function shellInputs(command: string): string[] {
+function shellInputs(command: string): {
+  files: string[];
+  scripts: string[];
+  ordered: Array<[string, boolean]>;
+} {
   const files: string[] = [];
+  const scripts: string[] = [];
+  const ordered: Array<[string, boolean]> = [];
   let args: string[] = [];
   let redirected: string | undefined;
+  let heredocScript: string | undefined;
   let heredocEnd = -1;
   let word: string | undefined;
   let quotedWord = false;
@@ -117,7 +129,7 @@ function shellInputs(command: string): string[] {
       const start = (heredocEnd >= 0 ? heredocEnd : command.indexOf('\n', i)) + 1;
       if (start > 0) {
         const doc = heredoc(command, start, word, redirect === '<<-');
-        redirected = doc.body;
+        heredocScript = doc.body;
         heredocEnd = doc.end;
       }
     }
@@ -138,12 +150,21 @@ function shellInputs(command: string): string[] {
     if (redirected) args.push('--', redirected);
     if (!skip) {
       const resolved = commandArgs(args);
-      files.push(...inputs(resolved));
+      const got = inputs(resolved);
+      files.push(...got.files);
+      scripts.push(...got.scripts);
+      for (const op of got.files) ordered.push([op, false]);
+      for (const sc of got.scripts) ordered.push([sc, true]);
+      if (heredocScript !== undefined) {
+        scripts.push(heredocScript);
+        ordered.push([heredocScript, true]);
+      }
       success = resolved[0] === 'false' ? false : ['true', ':', 'echo'].includes(resolved[0]) ? true : undefined;
     }
     skip = (operator === '&&' && success === false) || (operator === '||' && success === true);
     args = [];
     redirected = undefined;
+    heredocScript = undefined;
     redirect = '';
   };
   for (; i <= command.length; i++) {
@@ -165,7 +186,7 @@ function shellInputs(command: string): string[] {
         word = (word ?? '') + c;
         continue;
       }
-      if (++i >= command.length) return files;
+      if (++i >= command.length) return { files, scripts, ordered };
       if (command[i] !== '\n') {
         quotedWord = true;
         word = (word ?? '') + command[i];
@@ -202,7 +223,7 @@ function shellInputs(command: string): string[] {
     } else if (/\s/.test(c)) finishWord();
     else word = (word ?? '') + c;
   }
-  return files;
+  return { files, scripts, ordered };
 }
 
 const directReads = new Set(['read', 'read_file', 'read_lines', 'view', 'view_file', 'grep', 'rg', 'search']);
@@ -221,46 +242,145 @@ export function readTargets(tool: string, raw: string, root?: string) {
   if (tool === 'penro_context') return args.action === 'read' ? ['history.txt'] : [];
   if (nonReadTools.has(tool)) return [];
 
-  const paths: unknown[] = [];
-  if (shells.has(tool)) {
-    const command = args.command ?? args.cmd;
-    if (typeof command !== 'string') return [];
-    paths.push(...shellInputs(command));
-  } else {
-    // Custom tools may nest paths or use their own argument names.
-    for (const [key, value] of Object.entries(args)) {
-      if (['search', 'grep', 'rg'].includes(tool) && ['query', 'pattern', 'regexp'].includes(key)) continue;
-      paths.push(value);
-    }
-  }
-
   const normRoot = root ? posix.normalize(toPosix(root)).replace(/\/$/, '') : undefined;
   const ownSession = normRoot ? posix.basename(normRoot) : undefined;
   const targets: string[] = [];
-  for (const path of paths) {
-    if (path && typeof path === 'object') {
-      for (const value of Object.values(path)) paths.push(value);
-      continue;
-    }
-    if (typeof path !== 'string' || !path) continue;
-    for (const rawToken of path.split(/[\s"'\x60()[\]{},;=<>|&]+/)) {
-      const token = toPosix(rawToken);
-      if (!token.includes('.penro/') && !token.includes('tool-out/') && (!normRoot || !token.includes(normRoot))) continue;
-      let full = posix.normalize(token.replace(/^@/, ''));
-      if (normRoot && full.startsWith(normRoot + '/')) full = '.penro/' + full.slice(normRoot.length + 1);
-      let offload: RegExpMatchArray | null = null;
-      if (normRoot) {
-        offload = full.match(/^(?:\.penro\/)?(tool-out\/[^/]+)$/);
-        if (!offload && ownSession) {
-          const prefix = `.penro/${ownSession}/`;
-          if (full.startsWith(prefix)) offload = full.slice(prefix.length).match(/^(tool-out\/[^/]+)$/);
-        }
-      } else {
-        offload = full.match(/(?:^|\/)(tool-out\/[^/]+)$/);
+
+  const matchFull = (candidate: string): string | undefined => {
+    const cleaned = candidate.trim().replace(/^@/, '');
+    if (!cleaned) return undefined;
+    let token = toPosix(cleaned);
+    token = token.replace(/^file:\/\//i, '');
+    if (
+      !token.includes('.penro/') &&
+      !token.includes('tool-out/') &&
+      (!normRoot || !token.includes(normRoot))
+    )
+      return undefined;
+    let full = posix.normalize(token).replace(/\/$/, '');
+    if (!full) return undefined;
+    const rewritten = normRoot && full.startsWith(normRoot + '/');
+    if (rewritten) full = '.penro/' + full.slice(normRoot.length + 1);
+    if (normRoot) {
+      if (full.startsWith('.penro/')) {
+        const rest = full.slice('.penro/'.length);
+        const first = rest.split('/')[0];
+        const short = first === 'history.txt' || first === 'catalog' || first === 'tool-out';
+        if (!short && first !== ownSession) return undefined;
+      } else if (full.startsWith('/') || /^[A-Za-z]:\//.test(full) || full.startsWith('//')) {
+        if (token.includes('/.penro/') || token.includes('/tool-out/')) return undefined;
+      } else if (!full.startsWith('tool-out/')) {
+        return undefined;
       }
-      const archive = full.match(/(?:^|\/)\.penro\/(?:[^/]+\/)?(history\.txt|catalog(?:\/.*)?)$/);
-      if (offload) targets.push(offload[1]);
-      else if (archive) targets.push(archive[1]);
+    }
+    let offload: RegExpMatchArray | null = null;
+    if (normRoot) {
+      offload = full.match(/^(?:\.penro\/)?(tool-out\/[^/]+)$/);
+      if (!offload && ownSession) {
+        const prefix = `.penro/${ownSession}/`;
+        if (full.startsWith(prefix)) offload = full.slice(prefix.length).match(/^(tool-out\/[^/]+)$/);
+      }
+    } else {
+      offload = full.match(/(?:^|\/)(tool-out\/[^/]+)$/);
+    }
+    if (offload) return offload[1];
+    const archive = full.match(/(?:^|\/)\.penro\/(?:[^/]+\/)?(history\.txt|catalog(?:\/.*)?)$/);
+    if (archive) return archive[1];
+    return undefined;
+  };
+
+  const looksLikeSinglePath = (value: string) => {
+    const text = value.trim();
+    if (!text) return false;
+    if (
+      text.startsWith('/') ||
+      /^[A-Za-z]:[\\/]/.test(text) ||
+      text.startsWith('\\\\') ||
+      /^\.{1,2}[\\/]/.test(text) ||
+      /^\.penro[\\/]/i.test(text) ||
+      /^tool-out[\\/]/i.test(text) ||
+      text.startsWith('@') ||
+      /^file:/i.test(text)
+    )
+      return true;
+    return (
+      !/[()'"`;{}\s]/.test(text) &&
+      (text.includes('.penro/') || text.includes('tool-out/') || Boolean(normRoot && text.includes(normRoot)))
+    );
+  };
+
+  const extractScriptLiterals = (text: string): string[] => {
+    const literals: string[] = [];
+    let rest = '';
+    let index = 0;
+    while (index < text.length) {
+      const quote = text[index];
+      if (quote === '"' || quote === "'" || quote === '`') {
+        let end = index + 1;
+        let value = '';
+        while (end < text.length) {
+          if (text[end] === '\\' && end + 1 < text.length) {
+            const next = text[end + 1];
+            value += next === quote || next === '\\' ? next : '\\' + next;
+            end += 2;
+            continue;
+          }
+          if (text[end] === quote) break;
+          value += text[end++];
+        }
+        if (end < text.length && text[end] === quote) {
+          literals.push(value);
+          rest += ' ';
+          index = end + 1;
+          continue;
+        }
+      }
+      rest += text[index++];
+    }
+    for (const token of rest.split(/[\s"'`()[\]{},;=<>|&]+/)) if (token) literals.push(token);
+    return literals;
+  };
+
+  const consume = (value: string, allowScript: boolean) => {
+    if (!allowScript || looksLikeSinglePath(value)) {
+      const direct = matchFull(value);
+      if (direct) targets.push(direct);
+      return;
+    }
+    for (const literal of extractScriptLiterals(value)) {
+      const target = matchFull(literal);
+      if (target) {
+        targets.push(target);
+        continue;
+      }
+      if (/\s/.test(literal) && (literal.match(/(?:^|\s)(?:tool-out|\.penro)[\/]/g) ?? []).length > 1) {
+        for (const token of literal.split(/\s+/)) {
+          const nested = matchFull(token);
+          if (nested) targets.push(nested);
+        }
+      }
+    }
+  };
+
+  if (shells.has(tool)) {
+    const command = args.command ?? args.cmd;
+    if (typeof command !== 'string') return [];
+    const s = shellInputs(command);
+    for (const [operand, isScript] of s.ordered) consume(operand, isScript);
+  } else {
+    const flatten = (value: unknown) => {
+      if (typeof value === 'string') consume(value, false);
+      else if (Array.isArray(value)) for (const item of value) flatten(item);
+      else if (value && typeof value === 'object')
+        for (const [key, item] of Object.entries(value)) {
+          if (['search', 'grep', 'rg'].includes(tool) && ['query', 'pattern', 'regexp'].includes(key))
+            continue;
+          flatten(item);
+        }
+    };
+    for (const [key, value] of Object.entries(args)) {
+      if (['search', 'grep', 'rg'].includes(tool) && ['query', 'pattern', 'regexp'].includes(key)) continue;
+      flatten(value);
     }
   }
   return targets;

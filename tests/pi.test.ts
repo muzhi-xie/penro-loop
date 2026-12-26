@@ -192,6 +192,7 @@ for (const modern of [true, false])
     assert.doesNotMatch(JSON.stringify(tool.parameters), /"(oneOf|const|not)":/);
     assert.deepEqual(tool.parameters.properties.changes.items.properties.text, {
       anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }],
+      description: 'Concise plain-text summary, or null to delete the range.',
     });
     for (const [invalid, pattern] of [
       [{ action: 'find' }, /Supply 1–8 nonempty literal search phrases/],

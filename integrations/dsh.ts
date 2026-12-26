@@ -12,7 +12,7 @@ import {
   type Node,
 } from '../src/spi.ts';
 import type { Preset } from '../src/presets.ts';
-import { summaryMessage, receiptMessage } from '../src/prompts.ts';
+import { summaryMessage, receiptMessage, contextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { tool, validatePenroContextArgs } from '../src/tool.ts';
 import { textBlocks } from '../src/content.ts';
@@ -433,6 +433,12 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
         ? 'hostNotice'
         : String(message.role);
 
+  const trustedReceipt =
+    message.role === 'user' &&
+    message?.source?.kind === PLUGIN_SOURCE_KIND &&
+    message?.source?.form === 'notice' &&
+    message?.source?.isReceipt === true &&
+    Object.values(core.receipts).some((receipt) => textBlocks(content) === receiptMessage(receipt));
   return {
     id,
     role,
@@ -441,6 +447,7 @@ export function publicMessage(message: Host, core: PenroLoop): Message {
     bodyContent,
     callContents,
     replacement,
+    ...(trustedReceipt ? { receipt: true } : {}),
     ...(message.role === 'tool' && message.isError === true ? { isError: true } : {}),
     resultFor: message.role === 'tool' ? String(message.toolCallId) : undefined,
   };
@@ -957,13 +964,11 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       order: baseOptions.promptOrder ?? 200,
       text: (assembleCtx?: Host) => {
         const session = assembleCtx?.session;
-        if (!session) {
-          return 'Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work.';
-        }
+        if (!session) return contextInstructions();
         const state = stateFor(session);
         if (state.frozen) return '';
         return (
-          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${state.core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
+          contextInstructions(state.core.archive) +
           (state.core.fidelityContract ? '\n' + state.core.fidelityContract : '')
         );
       },
@@ -1173,7 +1178,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
 
         if (actionName === 'find') {
           const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
-          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(input.queries)) || 'No matching current groups.'}`;
+          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(input.queries)) || 'No matching current groups. Try a shorter case-sensitive literal from a completed group.'}`;
           return {
             status: 'context_lookup',
             text,
@@ -1193,21 +1198,26 @@ export function createDshPlugin(defaults: DshOptions = {}) {
 
         const result = state.core.replace(input.changes, callId);
         updateNodeCounts(state, result.messages);
-        const afterById = new Map(result.messages.map((n) => [n.id, n]));
-        const surfaceIndex = buildSurfaceIndex(session, state);
-        const mappedEdits: PendingEdit[] = result.changes.map((edit) => {
-          const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
-          if (edit.insertAfter) {
-            return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
-          }
-          const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
-          return {
-            startSeq: span.startSeq,
-            endSeq: span.endSeq,
-            replacement: edit.replacement,
-            summaryNode,
-          };
-        });
+        let mappedEdits: PendingEdit[] = [];
+        try {
+          const afterById = new Map(result.messages.map((n) => [n.id, n]));
+          const surfaceIndex = buildSurfaceIndex(session, state);
+          mappedEdits = result.changes.map((edit) => {
+            const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
+            if (edit.insertAfter) {
+              return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
+            }
+            const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
+            return {
+              startSeq: span.startSeq,
+              endSeq: span.endSeq,
+              replacement: edit.replacement,
+              summaryNode,
+            };
+          });
+        } catch {
+          mappedEdits = [];
+        }
 
         state.pendingCommit = {
           callId,

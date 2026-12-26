@@ -4,7 +4,7 @@ import type { Node } from './messages.ts';
 import type { EngineOptions, CompactionCommitEvent, SafetyValveState } from './policy-types.ts';
 import { resolveDefaultLambda, resolvePriceRates } from './policy-types.ts';
 import { estimateNodeTokens } from './measure.ts';
-import { isReceiptContent } from './context-map.ts';
+import { isReceiptGroup } from './messages.ts';
 import { buildNaturalContextMap, renderContextNotice } from './context-map.ts';
 import {
   PolicyController,
@@ -36,11 +36,11 @@ function toPolicyNodes(nodes: readonly Node[]): PolicyNode[] {
       continue;
     }
     const msgs = node.messages ?? [];
-    if (msgs.length && msgs.every((m) => isReceiptContent(m.content))) {
+    if (isReceiptGroup(msgs)) {
       out.push({ id: node.id, kind: 'receipt', tokens, complete: node.complete });
       continue;
     }
-    const isUser = msgs.some((m) => m.role === 'user' && !isReceiptContent(m.content));
+    const isUser = msgs.some((m) => m.role === 'user' && m.receipt !== true);
     out.push({ id: node.id, kind: isUser ? 'user' : 'work', tokens, complete: node.complete });
   }
   return out;
@@ -401,6 +401,7 @@ export class UnifiedExpectedValueEngine {
     for (const node of decision.inventory.completedNodes) this.lastPools.set(node.id, 'done');
     for (const node of decision.inventory.summaryNodes) this.lastPools.set(node.id, 'fold');
     if (decision.removableTokens > 0) this.lastDecisionRemovableTokens = decision.removableTokens;
+    if (!decision.shouldNotify) return;
     const map = buildNaturalContextMap(
       nodes,
       singleStageSplitMin,
@@ -411,7 +412,6 @@ export class UnifiedExpectedValueEngine {
       true,
     );
     const foldOnly = decision.foldOnlyAuthorized;
-    if (!decision.shouldNotify) return;
     const headroom =
       this.options.unified.pricingCliffTokens !== undefined && decision.mode === 'cliff'
         ? this.options.unified.pricingCliffTokens - this.latest

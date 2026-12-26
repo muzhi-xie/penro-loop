@@ -9,9 +9,12 @@ const correctionFields = {
 };
 function schema() {
   const fields = {
-    start_id: id,
-    end_id: id,
-    text: { anyOf: [string, { type: 'null' }] },
+    start_id: { ...id, description: 'First group ID in current order.' },
+    end_id: { ...id, description: 'Inclusive last group ID. Omit for one group.' },
+    text: {
+      anyOf: [string, { type: 'null' }],
+      description: 'Concise plain-text summary, or null to delete the range.',
+    },
     ...correctionFields,
   };
   return object(
@@ -22,13 +25,13 @@ function schema() {
         minItems: 1,
         maxItems: 8,
         items: string,
-        description: 'For action="find" only. Omit this field when action="replace".',
+        description: 'find only: 1–8 case-sensitive literals. Returns IDs, token estimates and excerpts for any match.',
       },
       changes: {
         type: 'array',
         minItems: 1,
         items: object(fields, ['start_id', 'text']),
-        description: 'For action="replace" only. Omit this field when action="find".',
+        description: 'replace only: use current IDs. Exclude the latest request. To fold separated summaries, delete the earlier one and merge its facts into the later one in this call.',
       },
     },
     ['action'],
@@ -36,7 +39,7 @@ function schema() {
 }
 export const tool = {
   description:
-    'Find current complete groups with action="find" and queries (1–8 literals; omit changes). Replace disjoint completed ranges with action="replace" and changes (compact effective-state text, or null to delete; omit queries). Omit end_id for one group. To fold non-adjacent summaries, pass text: null on the earlier summary and reconciled text on the later span in the same call. Originals indexed in <=2K-token spans in history.txt via <penro_directory>. Call alone; success leaves a receipt.',
+    'Find complete groups in the current context or condense disjoint ranges of obsolete work. Call alone. For find, omit changes. For replace, omit queries. A successful replace leaves a receipt.',
   schema: schema(),
 };
 

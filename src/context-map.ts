@@ -1,10 +1,8 @@
 import type { Node } from './messages.ts';
+import { isReceiptGroup, isProtectedRequest } from './messages.ts';
 import { estimateNodeTokens, estimateTextTokens } from './measure.ts';
 import { textBlocks } from './content.ts';
 export { textBlocks };
-export function isReceiptContent(content: unknown): boolean {
-  return /^\s*<penro_receipt>[^<>]+<\/penro_receipt>\s*$/.test(textBlocks(content));
-}
 
 function snippet(text: string) {
   const question = /(?:^|\n)\s*Question:\s*\n?/i.exec(text);
@@ -148,8 +146,8 @@ export function buildNaturalContextMap(
     if (!node.complete || !/^[rx]/.test(node.id)) continue;
     const summary = node.id.startsWith('x'),
       messages = node.messages ?? [];
-    if (!summary && messages.length && messages.every((msg) => isReceiptContent(msg.content))) continue;
-    const user = !summary && messages.find((msg) => msg.role === 'user' && !isReceiptContent(msg.content));
+    if (!summary && isReceiptGroup(messages)) continue;
+    const user = !summary && messages.find((msg) => isProtectedRequest(msg));
     if (user) activeUser = index;
     entries.push({
       id: node.id,
