@@ -7,6 +7,8 @@ Penro Loop keeps long agent sessions within a finite context window. It estimate
 
 The controller accounts for providers’ tiered KV-cache pricing and prefix-invalidation economics. Reusing a cached prefix can cost less than processing fresh input. Rewriting an early message can invalidate the cached suffix, so Penro Loop weighs that cost against the savings from carrying fewer tokens on future requests.
 
+> **From clean research benchmarks to real-world harnesses — community help welcome:** Penro Loop grew out of controlled academic experiments with clean, linear agent trajectories. Real-world coding sessions are far messier—tree branching and rewinds, interrupted tool calls, host-side rewrites, Windows filesystems, and evolving provider quirks all surface edge cases that benchmarks never see. While the core compaction economics are validated, hardening the engineering foundation and host adapters for everyday production is an ongoing effort on `ai-preview`. Bug reports with real reproductions, cross-platform testing, and small focused PRs are warmly welcomed!
+
 ![Penro Loop unified context architecture](docs/assets/penro-loop-architecture.svg)
 
 ## Harness support & exit matrix
