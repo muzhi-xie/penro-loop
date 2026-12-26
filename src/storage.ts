@@ -20,6 +20,7 @@ export class Storage {
   private saved = new Map<string, Version>();
   private live: Live | undefined;
   private liveHistory: Live[] = [];
+  private readonly historicalPrefixes = new Set<string>();
   private active: string | undefined;
   private sequence = 0;
   private lastVersion = 0;
@@ -49,6 +50,10 @@ export class Storage {
     else {
       this.live = event.value;
       this.liveHistory.push(event.value);
+      // Once a later group has followed this fact, upgrading it in place would
+      // also change the past reconstructed by baseThrough() on another branch.
+      const base = event.value.base;
+      for (let i = 0; i + 1 < base.length; i++) this.historicalPrefixes.add(base[i]);
     }
   }
 
@@ -165,6 +170,10 @@ export class Storage {
       prior = version;
     }
     return prior;
+  }
+
+  canExtend(id: string): boolean {
+    return !this.historicalPrefixes.has(id);
   }
 
   baseThrough(id: string): string[] {

@@ -17,6 +17,14 @@ import {
 import { Storage } from './storage.ts';
 import { readPoint, retainedState, type HistoryPoint } from './history.ts';
 
+// Keep the public call-ID snapshot unchanged. The Pi adapter also knows the
+// stable assistant message ID and can disambiguate repeated replacements.
+const receiptOrigins = new WeakMap<Record<string, string>, Readonly<Record<string, string>>>();
+export function receiptAt(receipts: Readonly<Record<string, string>>, messageId: string) {
+  const origins = receiptOrigins.get(receipts);
+  return origins && Object.hasOwn(origins, messageId) ? origins[messageId] : undefined;
+}
+
 export interface Change {
   start_id: string;
   end_id: string;
@@ -75,6 +83,17 @@ export class Runtime {
         .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
         .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
     );
+    // A tool ID can be reused. Only the original self-consuming message was deleted.
+    const consumed = new Set<string>();
+    // Only the live tail can grow in place. Historical predecessors are immutable.
+    const tail = this.state.base.at(-1);
+    const pending = tail && this.storage.canExtend(tail) ? this.state.nodes[tail] : undefined;
+    for (const id of hiddenGroups.values()) {
+      const node = this.state.nodes[id];
+      const first = node.messages?.[0];
+      if (!node.complete && node.messages?.length === 1 && first?.calls?.length === 1 &&
+          Object.hasOwn(this.state.receipts ?? {}, first.calls[0])) consumed.add(first.id);
+    }
     const base: string[] = [];
     const added: Node[] = [];
     const covered = new Set(
@@ -84,7 +103,7 @@ export class Runtime {
     );
     for (const group of groupMessages(
       messages.flatMap(messageSlices).filter((m) => m.replacement || !covered.has(messageIdentity(m))),
-      new Set(Object.keys(this.state.receipts ?? {})),
+      consumed,
     )) {
       if (group[0].replacement) {
         base.push(group[0].replacement);
@@ -93,17 +112,9 @@ export class Runtime {
       const key = JSON.stringify(group);
       let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
       if (!id) {
-        const prefix = this.state.base
-          .map((key) => this.state.nodes[key])
-          .find(
-            (node) =>
-              node.messages &&
-              !node.complete &&
-              node.messages.length < group.length &&
-              node.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i])),
-          );
-        if (prefix) {
-          id = prefix.id;
+        if (pending?.messages && !pending.complete && pending.messages.length < group.length &&
+            pending.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i]))) {
+          id = pending.id;
           this.state.nodes[id] = {
             id,
             messages: structuredClone(group),
@@ -296,7 +307,7 @@ export class Runtime {
       }
       candidate.edits.push({ sources, replacement, order });
     }
-    if (activeCall)
+    if (activeCall) {
       candidate.receipts = {
         ...candidate.receipts,
         [activeCall]:
@@ -306,6 +317,9 @@ export class Runtime {
             explicitPreparation === true,
           ) + receiptSuffix,
       };
+      const owner = candidate.nodes[tail!].messages![0].id;
+      candidate.receiptByMessage = { ...candidate.receiptByMessage, [owner]: candidate.receipts[activeCall] };
+    }
     const commit = this.storage.commit(candidate, summaries);
     const saved = this.storage.readVersion(commit);
     return {
@@ -330,7 +344,9 @@ export class Runtime {
   }
 
   get receipts(): Readonly<Record<string, string>> {
-    return this.state.receipts ?? {};
+    const snapshot = { ...this.state.receipts };
+    if (this.state.receiptByMessage) receiptOrigins.set(snapshot, this.state.receiptByMessage);
+    return snapshot;
   }
 
   get omittedCalls(): readonly string[] {

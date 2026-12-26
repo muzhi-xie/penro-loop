@@ -11,6 +11,7 @@ import {
   type MessageContent,
   type Node,
 } from '../src/spi.ts';
+import { separateToolBatches } from '../src/messages.ts';
 import type { Preset } from '../src/presets.ts';
 import { summaryMessage, receiptMessage } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
@@ -512,6 +513,8 @@ function syncSessionMessages(session: Host, state: SessionState): Node[] {
     if (isPenroNotice(msg) || isPenroDeleted(msg) || isProtectedHostContext(msg)) continue;
     records.push(publicMessage(msg, state.core));
   }
+  // DSH surfaces group a step's calls in one assistant message, followed by tool results.
+  separateToolBatches(records);
   const nodes = state.core.sync(records);
   updateNodeCounts(state, nodes);
   return nodes;
@@ -1172,7 +1175,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         const before = syncSessionMessages(session, state);
 
         if (actionName === 'find') {
-          const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
+          const self = before.findLast((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(input.queries)) || 'No matching current groups.'}`;
           return {
             status: 'context_lookup',

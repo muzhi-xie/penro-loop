@@ -501,6 +501,28 @@ test('DSH native compaction checkpoint and publicMessage translation', async (t)
   assert.equal(capturedCore!.status().cacheHitRate, 900 / 10000);
 });
 
+test('DSH: a reused ID belongs to the new step after an interrupted batch', async t => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, emit, emitSync, runPreStep } = createFakeCordis();
+  let core!: PenroLoop;
+  createDshPlugin({ dshHome: directory, onCore: c => core = c }).apply(ctx);
+  const session = new FakeDshSession('interrupted', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const agent = { session, options: { provider: 'mock', model: 'test' } };
+  await emit('agent/created', { agent, source: 'startup' });
+  const append = (step: number, blocks: AnyObj[]) => session.append('assistant/message',
+    { turn: 1, step, message: assistantMsg(blocks) }, { surfaceOp: 'append' });
+  append(1, [{ type: 'text', text: 'old facts' }]);
+  append(2, [{ type: 'tool-call', id: 'same', name: 'bash', arguments: '{}' }]);
+  append(3, [{ type: 'tool-call', id: 'same', name: 'bash', arguments: '{}' }]);
+  session.append('tool/result', { turn: 1, step: 3, message: toolResultMsg('same', 'done') }, { surfaceOp: 'append' });
+  await runPreStep(agent, [], 1, 4);
+  const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: null }] };
+  append(4, [{ type: 'tool-call', id: 'edit', name: 'penro_context', arguments: JSON.stringify(args) }]);
+  const res = await tools.get('penro_context')!.execute(args, { callId: 'edit', agent });
+  assert.match(res.text, /Deleted/);
+  assert.deepEqual(core.view().map(node => node.complete), [false, true]);
+});
+
 test('DSH protected host bootstrap anchors stay untouched on surface replacement and skip host-truncated reads', async (t) => {
   const { workspace, directory } = tmpSession(t);
   const { ctx, tools, emit, emitSync, runPreStep, runPostExecute } = createFakeCordis();

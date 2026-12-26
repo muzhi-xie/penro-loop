@@ -53,6 +53,8 @@ export interface State {
   omittedCalls?: string[];
   /** Successful self-consuming calls, mapped to their independent receipt text. */
   receipts?: Record<string, string>;
+  /** Per-occurrence receipts for hosts that reuse tool IDs. */
+  receiptByMessage?: Record<string, string>;
   commit?: string;
   origin?: {
     directory: string;
@@ -72,10 +74,33 @@ export function messageIdentity(message: Message): string {
   return JSON.stringify([message.id, '']);
 }
 
+// Adapter-only projection hints. Neither cloned archive facts nor isComplete()
+// should mistake a missing result for a successful execution.
+const projectedCalls = new WeakMap<Message, string[]>();
+
+/** Opt in only for hosts that finish each tool batch before the next assistant turn. */
+export function separateToolBatches(messages: Message[]): void {
+  let laterAssistant = false;
+  const results = new Set<string>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.resultFor) results.add(message.resultFor);
+    if (message.role !== 'assistant') continue;
+    projectedCalls.delete(message);
+    if (laterAssistant && message.calls?.length) {
+      const paired = message.calls.filter(id => results.delete(id));
+      if (paired.length !== message.calls.length) projectedCalls.set(message, paired);
+    }
+    // A result cannot also satisfy an earlier batch that reused its ID.
+    results.clear();
+    laterAssistant = true;
+  }
+}
+
 /** A selectable tool block is the smallest contiguous span closing every call it contains. */
 export function groupMessages(
   messages: Message[],
-  consumedCalls: ReadonlySet<string> = new Set(),
+  consumedMessages: ReadonlySet<string> = new Set(),
 ): Message[][] {
   const groups: Message[][] = [];
   let block: Message[] = [];
@@ -86,7 +111,9 @@ export function groupMessages(
       continue;
     }
     block.push(message);
-    for (const call of message.calls ?? []) if (!consumedCalls.has(call)) open.add(call);
+    if (!consumedMessages.has(message.id)) {
+      for (const call of projectedCalls.get(message) ?? message.calls ?? []) open.add(call);
+    }
     const results = message.resultContents
       ? Object.keys(message.resultContents)
       : message.resultFor

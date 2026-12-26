@@ -247,7 +247,7 @@ export class PenroLoop {
     };
   }
   get receipts() {
-    return { ...this.runtime.receipts };
+    return this.runtime.receipts as Record<string, string>;
   }
   view() {
     return this.runtime.view();

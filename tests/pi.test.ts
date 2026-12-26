@@ -270,6 +270,65 @@ for (const modern of [true, false])
     assert.equal(core.status().requests, 1);
     fire('session_shutdown');
   });
+test('Pi pairs tools on the projected branch without dropping live siblings', async (t) => {
+  const o = session(t), hooks: Record<string, Function> = {};
+  let core!: PenroLoop, tool: any;
+  const call = (id: string, name = 'bash', args = {}) => ({ type: 'toolCall', id, name, arguments: args });
+  const result = (toolCallId: string) => ({ role: 'toolResult', toolCallId, content: 'done' });
+  const messages: any[] = [
+    { role: 'assistant', content: 'old facts' },
+    { role: 'assistant', stopReason: 'aborted', content: [call('interrupted')] },
+    { role: 'user', content: 'resume' },
+    { role: 'assistant', stopReason: 'toolUse', content: [call('a'), call('b')] },
+    result('a'),
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: c => core = c })({
+    on: (name: string, fn: Function) => hooks[name] = fn,
+    registerTool: (value: unknown) => tool = value,
+    registerCommand() {},
+  });
+  hooks.session_start({}, ctx);
+  const sync = () => hooks.context({ messages }, ctx).messages;
+  const original = structuredClone(messages);
+  assert.deepEqual(sync(), original);
+  assert.equal(core.view().at(-1)!.complete, false);
+  assert.deepEqual(core.view().at(-1)!.messages![0].calls, ['a', 'b']);
+  const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: null }] };
+  const replace = (id: string) => tool.execute(id, args, null, null, ctx);
+  const edit = (id: string) => call(id, tool.name, args);
+  const fork = messages.length;
+  const otherBranch = [result('b'), { role: 'assistant', content: 'other branch' }];
+  messages.push(...otherBranch);
+  sync();
+  assert.equal(core.view().at(-2)!.messages!.length, 3);
+
+  // Branch before b returned. Only a has a result on this path.
+  messages.splice(fork, 2, { role: 'user', content: 'retry' },
+    { role: 'assistant', content: [edit('parallel'), call('live')] });
+  await assert.rejects(replace('parallel'), /Run replace alone/);
+  messages.push(result('live'));
+  await assert.rejects(replace('parallel'), /Run replace alone/);
+  messages.push({ ...result('parallel'), isError: true },
+    { role: 'assistant', content: [edit('solo')] });
+  const retry = messages.slice(fork);
+  assert.deepEqual(sync(), [...original, ...retry]);
+  const partial = core.view().find(n => n.messages?.[0].calls?.includes('a'))!;
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.messages![0].calls, ['a', 'b']);
+  assert.deepEqual(partial.messages!.map(m => m.resultFor), [undefined, 'a']);
+
+  // Revisiting the original branch restores the full pair without cached exclusions.
+  messages.splice(fork, retry.length, ...otherBranch);
+  sync();
+  assert.deepEqual(core.view().at(-2)!.messages![0].calls, ['a', 'b']);
+  messages.splice(fork, otherBranch.length, ...retry);
+  assert.equal((await replace('solo')).details.status, 'replaced');
+});
+
 test('Pi footer and optional panel follow the session without recording usage twice', async (t) => {
   const o = session(t);
   const hooks: Record<string, Function> = {};

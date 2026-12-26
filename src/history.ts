@@ -16,7 +16,8 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       node.messages?.some((message) => message.id === id),
     );
     const node = matches.find((node) =>
-      node.messages?.some((message) => message.id === id && !message.calls?.length),
+      node.messages?.some((message) => message.id === id && !message.calls?.length &&
+        !(Array.isArray(message.content) && message.content.some(block => block.type === 'tool_call'))),
     );
     if (!node && matches.length)
       throw new Error(
@@ -29,7 +30,11 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       );
     id = node.id;
   }
-  if (!state.nodes[id].complete) throw new Error('Select a completed message or complete tool group.');
+  // Older projections could omit unmatched call IDs while retaining the tool
+  // blocks. Never use such a partial revision as a completed fork boundary.
+  if (!state.nodes[id].complete || state.nodes[id].messages?.some(m =>
+    Array.isArray(m.content) && m.content.filter(b => b.type === 'tool_call').length > (m.calls?.length ?? 0)))
+    throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
     const commit = storage.versionAtNode(id, false);
@@ -39,6 +44,7 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     state.edits = prior?.edits ?? [];
     state.omittedCalls = prior?.omittedCalls;
     state.receipts = prior?.receipts;
+    state.receiptByMessage = prior?.receiptByMessage;
     state.commit = prior?.commit;
   } else if (!point.commit) {
     const commit = storage.versionAtNode(id, true);
@@ -74,8 +80,14 @@ export function retainedState(state: State): State {
   for (const edit of state.edits) {
     const next = applyEdit(flow, edit);
     if (next === flow) continue;
+    // A branch may contain only part of an earlier deletion. Never copy the
+    // missing sources into its archive just because the edit still applies.
+    const present = new Set(flow);
+    const sources = edit.sources.filter(id => present.has(id));
+    if (sources.length !== edit.sources.length && edit.replacement)
+      throw new Error('Cannot isolate a replacement spanning the historical boundary.');
+    edits.push({ ...edit, sources });
     flow = next;
-    edits.push(edit);
   }
   const keep = new Set<string>();
   function include(id: string): void {
@@ -89,12 +101,22 @@ export function retainedState(state: State): State {
     if (edit.replacement) include(edit.replacement);
   });
   const nodes = Object.fromEntries([...keep].map((id) => [id, state.nodes[id]]));
-  const calls = new Set(
-    Object.values(nodes).flatMap((node) => node.messages?.flatMap((message) => message.calls ?? []) ?? []),
-  );
-  const receipts = Object.fromEntries(
-    Object.entries(state.receipts ?? {}).filter(([call]) => calls.has(call)),
-  );
+  const calls = new Set<string>();
+  const deleted = new Set(edits.flatMap(edit => edit.replacement ? [] : edit.sources));
+  const receiptByMessage: Record<string, string> = Object.create(null);
+  const receipts: Record<string, string> = Object.create(null);
+  for (const node of Object.values(nodes)) {
+    for (const message of node.messages ?? []) {
+      for (const call of message.calls ?? []) {
+        calls.add(call);
+        if (Object.hasOwn(state.receiptByMessage ?? {}, message.id)) {
+          receiptByMessage[message.id] = receipts[call] = state.receiptByMessage![message.id];
+        } else if (deleted.has(node.id) && !node.complete && Object.hasOwn(state.receipts ?? {}, call)) {
+          receipts[call] = state.receipts![call];
+        }
+      }
+    }
+  }
   const omittedCalls = state.omittedCalls?.filter((call) => calls.has(call));
-  return { ...state, nodes, edits, receipts, omittedCalls };
+  return { ...state, nodes, edits, receipts, receiptByMessage, omittedCalls };
 }
