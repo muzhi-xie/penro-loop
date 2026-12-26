@@ -201,6 +201,79 @@ function inherited(group: Group, root: string, prefix: string): Entry[] {
   });
 }
 
+const BASE_CHANGE_FIELDS: ReadonlySet<string> = new Set(['start_id', 'end_id', 'text']);
+const EXPERIMENTAL_CHANGE_FIELDS: ReadonlySet<string> = new Set(['correction', 'override']);
+const CHANGE_ID_RE = /^[rx]\d{6,}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const own = (record: Record<string, unknown>, key: string): unknown =>
+  Object.hasOwn(record, key) ? record[key] : undefined;
+
+function formatGot(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'string') return JSON.stringify(value.length > 48 ? value.slice(0, 48) + '...' : value);
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return Array.isArray(value) ? 'array' : typeof value;
+}
+
+interface NormalizedChange {
+  readonly start_id: string;
+  readonly end_id: string;
+  readonly text: string | null;
+  readonly correction?: true;
+  readonly override?: true;
+}
+
+function normalizeChange(change: unknown, preset: Preset): NormalizedChange {
+  if (!isRecord(change)) {
+    throw Error(`Invalid change: expected an object with start_id and text (got ${formatGot(change)}).`);
+  }
+  const unknown = Object.keys(change).filter(
+    (k) => !BASE_CHANGE_FIELDS.has(k) && !EXPERIMENTAL_CHANGE_FIELDS.has(k),
+  );
+  if (unknown.length) {
+    const allowed =
+      preset === 'experimental' ? 'start_id, end_id, text, correction, override' : 'start_id, end_id, text';
+    const shown = unknown.slice(0, 3).map(formatGot);
+    const more = unknown.length > 3 ? `, +${unknown.length - 3} more` : '';
+    throw Error(`Invalid change: unknown field(s) ${shown.join(', ')}${more} (allowed: ${allowed}).`);
+  }
+  const readExperimentalFlag = (field: 'correction' | 'override'): true | undefined => {
+    const raw = own(change, field);
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'boolean') throw Error('Expected boolean correction or override');
+    if (!raw) return undefined;
+    if (preset !== 'experimental') {
+      throw Error(
+        `Invalid change: "${field}: true" requires the experimental preset (active preset: "${preset}"). Omit "${field}" to perform a standard replace.`,
+      );
+    }
+    return true;
+  };
+  const correction = readExperimentalFlag('correction');
+  const override = readExperimentalFlag('override');
+  const startId = own(change, 'start_id');
+  if (typeof startId !== 'string' || !CHANGE_ID_RE.test(startId)) {
+    throw Error(`Invalid change: start_id must be a current ID such as r000123 (got ${formatGot(startId)}).`);
+  }
+  const rawEndId = own(change, 'end_id');
+  const endId = rawEndId === undefined || rawEndId === null ? startId : rawEndId;
+  if (typeof endId !== 'string' || !CHANGE_ID_RE.test(endId)) {
+    throw Error(`Invalid change: end_id must be a current ID such as r000123 (got ${formatGot(endId)}).`);
+  }
+  const text = own(change, 'text');
+  if (
+    text !== null &&
+    (typeof text !== 'string' || !text.trim() || /<\/?penro_directory\b/.test(text))
+  )
+    throw Error('Supply nonempty plain summary text or null');
+  return { start_id: startId, end_id: endId, text, correction, override };
+}
+
 export function replaceRanges(
   core: Runtime,
   prefix: string,
@@ -229,37 +302,26 @@ export function replaceRanges(
     g.messages?.some((m) => m.role === 'user' && !isReceiptContent(m.content)),
   );
   const seen = new Set<string>();
-  const fields = ['start_id', 'end_id', 'text'];
-  if (preset === 'experimental') fields.push('correction', 'override');
-  const validated = changes.map((change) => {
-    if (
-      !change ||
-      Object.keys(change).some((k) => !fields.includes(k)) ||
-      ![change.start_id, change.end_id === undefined ? change.start_id : change.end_id].every(
-        (id) => typeof id === 'string' && /^[rx]\d{6,}$/.test(id),
-      )
-    )
-      throw Error('Invalid range');
-    const end = change.end_id ?? change.start_id;
-    const chosen = selectRange(ids, change.start_id, end).map((id) => groups[ids.indexOf(id)]);
+  const validated = changes.map((rawChange) => {
+    const change = normalizeChange(rawChange, preset);
+    const chosen = selectRange(ids, change.start_id, change.end_id).map((id) => groups[ids.indexOf(id)]);
     for (const group of chosen) {
       if (!group.complete || seen.has(group.id)) throw Error('Overlapping or incomplete groups');
       if (group === latest) throw Error('Latest user request is protected');
       seen.add(group.id);
     }
     if (
-      change.text !== null &&
-      (typeof change.text !== 'string' || !change.text.trim() || /<\/?penro_directory\b/.test(change.text))
+      (change.correction || change.override) &&
+      (chosen.length !== 1 || chosen[0].text === undefined || change.text === null || (change.correction && change.override))
     )
-      throw Error('Supply nonempty plain summary text or null');
-    const correction = preset === 'experimental' && Object.hasOwn(change, 'correction') ? change.correction : undefined;
-    const override = preset === 'experimental' && Object.hasOwn(change, 'override') ? change.override : undefined;
-    if ([correction, override].some((v) => v !== undefined && typeof v !== 'boolean'))
-      throw Error('Expected boolean correction or override');
-    if ((correction || override) &&
-        (chosen.length !== 1 || chosen[0].text === undefined || change.text === null || (correction && override)))
       throw Error('Choose one correction mode for a single summary');
-    return { chosen, text: change.text, correction, override, base: { start_id: change.start_id, end_id: end } };
+    return {
+      chosen,
+      text: change.text,
+      correction: change.correction,
+      override: change.override,
+      base: { start_id: change.start_id, end_id: change.end_id },
+    };
   });
   if (preset === 'experimental' && validated.some((v) => v.correction)) {
     if (validated.length !== 1) throw Error('Append one correction at a time');

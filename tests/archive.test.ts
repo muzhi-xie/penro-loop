@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { statSync, readlinkSync, symlinkSync, writeFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { PenroLoop, type Message } from '../src/spi.ts';
+import { PenroLoop, type Message, type Replacement } from '../src/spi.ts';
 import { recoverBody, readable } from '../src/structure-view.ts';
 import { session } from './session.ts';
 
@@ -99,5 +99,60 @@ test('ordinary prose about edits remains a protected request', (t) => {
       { id: 'receipt', role: 'user', content: '<penro_receipt>Deleted r123.</penro_receipt>' },
     ]);
     assert.throws(() => loop.replace([{ start_id: request.id, text: null }]), /Latest user request/);
+  }
+});
+
+test('replace normalizes false/null optional change fields without mutation and splits invalid change errors', (t) => {
+  const raw = (value: unknown) => value as Replacement;
+  for (const preset of ['paper-v1', 'latest', 'experimental'] as const) {
+    const loop = new PenroLoop({ ...session(t), preset });
+    const [a, b] = loop.sync([
+      { id: 'u1', role: 'user', content: 'old prompt' },
+      { id: 'a1', role: 'assistant', content: 'old verbose answer' },
+      { id: 'u2', role: 'user', content: 'current request' },
+    ]);
+
+    const strictChange = Object.freeze({
+      start_id: a.id,
+      end_id: null,
+      text: 'summary one',
+      correction: false,
+      override: false,
+    });
+    const first = loop.replace([raw(strictChange)]).messages;
+    assert.match(first[0].text!, /^summary one/);
+    assert.deepEqual(strictChange, { start_id: a.id, end_id: null, text: 'summary one', correction: false, override: false });
+
+    const nullFlags = Object.freeze({ start_id: b.id, text: 'summary two', correction: null, override: null });
+    const second = loop.replace([raw(nullFlags)]).messages;
+    assert.match(second[1].text!, /^summary two/);
+
+    for (const [bad, pattern] of [
+      [null, /Invalid change: expected an object with start_id and text \(got null\)/],
+      [['r000001'], /Invalid change: expected an object with start_id and text \(got array\)/],
+      [{ start_id: second[0].id, text: 'x', reason: 'cleanup' }, /Invalid change: unknown field\(s\) "reason" \(allowed: start_id, end_id, text/],
+      [{ start_id: 'r12', text: 'x' }, /Invalid change: start_id must be a current ID such as r000123 \(got "r12"\)/],
+      [{ start_id: second[0].id, end_id: 'r12', text: 'x' }, /Invalid change: end_id must be a current ID such as r000123 \(got "r12"\)/],
+      [{ start_id: second[0].id, text: 'x', correction: 'yes' }, /Expected boolean correction or override/],
+      [{ start_id: second[0].id, text: 'x', override: 1 }, /Expected boolean correction or override/],
+    ] as const) assert.throws(() => loop.replace([raw(bad)]), pattern);
+
+    if (preset !== 'experimental') {
+      for (const field of ['correction', 'override'] as const) {
+        assert.throws(
+          () => loop.replace([{ start_id: second[0].id, text: 'x', [field]: true }]),
+          new RegExp(`Invalid change: "${field}: true" requires the experimental preset \\(active preset: "${preset}"\\)`),
+        );
+      }
+    } else {
+      assert.throws(
+        () => loop.replace([{ start_id: second[0].id, text: 'x', correction: true, override: true }]),
+        /Choose one correction mode for a single summary/,
+      );
+      const corrected = loop.replace([{ start_id: second[0].id, text: 'fact fix', correction: true, override: false }]).messages;
+      assert.match(corrected.at(-1)!.text!, /Correction.*fact fix/);
+      const rewritten = loop.replace([{ start_id: second[0].id, text: 'longer rewrite text', correction: false, override: true }]).messages;
+      assert.match(rewritten[0].text!, /^longer rewrite text/);
+    }
   }
 });
