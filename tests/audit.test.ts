@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runPython } from '../scripts/python.ts';
 import { session } from './session.ts';
 
 function fixture(t: TestContext) {
@@ -20,7 +21,7 @@ function fixture(t: TestContext) {
   write('package.json', JSON.stringify(manifest));
   write('package-lock.json', JSON.stringify({ packages: { '': {} } }));
   function run(history = '', args: string[] = [], terms?: string) {
-    return spawnSync('python3', ['-B', '-c', `
+    return runPython(['-B', '-c', `
 import sys
 from pathlib import Path
 from scripts import security_audit as audit
@@ -28,7 +29,6 @@ audit.ROOT = Path(sys.argv[1]).resolve()
 audit.git = lambda *args: "" if args[0] == "ls-files" else sys.argv[2]
 sys.exit(audit.main(sys.argv[3:]))
 `, root, history, ...args], {
-      encoding: 'utf8',
       env: { ...process.env, PENRO_AUDIT_DENYLIST_FILE: terms },
     });
   }
@@ -124,13 +124,13 @@ test('git commit attribution emails are allowed while code emails and denylist t
     assert.equal(res.status, 0, res.stderr);
   };
   const audit = (args: string[] = []) =>
-    spawnSync('python3', ['-B', '-c', `
+    runPython(['-B', '-c', `
 import sys
 from pathlib import Path
 from scripts import security_audit as audit
 audit.ROOT = Path(sys.argv[1]).resolve()
 sys.exit(audit.main(sys.argv[2:]))
-`, root, ...args], { encoding: 'utf8' });
+`, root, ...args]);
 
   git(['init', '-q']);
   git(['add', '.']);

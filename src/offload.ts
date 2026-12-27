@@ -30,9 +30,12 @@ export function offload(
     )
       return;
   }
+  const cmdPosix = command.replaceAll('\\', '/');
+  const rootPosix = root.replaceAll('\\', '/').replace(/\/$/, '');
   const archive =
     toolName === 'bash' &&
-    (/(?:^|[\s"'=:/])(?:\.penro\/(?:[^/\s]+\/)?(?:history\.txt|catalog\/)|tool-out\/)/.test(command) ||
+    (/(?:^|[\s"'=:/])(?:\.penro\/(?:[^/\s]+\/)?(?:history\.txt|catalog\/)|tool-out\/)/.test(cmdPosix) ||
+      cmdPosix.includes(rootPosix + '/') ||
       command.includes(root + sep));
   const base = read || archive ? POLICY_PRIORS.DEFAULT_READ_HARD_CAP : engine.getBashIngressThresholdTokens();
   const threshold = event.isError ? Math.max(POLICY_PRIORS.ERROR_INGRESS_FLOOR_TOKENS, base) : base;
