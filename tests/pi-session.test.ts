@@ -6,7 +6,8 @@ import { PenroLoop, sessionDirectory } from '../src/spi.ts';
 import { createPiExtension } from '../integrations/pi.ts';
 import { PiSession } from '../integrations/pi-session.ts';
 import { defaults } from '../integrations/pi-settings.ts';
-import { refresh, runCommand, type PiDisplay } from '../integrations/pi-ui.ts';
+import { noticeKind, refresh, runCommand, type PiDisplay } from '../integrations/pi-ui.ts';
+import { findResult } from '../integrations/pi-tools.ts';
 import { session } from './session.ts';
 
 test('session totals continue after reopen without replaying usage or edits', t => {
@@ -190,4 +191,33 @@ test('oversized cache file is ignored cleanly and Pi adapter preserves counters 
   hooks.session_start({}, ctx);
   assert.equal(core.status().local_compaction_count, 1);
   assert.equal(core.status().savedTokens, before.savedTokens);
+});
+
+test('Pi notice classification and lookup self_id follow core header and open tail semantics', t => {
+  assert.equal(noticeKind(undefined), '');
+  assert.equal(
+    noticeKind('<penro_notice>\nContext space is low (~3.0K before host automatic compaction): compress obsolete completed work now.\n</penro_notice>'),
+    'urgent',
+  );
+  assert.equal(
+    noticeKind('<penro_notice>\nContext cleanup is worthwhile now: compress clearly obsolete work blocks.\nCurrent context map (in order; K = thousand tokens):\nr000001  user  1.0K  urgent fix needed\n</penro_notice>'),
+    'notice',
+  );
+
+  // Reused tool call ID resolves the active incomplete tail group rather than an earlier completed group,
+  // and excludes calls that already received a tool result in a parallel batch.
+  const core = new PenroLoop(session(t));
+  core.sync([
+    { id: 'u1', role: 'user', content: 'early work' },
+    { id: 'a1', role: 'assistant', content: 'old step', calls: ['dup-id'] },
+    { id: 't1', role: 'tool', content: 'old result', resultFor: 'dup-id' },
+    { id: 'u2', role: 'user', content: 'current work' },
+    { id: 'a2', role: 'assistant', content: 'parallel calls', calls: ['dup-id', 'done-id'] },
+    { id: 't2', role: 'tool', content: 'done result', resultFor: 'done-id' },
+  ]);
+  const tailId = core.view().at(-1)!.id;
+  const openLookup = findResult(core, 'dup-id', ['early work']);
+  assert.equal(openLookup.details.self_id, tailId);
+  assert.match(openLookup.content[0].text, new RegExp(`^self_id: ${tailId}\\n`));
+  assert.equal(findResult(core, 'done-id', ['early work']).details.self_id, undefined);
 });

@@ -13,8 +13,9 @@ import {
   type Replacement,
 } from '../src/spi.ts';
 import type { Preset } from '../src/presets.ts';
-import { summaryMessage, receiptMessage } from '../src/prompts.ts';
-import { formatHits } from '../src/lookup.ts';
+import { classifyNoticeKind, type NoticeKind } from '../src/context-map.ts';
+import { activeContextInstructions, summaryMessage, receiptMessage } from '../src/prompts.ts';
+import { findOpenCallNode, formatLookupText } from '../src/lookup.ts';
 import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { textBlocks } from '../src/content.ts';
 import { qualifyModelId } from '../src/policy-types.ts';
@@ -74,7 +75,7 @@ interface SessionState {
   window: number;
   usableWindow?: number;
   model?: string;
-  noticeKind: '' | 'notice' | 'urgent';
+  noticeKind: NoticeKind;
   lastAction: string;
   nodeCount: number;
   summaryCount: number;
@@ -149,10 +150,6 @@ function isPenroNotice(message: Host): boolean {
 
 function isPenroDeleted(message: Host): boolean {
   return message?.source?.kind === PLUGIN_SOURCE_KIND && message?.source?.isDeleted === true;
-}
-
-function isUrgentNoticeText(text: string): boolean {
-  return /\bContext space is low\b|\burgent\b/i.test(text);
 }
 
 const PROTECTED_HOST_SOURCE_KINDS = new Set([
@@ -985,10 +982,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         }
         const state = stateFor(session);
         if (state.frozen) return '';
-        return (
-          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${state.core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
-          (state.core.fidelityContract ? '\n' + state.core.fidelityContract : '')
-        );
+        return activeContextInstructions(state.core.archive, state.core.fidelityContract);
       },
     });
 
@@ -1094,7 +1088,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
 
       const transient = state.core.buildTransientNotice(state.newTurn);
       state.newTurn = false;
-      const nextKind: '' | 'notice' | 'urgent' = !transient ? '' : isUrgentNoticeText(transient) ? 'urgent' : 'notice';
+      const nextKind = classifyNoticeKind(transient);
       const prevKind = state.noticeKind;
       state.noticeKind = nextKind;
       if (!transient) return decision;
@@ -1194,8 +1188,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         const before = syncSessionMessages(session, state);
 
         if (parsed.action === 'find') {
-          const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
-          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(parsed.queries as string[])) || 'No matching current groups.'}`;
+          const self = findOpenCallNode(before, String(exec.callId));
+          const text = formatLookupText(self?.id, state.core.find(parsed.queries as string[]));
           return {
             status: 'context_lookup',
             text,

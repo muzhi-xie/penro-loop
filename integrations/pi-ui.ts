@@ -1,3 +1,4 @@
+import { classifyNoticeKind, type NoticeKind } from '../src/context-map.ts';
 import type { PenroLoop, Replacement } from '../src/spi.ts';
 import { footer, type Preferences } from './pi-settings.ts';
 
@@ -6,7 +7,7 @@ export type PiDisplay = {
   status(core: PenroLoop): ReturnType<PenroLoop['status']>;
   prefs: Preferences;
   panel: boolean;
-  noticeKind: '' | 'notice' | 'urgent';
+  noticeKind: NoticeKind;
   action: string;
 };
 
@@ -14,8 +15,8 @@ function tokens(n: number) {
   return n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + 'K';
 }
 
-export function noticeKind(text?: string): PiDisplay['noticeKind'] {
-  return !text ? '' : /\burgent\b/i.test(text) ? 'urgent' : 'notice';
+export function noticeKind(text?: string): NoticeKind {
+  return classifyNoticeKind(text);
 }
 
 export function offloadAction(savedTokens: number) {

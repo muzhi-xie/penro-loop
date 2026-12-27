@@ -1101,3 +1101,54 @@ test('DSH preserves provider identity when resolving GPT-6.2+ active-work hyster
   await runPreStep(copilotAgent, [userMsg('hi')], 1, 1);
   assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 2, 'requestContext model without provider must retain matching github-copilot provider');
 });
+
+test('DSH shares core notice classification and open-tail lookup self_id semantics with Pi', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, runPreStep, emitSync, routes } = createFakeCordis();
+  let capturedCore: any;
+  createDshPlugin({ dshHome: directory, tokenEstimator: (s) => s.length, onCore: (core) => (capturedCore = core) }).apply(ctx);
+  const penroTool = tools.get('penro_context')!;
+  const session = new FakeDshSession('dsh-shared-semantics', workspace, (s, ev) => emitSync('session/event', s, ev), 128000, 'gpt-5.4');
+  ctx.sessions = new Map([[session.id, session]]);
+  const agent = { session, options: { provider: 'openai', model: 'gpt-5.4' } };
+
+  // Ordinary cleanup notice whose user snippet contains "urgent" must classify as ordinary "notice", not "urgent".
+  session.append('user/message', userMsg('urgent fix checklist'), { surfaceOp: 'append' });
+  session.append('assistant/message', { turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'w'.repeat(24000) }]) }, { surfaceOp: 'append' });
+  session.append('user/message', userMsg('next task'), { surfaceOp: 'append' });
+  await runPreStep(agent, [userMsg('next task')], 2, 1);
+  capturedCore.recordUsage({ input: 28000, output: 100 });
+  let emittedNotice = '';
+  for (let step = 2; step <= 40; step++) {
+    const decision = await runPreStep(agent, [], 2, step);
+    const tail = decision?.messages?.at(-1);
+    const text = typeof tail?.content === 'string'
+      ? tail.content
+      : Array.isArray(tail?.content)
+        ? tail.content.map((b: any) => b?.text ?? '').join('\n')
+        : '';
+    if (text.includes('<penro_notice>')) {
+      emittedNotice = text;
+      break;
+    }
+  }
+  assert.match(emittedNotice, /Context cleanup is worthwhile now/);
+  assert.match(emittedNotice, /urgent fix checklist/i);
+  const statusRoute = routes.get('/api/penro-loop/status')!;
+  const snap = await callRoute(statusRoute, 'GET', `/api/penro-loop/status?sessionId=${session.id}`);
+  assert.equal(snap.json.noticeKind, 'notice');
+
+  // Reused call ID resolves only the active open tail group, not an earlier completed group.
+  session.append('assistant/message', { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: 'reused-find', name: 'bash', arguments: '{}' }]) }, { surfaceOp: 'append' });
+  session.append('tool/result', { turn: 2, step: 2, message: toolResultMsg('reused-find', 'old done output') }, { surfaceOp: 'append' });
+  session.append('user/message', userMsg('follow up'), { surfaceOp: 'append' });
+  session.append(
+    'assistant/message',
+    { turn: 3, step: 1, message: assistantMsg([{ type: 'tool-call', id: 'reused-find', name: 'penro_context', arguments: JSON.stringify({ action: 'find', queries: ['urgent fix'] }) }]) },
+    { surfaceOp: 'append' },
+  );
+  const lookup = await penroTool.execute({ action: 'find', queries: ['urgent fix'] }, { callId: 'reused-find', agent });
+  const tailId = capturedCore.view().at(-1).id;
+  assert.equal(lookup.self_id, tailId);
+  assert.match(lookup.text, new RegExp(`^self_id: ${tailId}\\n`));
+});
