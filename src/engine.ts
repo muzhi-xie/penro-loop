@@ -413,6 +413,8 @@ export class UnifiedExpectedValueEngine {
     for (const node of decision.inventory.completedNodes) this.lastPools.set(node.id, 'done');
     for (const node of decision.inventory.summaryNodes) this.lastPools.set(node.id, 'fold');
     if (decision.removableTokens > 0) this.lastDecisionRemovableTokens = decision.removableTokens;
+    const foldOnly = decision.foldOnlyAuthorized;
+    if (!decision.shouldNotify) return;
     const map = buildNaturalContextMap(
       nodes,
       singleStageSplitMin,
@@ -422,8 +424,6 @@ export class UnifiedExpectedValueEngine {
       decision.protectedTailStartId,
       true,
     );
-    const foldOnly = decision.foldOnlyAuthorized;
-    if (!decision.shouldNotify) return;
     const headroom =
       this.options.unified.pricingCliffTokens !== undefined && decision.mode === 'cliff'
         ? this.options.unified.pricingCliffTokens - this.latest

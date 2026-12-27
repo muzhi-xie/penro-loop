@@ -1,4 +1,14 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { currentIds, type Node, type State } from './messages.ts';
@@ -52,16 +62,22 @@ export class Storage {
     }
   }
 
-  private appendEvent(event: Event): void {
-    appendFileSync(join(this.directory, 'history.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 });
-    this.accept(structuredClone(event));
+  private appendEvents(events: Event[]): void {
+    if (!events.length) return;
+    const payload = events.map((event) => JSON.stringify(event) + '\n').join('');
+    appendFileSync(join(this.directory, 'history.jsonl'), payload, { mode: 0o600 });
+    for (const event of events) this.accept(structuredClone(event));
   }
 
-  private remember(node: Node): string {
+  private stageNode(node: Node, staged: Map<string, Node>, batch: Event[]): string {
     const { commit, ...withoutCommit } = node;
     const encoded = JSON.stringify(withoutCommit);
     const key = createHash('sha256').update(encoded).digest('hex');
-    if (!this.facts.has(key)) this.appendEvent({ kind: 'fact', key, node: JSON.parse(encoded) });
+    if (!this.facts.has(key) && !staged.has(key)) {
+      const parsed = JSON.parse(encoded) as Node;
+      staged.set(key, parsed);
+      batch.push({ kind: 'fact', key, node: parsed });
+    }
     return key;
   }
 
@@ -86,16 +102,26 @@ export class Storage {
   }
 
   append(state: State, added: Node[]): void {
+    const batch: Event[] = [];
+    const staged = new Map<string, Node>();
+    const stagedOriginals = new Map<string, string>();
     for (const node of added) {
-      const key = this.remember(node);
-      if (this.originals.get(node.id) !== key) this.appendEvent({ kind: 'original', id: node.id, key });
+      const key = this.stageNode(node, staged, batch);
+      const prevKey = stagedOriginals.get(node.id) ?? this.originals.get(node.id);
+      if (prevKey !== key) {
+        stagedOriginals.set(node.id, key);
+        batch.push({ kind: 'original', id: node.id, key });
+      }
     }
-    this.publish(state);
+    const value = { session: state.session, nextId: state.nextId, base: [...state.base] };
+    if (JSON.stringify(value) !== JSON.stringify(this.live)) batch.push({ kind: 'live', value });
+    this.appendEvents(batch);
+    this.publishCache(state.session);
   }
 
   publish(state: State): void {
     const value = { session: state.session, nextId: state.nextId, base: [...state.base] };
-    if (JSON.stringify(value) !== JSON.stringify(this.live)) this.appendEvent({ kind: 'live', value });
+    if (JSON.stringify(value) !== JSON.stringify(this.live)) this.appendEvents([{ kind: 'live', value }]);
     this.publishCache(state.session);
   }
 
@@ -111,24 +137,36 @@ export class Storage {
     };
     const text = JSON.stringify(value, null, 2) + '\n',
       file = join(this.directory, 'active.json');
-    if (!existsSync(file) || readFileSync(file, 'utf8') !== text) writeFileSync(file, text, { mode: 0o600 });
+    if (!existsSync(file) || readFileSync(file, 'utf8') !== text) {
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        writeFileSync(tmp, text, { mode: 0o600 });
+        renameSync(tmp, file);
+      } catch (error) {
+        try { rmSync(tmp, { force: true }); } catch {}
+        throw error;
+      }
+    }
   }
 
   commit(candidate: State, _summaries: Node[], _message = 'Replace context'): string {
     const { nodes, commit, ...meta } = candidate;
-    const refs = Object.fromEntries(Object.entries(nodes).map(([id, node]) => [id, this.remember(node)]));
+    const batch: Event[] = [];
+    const staged = new Map<string, Node>();
+    const refs = Object.fromEntries(Object.entries(nodes).map(([id, node]) => [id, this.stageNode(node, staged, batch)]));
     const id = `v${String(this.lastVersion + 1).padStart(6, '0')}`;
-    this.appendEvent({
+    batch.push({
       kind: 'version',
       value: { id, parent: this.active, meta: structuredClone(meta), refs },
     });
+    this.appendEvents(batch);
     return id;
   }
 
   activate(commit: string): void {
     const value = this.saved.get(commit);
     if (!value) throw new Error(`Unknown saved version: ${commit}`);
-    this.appendEvent({ kind: 'adopt', version: commit });
+    this.appendEvents([{ kind: 'adopt', version: commit }]);
     this.publishCache(this.live?.session ?? value.meta.session);
   }
 
@@ -180,13 +218,18 @@ export class Storage {
       throw Error('Fork destination is not empty');
     // A fact in the log is readable even when no visible version refers to it.
     // Write only selected revisions, then retain ancestors wholly contained in them.
-    for (const node of Object.values(state.nodes)) this.remember(node);
+    const batch: Event[] = [];
+    const staged = new Map<string, Node>();
+    for (const node of Object.values(state.nodes)) this.stageNode(node, staged, batch);
+    let activeId = this.active;
     for (const id of parent.chain(state.origin?.commit)) {
       const version = parent.saved.get(id)!;
-      if (!Object.values(version.refs).every((key) => this.facts.has(key))) continue;
-      this.appendEvent({ kind: 'version', value: { ...version, parent: this.active } });
-      this.appendEvent({ kind: 'adopt', version: id });
+      if (!Object.values(version.refs).every((key) => this.facts.has(key) || staged.has(key))) continue;
+      batch.push({ kind: 'version', value: { ...version, parent: activeId } });
+      batch.push({ kind: 'adopt', version: id });
+      activeId = id;
     }
+    this.appendEvents(batch);
     this.append(
       state,
       Object.values(state.nodes).filter((node) => node.messages),

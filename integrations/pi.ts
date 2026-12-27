@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, openSync, closeSync, readFileSync, readSync } from 'node:fs';
+import { existsSync, openSync, closeSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { defaults, loadPreferences, settings, starline } from './pi-settings.ts';
@@ -138,19 +138,81 @@ export function phantomLengthThreshold(
     .join('');
   return thinking.length < 1000 && text.length < 64 && hasRoom(messages, window, estimate);
 }
+function projectionEntries(ctx: Host): Host[] {
+  const sm = ctx.sessionManager;
+  const projEntries = sm?.buildSessionProjection?.()?.entries;
+  if (Array.isArray(projEntries)) return projEntries;
+  const branch = sm?.getBranch?.();
+  if (!Array.isArray(branch)) return [];
+  let lastComp = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    if (branch[i]?.type === 'compaction') {
+      lastComp = i;
+      break;
+    }
+  }
+  const out: Host[] = [];
+  const pushRow = (row: Host) => {
+    if (row?.type === 'message' && row.message) {
+      out.push({ sourceEntry: { id: row.id }, messages: [row.message] });
+    } else if (row?.type === 'custom_message') {
+      out.push({
+        sourceEntry: { id: row.id },
+        messages: [
+          {
+            role: 'custom',
+            ...(row.customType !== undefined ? { customType: row.customType } : {}),
+            content: row.content,
+            ...(row.display !== undefined ? { display: row.display } : {}),
+            ...(row.details !== undefined ? { details: row.details } : {}),
+            ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+          },
+        ],
+      });
+    } else if (row?.type === 'branch_summary') {
+      out.push({
+        sourceEntry: { id: row.id },
+        messages: [
+          {
+            role: 'branchSummary',
+            summary: String(row.summary ?? ''),
+            ...(row.fromId !== undefined ? { fromId: row.fromId } : {}),
+            ...(row.timestamp !== undefined ? { timestamp: row.timestamp } : {}),
+          },
+        ],
+      });
+    }
+  };
+  if (lastComp >= 0) {
+    const comp = branch[lastComp];
+    if (typeof comp.summary === 'string') {
+      out.push({ sourceEntry: { id: comp.id }, messages: [{ role: 'compactionSummary', summary: comp.summary }] });
+    }
+    let start = lastComp + 1;
+    if (typeof comp.firstKeptEntryId === 'string') {
+      const found = branch.findIndex((r: Host) => r?.id === comp.firstKeptEntryId);
+      if (found >= 0) start = found;
+    }
+    for (let i = start; i < branch.length; i++) {
+      if (i !== lastComp) pushRow(branch[i]);
+    }
+  } else {
+    for (const row of branch) pushRow(row);
+  }
+  return out;
+}
 function projection(ctx: Host): AgentMessage[] | undefined {
   const sm = ctx.sessionManager;
-  return (
-    sm?.buildSessionProjection?.()?.messages ??
-    sm?.buildSessionContext?.()?.messages ??
-    sm?.getBranch?.()?.flatMap((e: Host) => (e.type === 'message' ? [e.message] : []))
-  );
+  const fromProj = sm?.buildSessionProjection?.()?.messages ?? sm?.buildSessionContext?.()?.messages;
+  if (Array.isArray(fromProj)) return fromProj;
+  const entries = projectionEntries(ctx);
+  return entries.length ? entries.flatMap((e: Host) => e.messages ?? []) : undefined;
 }
 // Match cloned context messages by content and occurrence, then use persisted
 // entry IDs so equal messages stay distinct after host compaction or branching.
 function identities(ctx: Host) {
   const ids = new Map<string, string[]>();
-  for (const entry of ctx.sessionManager?.buildSessionProjection?.()?.entries ?? []) {
+  for (const entry of projectionEntries(ctx)) {
     if (!entry.sourceEntry?.id) continue;
     entry.messages?.forEach((m: AgentMessage, i: number) => {
       const key = messageKey(m),
@@ -160,6 +222,66 @@ function identities(ctx: Host) {
     });
   }
   return ids;
+}
+function liveEntryMessageIds(ctx: Host): { liveIds: Set<string>; entryIds: string[] } | undefined {
+  const entries = projectionEntries(ctx);
+  if (!entries.length) return undefined;
+  const liveIds = new Set<string>();
+  const entryIds: string[] = [];
+  for (const entry of entries) {
+    const id = entry?.sourceEntry?.id;
+    if (typeof id !== 'string' || !id) return undefined;
+    const msgs: AgentMessage[] = Array.isArray(entry.messages) ? entry.messages : [];
+    if (!msgs.length) continue;
+    let added = false;
+    msgs.forEach((m, i) => {
+      if (m?.role === 'system' && !liveIds.size) return;
+      liveIds.add(`${id}:${i}`);
+      added = true;
+    });
+    if (added) entryIds.push(id);
+  }
+  return liveIds.size ? { liveIds, entryIds } : undefined;
+}
+function nodeCoveredByLive(
+  core: PenroLoop,
+  nodeId: string,
+  liveIds: ReadonlySet<string>,
+  seen = new Set<string>(),
+): boolean {
+  if (seen.has(nodeId)) return true;
+  seen.add(nodeId);
+  const node = core.historicalNode(nodeId);
+  if (!node) return false;
+  if (node.hostKey !== undefined) return liveIds.has(node.hostKey);
+  if (node.messages?.length) return node.messages.every((m) => liveIds.has(m.id));
+  // Zero-source tail corrections follow their anchor node; other summaries require all sources covered.
+  return !node.sources.length || node.sources.every((srcId) => nodeCoveredByLive(core, srcId, liveIds, seen));
+}
+function isArchiveCompatibleWithLive(
+  core: PenroLoop,
+  liveIds: ReadonlySet<string>,
+  checkRawNodes = false,
+): boolean {
+  for (const node of core.view()) {
+    if (node.hostKey !== undefined) {
+      if (!liveIds.has(node.hostKey)) return false;
+      continue;
+    }
+    if (node.text !== undefined) {
+      if (!nodeCoveredByLive(core, node.id, liveIds)) return false;
+      continue;
+    }
+    if (checkRawNodes && node.messages?.length) {
+      if (node.messages.some((m) => !liveIds.has(m.id))) return false;
+    }
+  }
+  return true;
+}
+function findSummaryKey(ctx: Host, savedId: string): string {
+  const entry = projectionEntries(ctx).find((row: Host) => row?.sourceEntry?.id === savedId);
+  const idx = entry?.messages?.findIndex((m: AgentMessage) => m?.role === 'compactionSummary');
+  return `${savedId}:${idx !== undefined && idx >= 0 ? idx : 0}`;
 }
 function previousSession(path: string) {
   const fd = openSync(path, 'r');
@@ -308,11 +430,14 @@ export function createPiExtension(options: PiOptions = {}) {
       prefs: defaults, panel: false, noticeKind: '', action: '',
     };
     try { display.prefs = loadPreferences(file); } catch { /* Never block session startup on UI settings. */ }
-    let pendingPrefix: { core: PenroLoop; ids: string[]; kept: string } | undefined;
+    let pendingPrefix:
+      | { core: PenroLoop; ids: string[]; kept: string; fallback?: { ids: string[]; kept: string } }
+      | undefined;
     let pendingInstructionsNotice: PendingInstructionsNotice | undefined;
     let beforeProviderRequestObserved = false;
     let active: PenroLoop | undefined,
       identity = '',
+      activeBaseSession = '',
       newTurn = false,
       lastAssistant: string | undefined;
     function modelSettingsFor(ctx: Host, model = ctx.model) {
@@ -328,10 +453,93 @@ export function createPiExtension(options: PiOptions = {}) {
         },
       };
     }
-    function coreFor(ctx: Host, start?: Host) {
+    function activateSession(sessionId: string, directory: string, workspace: string, settings: Host) {
+      active = new PiSession({ ...options, session: sessionId, directory, workspace, ...settings });
+      identity = directory;
+      pendingInstructionsNotice = undefined;
+      display.noticeKind = '';
+      display.action = '';
+      lastAssistant = undefined;
+      newTurn = false;
+      options.onCore?.(active);
+      return active;
+    }
+    const activeBranchFile = (baseDir: string) => join(baseDir, 'active-branch.txt');
+    const readSavedBranch = (baseDir: string): string | undefined => {
+      try {
+        const file = activeBranchFile(baseDir);
+        if (!existsSync(file)) return undefined;
+        const id = readFileSync(file, 'utf8').trim();
+        return id && !/[\\/]/.test(id) && id !== '.' && id !== '..' ? id : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const writeSavedBranch = (baseDir: string, branchSession?: string) => {
+      try {
+        const file = activeBranchFile(baseDir);
+        if (!branchSession) rmSync(file, { force: true });
+        else if (existsSync(baseDir)) writeFileSync(file, branchSession + '\n', { mode: 0o600 });
+      } catch {
+        // Best-effort branch continuity marker; never block session execution.
+      }
+    };
+    function pickCleanBranchArchive(
+      baseSession: string,
+      dirFor: (id: string) => string,
+      live: { liveIds: Set<string>; entryIds: string[] },
+      workspace: string,
+      settings: Host,
+      checkRawNodes = false,
+    ): PenroLoop {
+      const baseDir = dirFor(baseSession);
+      if (identity !== baseDir && existsSync(join(baseDir, 'history.jsonl'))) {
+        try {
+          const baseCandidate = new PenroLoop({ ...options, session: baseSession, directory: baseDir, workspace, ...settings });
+          if (isArchiveCompatibleWithLive(baseCandidate, live.liveIds, checkRawNodes)) {
+            writeSavedBranch(baseDir, undefined);
+            return activateSession(baseSession, baseDir, workspace, settings);
+          }
+        } catch {}
+      }
+      const savedBranch = readSavedBranch(baseDir);
+      if (savedBranch && savedBranch !== baseSession) {
+        const savedDir = dirFor(savedBranch);
+        if (identity !== savedDir && existsSync(join(savedDir, 'history.jsonl'))) {
+          try {
+            const savedCandidate = new PenroLoop({ ...options, session: savedBranch, directory: savedDir, workspace, ...settings });
+            if (isArchiveCompatibleWithLive(savedCandidate, live.liveIds, checkRawNodes)) {
+              return activateSession(savedBranch, savedDir, workspace, settings);
+            }
+          } catch {}
+        }
+      }
+      // Simple reset on incompatible /tree branches: open a clean branch-scoped archive so old-branch
+      // summaries never leak into the new branch, and record it so reloading on this branch stays continuous.
+      const tag = createHash('sha256').update(live.entryIds.join('\0')).digest('hex').slice(0, 12);
+      let branchSession = `${baseSession}__b_${tag}`;
+      let branchDir = dirFor(branchSession);
+      if (existsSync(join(branchDir, 'history.jsonl'))) {
+        try {
+          const existing = new PenroLoop({ ...options, session: branchSession, directory: branchDir, workspace, ...settings });
+          if (!isArchiveCompatibleWithLive(existing, live.liveIds, true)) {
+            branchSession = `${baseSession}__b_${randomUUID().slice(0, 12)}`;
+            branchDir = dirFor(branchSession);
+          }
+        } catch {
+          branchSession = `${baseSession}__b_${randomUUID().slice(0, 12)}`;
+          branchDir = dirFor(branchSession);
+        }
+      }
+      const created = activateSession(branchSession, branchDir, workspace, settings);
+      writeSavedBranch(baseDir, branchSession);
+      return created;
+    }
+    function coreFor(ctx: Host, start?: Host, opts?: { fromTreeSwitch?: boolean; skipBranchCheck?: boolean }) {
       const session =
         ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
       const { agentDir, settings } = modelSettingsFor(ctx);
+      const workspace = ctx.cwd ?? process.cwd();
       const dirFor = (id: string) =>
         sessionDirectory(
           agentDir,
@@ -339,36 +547,68 @@ export function createPiExtension(options: PiOptions = {}) {
           options.storageRoot,
         );
       const directory = dirFor(session);
-      if (!active || identity !== directory) {
-        const workspace = ctx.cwd ?? process.cwd();
+      const live = opts?.skipBranchCheck ? undefined : liveEntryMessageIds(ctx);
+      if (!active || activeBaseSession !== session) {
         if (
           start?.reason === 'fork' &&
           start.previousSessionFile &&
           !existsSync(join(directory, 'history.jsonl'))
         ) {
-          const entries = ctx.sessionManager?.buildSessionProjection?.()?.entries ?? [];
+          const entries = projectionEntries(ctx);
           const last = entries.findLast((e: Host) => e.sourceEntry?.id && e.messages?.length);
           const parent = last && previousSession(start.previousSessionFile);
           if (parent && existsSync(join(dirFor(parent), 'history.jsonl'))) {
-            const source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
-            source.fork({
-              session,
-              directory,
-              workspace,
-              point: { through: last.sourceEntry.id + ':' + (last.messages.length - 1) },
-            });
+            try {
+              const source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
+              if (!live || isArchiveCompatibleWithLive(source, live.liveIds, false)) {
+                source.fork({
+                  session,
+                  directory,
+                  workspace,
+                  point: { through: last.sourceEntry.id + ':' + (last.messages.length - 1) },
+                });
+              }
+            } catch {
+              // If parent history belongs to an incompatible branch, start a clean forked archive.
+            }
           }
         }
-        active = new PiSession({ ...options, session, directory, workspace, ...settings });
-        identity = directory;
-        pendingInstructionsNotice = undefined;
-        display.noticeKind = '';
-        display.action = '';
-        lastAssistant = undefined;
-        newTurn = false;
-        options.onCore?.(active);
-      } else active.updateModel(settings);
-      return active;
+        activeBaseSession = session;
+        const savedBranch = live && start?.reason !== 'fork' ? readSavedBranch(directory) : undefined;
+        if (savedBranch && savedBranch !== session) {
+          const savedDir = dirFor(savedBranch);
+          if (existsSync(join(savedDir, 'history.jsonl'))) {
+            try {
+              const savedCandidate = new PenroLoop({ ...options, session: savedBranch, directory: savedDir, workspace, ...settings });
+              if (isArchiveCompatibleWithLive(savedCandidate, live!.liveIds, true)) {
+                return activateSession(savedBranch, savedDir, workspace, settings);
+              }
+            } catch {}
+          }
+        }
+        activateSession(session, directory, workspace, settings);
+        if (live && !isArchiveCompatibleWithLive(active!, live.liveIds, Boolean(opts?.fromTreeSwitch))) {
+          return pickCleanBranchArchive(session, dirFor, live, workspace, settings, Boolean(opts?.fromTreeSwitch));
+        }
+        if (savedBranch) writeSavedBranch(directory, undefined);
+      } else {
+        // When returning via /tree from a shorter prefix branch back to the base branch tip,
+        // restore the base archive so original summaries resume cleanly.
+        if (opts?.fromTreeSwitch && live && identity !== directory && existsSync(join(directory, 'history.jsonl'))) {
+          try {
+            const baseCandidate = new PenroLoop({ ...options, session, directory, workspace, ...settings });
+            if (isArchiveCompatibleWithLive(baseCandidate, live.liveIds, true)) {
+              writeSavedBranch(directory, undefined);
+              return activateSession(session, directory, workspace, settings);
+            }
+          } catch {}
+        }
+        if (live && !isArchiveCompatibleWithLive(active, live.liveIds, Boolean(opts?.fromTreeSwitch))) {
+          return pickCleanBranchArchive(session, dirFor, live, workspace, settings, Boolean(opts?.fromTreeSwitch));
+        }
+        active.updateModel(settings);
+      }
+      return active!;
     }
     function on(name: string, fn: (e: Host, ctx: Host) => unknown) {
       try {
@@ -382,6 +622,7 @@ export function createPiExtension(options: PiOptions = {}) {
             'turn_end',
             'model_select',
             'session_shutdown',
+            'session_tree',
           ].includes(name)
         )
           throw error;
@@ -424,6 +665,14 @@ export function createPiExtension(options: PiOptions = {}) {
       display.panel = false;
       ctx.ui?.setStatus?.('penro-loop', undefined);
       ctx.ui?.setWidget?.('penro-loop', undefined);
+    });
+    on('session_tree', (_, ctx) => {
+      pendingInstructionsNotice = undefined;
+      pendingPrefix = undefined;
+      const core = coreFor(ctx, undefined, { fromTreeSwitch: true });
+      const messages = projection(ctx);
+      if (messages) exchange(messages, core, ctx);
+      refresh(ctx, core, display);
     });
     on('before_agent_start', (event, ctx) => {
       pendingInstructionsNotice = undefined;
@@ -518,6 +767,8 @@ export function createPiExtension(options: PiOptions = {}) {
       refresh(ctx, core, display);
     });
     on('tool_result', (e, ctx) => {
+      // Skip nested sub-tool executions (e.g. Pi codemode) so structured results stay intact.
+      if (e?.parentToolCallId !== undefined && e.parentToolCallId !== null && e.parentToolCallId !== '') return;
       const parts = blocks(e),
         text = toolText(parts);
       if (!text) return;
@@ -537,13 +788,106 @@ export function createPiExtension(options: PiOptions = {}) {
         messages = exchange(raw, core, ctx),
         window = ctx.model?.contextWindow ?? 128000;
       const kept = e.preparation?.firstKeptEntryId;
-      const entries = ctx.sessionManager?.buildSessionProjection?.()?.entries ?? [];
+      const entries = projectionEntries(ctx);
       const index = kept ? entries.findIndex((row: Host) => row.sourceEntry?.id === kept) : -1;
       if (index > 0) {
-        const ids = entries
-          .slice(0, index)
-          .flatMap((row: Host) => row.messages.map((_: unknown, i: number) => row.sourceEntry.id + ':' + i));
-        pendingPrefix = { core, ids, kept };
+        let effectiveIndex = index;
+        const canMutatePreparation =
+          Boolean(e.preparation) &&
+          typeof e.preparation === 'object' &&
+          !Object.isFrozen(e.preparation) &&
+          !e.preparation.isSplitTurn;
+        if (canMutatePreparation) {
+          const view = core.view();
+          const entryIndexByMsgId = new Map<string, number>();
+          entries.forEach((row: Host, rowIdx: number) => {
+            if (!row.sourceEntry?.id) return;
+            row.messages?.forEach((_: unknown, i: number) => entryIndexByMsgId.set(`${row.sourceEntry.id}:${i}`, rowIdx));
+          });
+          // Snap the host cut boundary past any straddling Penro summary so Pi compacts whole logical summaries.
+          const penroSummaries = view.filter((n) => n.text !== undefined && !n.hostKey);
+          let snapped = true;
+          while (snapped) {
+            snapped = false;
+            for (const s of penroSummaries) {
+              let minIdx = Infinity,
+                maxIdx = -1;
+              for (const src of core.sources(s.id)) {
+                const pos = entryIndexByMsgId.get(src.id);
+                if (pos !== undefined) {
+                  if (pos < minIdx) minIdx = pos;
+                  if (pos > maxIdx) maxIdx = pos;
+                }
+              }
+              if (minIdx < effectiveIndex && effectiveIndex <= maxIdx && maxIdx + 1 < entries.length) {
+                effectiveIndex = maxIdx + 1;
+                snapped = true;
+              }
+            }
+          }
+          let boundaryStart = 0;
+          for (let i = effectiveIndex - 1; i >= 0; i--) {
+            if (entries[i]?.messages?.some((m: AgentMessage) => m?.role === 'compactionSummary')) {
+              boundaryStart = i + 1;
+              break;
+            }
+          }
+          const sliceEntries = entries.slice(boundaryStart, effectiveIndex);
+          const sliceMsgById = new Map<string, AgentMessage>();
+          const sliceMsgKeys = new Set<string>();
+          for (const row of sliceEntries) {
+            row.messages?.forEach((m: AgentMessage, i: number) => {
+              if (m?.role === 'system' && !sliceMsgById.size && boundaryStart === 0) return;
+              if (row.sourceEntry?.id) sliceMsgById.set(`${row.sourceEntry.id}:${i}`, m);
+              sliceMsgKeys.add(messageKey(m));
+            });
+          }
+          const origToSummarize: AgentMessage[] | undefined = Array.isArray(e.preparation.messagesToSummarize)
+            ? e.preparation.messagesToSummarize
+            : undefined;
+          const allRepresented =
+            !origToSummarize ||
+            origToSummarize.every((m) => (m?.role === 'system' && !sliceMsgKeys.size) || sliceMsgKeys.has(messageKey(m)));
+          if (allRepresented) {
+            const nextKeptId = entries[effectiveIndex]?.sourceEntry?.id;
+            if (effectiveIndex !== index && nextKeptId) e.preparation.firstKeptEntryId = nextKeptId;
+            if (origToSummarize) {
+              const logical: AgentMessage[] = [];
+              for (const node of view) {
+                if (node.messages) {
+                  for (const m of node.messages) {
+                    const orig = sliceMsgById.get(m.id);
+                    if (orig) logical.push(orig);
+                  }
+                } else if (node.text !== undefined) {
+                  const srcs = core.sources(node.id);
+                  if (srcs.length && srcs.every((m) => sliceMsgById.has(m.id))) {
+                    logical.push({ role: 'user', content: summaryMessage(node), timestamp: 0 });
+                  } else {
+                    for (const m of srcs) {
+                      const orig = sliceMsgById.get(m.id);
+                      if (orig) logical.push(orig);
+                    }
+                  }
+                }
+              }
+              e.preparation.messagesToSummarize = logical;
+            }
+          } else {
+            effectiveIndex = index;
+          }
+        }
+        const idsFor = (end: number) =>
+          entries
+            .slice(0, end)
+            .flatMap((row: Host) => (row.messages ?? []).map((_: unknown, i: number) => `${row.sourceEntry.id}:${i}`));
+        const effectiveKept = entries[effectiveIndex]?.sourceEntry?.id ?? kept;
+        pendingPrefix = {
+          core,
+          ids: idsFor(effectiveIndex),
+          kept: effectiveKept,
+          ...(effectiveKept !== kept ? { fallback: { ids: idsFor(index), kept } } : {}),
+        };
       }
       if (e.reason !== 'threshold') return;
       if (
@@ -554,13 +898,21 @@ export function createPiExtension(options: PiOptions = {}) {
     });
     on('session_compact', (event, ctx) => {
       pendingInstructionsNotice = undefined;
-      const core = coreFor(ctx);
+      const core = coreFor(ctx, undefined, { skipBranchCheck: true });
       const saved = event.compactionEntry;
       const prefix = pendingPrefix;
       pendingPrefix = undefined;
+      const matchedIds =
+        prefix?.core === core && saved?.id && saved.summary
+          ? saved.firstKeptEntryId === prefix.kept
+            ? prefix.ids
+            : prefix.fallback && saved.firstKeptEntryId === prefix.fallback.kept
+              ? prefix.fallback.ids
+              : undefined
+          : undefined;
       core.nativeCompacted(
-        prefix?.core === core && saved?.id && saved.summary && saved.firstKeptEntryId === prefix.kept
-          ? { key: saved.id + ':0', summary: saved.summary, prefixIds: prefix.ids }
+        matchedIds && saved?.id && saved.summary
+          ? { key: findSummaryKey(ctx, saved.id), summary: saved.summary, prefixIds: matchedIds }
           : undefined,
       );
       const messages = projection(ctx);

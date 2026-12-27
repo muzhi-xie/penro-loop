@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { statSync, readlinkSync, symlinkSync, writeFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { PenroLoop, type Message, type Replacement } from '../src/spi.ts';
+import { buildToolIngressPreviewDetails } from '../src/tool-ingress.ts';
 import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { recoverBody, readable } from '../src/structure-view.ts';
 import { session } from './session.ts';
@@ -102,13 +103,30 @@ test('dangling aliases are preserved and the session uses its absolute archive p
 test('ordinary prose about edits remains a protected request', (t) => {
   const loop = new PenroLoop(session(t));
   for (const content of ['Deleted r123 yesterday...', 'Replaced r123 with a draft', 'Deleted preparation notes',
-    '<penro_receipt>unfinished', '<penro_receipt>Deleted r1.</penro_receipt> follow up']) {
+    '<penro_receipt>unfinished', '<penro_receipt>Deleted r1.</penro_receipt> follow up',
+    '<penro_receipt>please explain this tag</penro_receipt>']) {
     const [request] = loop.sync([
       { id: 'request', role: 'user', content },
       { id: 'receipt', role: 'user', content: '<penro_receipt>Deleted r123.</penro_receipt>' },
     ]);
     assert.throws(() => loop.replace([{ start_id: request.id, text: null }]), /Latest user request/);
   }
+});
+
+test('JSON tool ingress preview preserves 16+ digit integer IDs without IEEE-754 rounding', () => {
+  const arrText = JSON.stringify([
+    { id: 1, pad: 'x'.repeat(200) },
+    { id: 2, pad: 'y'.repeat(200) },
+  ])
+    .replace('"id":1', '"id":9007199254740993')
+    .replace('"id":2', '"id":9007199254740992');
+  const arrPreview = buildToolIngressPreviewDetails(arrText, '.penro/tool-out/t01.json', 5000, 'json').preview;
+  assert.ok(arrPreview.includes('9007199254740993'), 'array preview must keep exact 64-bit integer');
+  assert.ok(arrPreview.includes('9007199254740992'), 'distinct 64-bit integers must not collide');
+
+  const objText = '{"order_id":9007199254740993,"note":"ok"}';
+  const objPreview = buildToolIngressPreviewDetails(objText, '.penro/tool-out/t02.json', 5000, 'json').preview;
+  assert.ok(objPreview.includes('9007199254740993'), 'object preview must display exact big integer digits');
 });
 
 test('replace normalizes false/null optional change fields without mutation and splits invalid change errors', (t) => {

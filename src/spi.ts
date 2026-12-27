@@ -136,7 +136,11 @@ export class PenroLoop {
         if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
       }, this.preset);
       if (this.preset === 'experimental' && Object.hasOwn(snapshot[0], 'correction') && snapshot[0].correction === true) {
-        refreshOrganization(this.runtime);
+        try {
+          refreshOrganization(this.runtime);
+        } catch {
+          // Derived history.txt refreshes on the next sync/find; do not fail an already-committed edit.
+        }
         return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + snapshot[0].start_id };
       }
       const after = new Set(result.messages.map((n) => n.id));
@@ -162,7 +166,11 @@ export class PenroLoop {
         removedNodeCount: removed.length,
         removedTokens,
       });
-      refreshOrganization(this.runtime);
+      try {
+        refreshOrganization(this.runtime);
+      } catch {
+        // Derived history.txt refreshes on the next sync/find; do not fail an already-committed edit.
+      }
       return { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) };
     });
   }
@@ -205,23 +213,7 @@ export class PenroLoop {
   }
   /** Track a host summary only after the host has persisted it. */
   nativeCompacted(saved?: { key: string; summary: string; prefixIds: string[] }) {
-    if (saved && !this.runtime.replacementFor(saved.key)) {
-      const selected = this.runtime.project(
-        saved.prefixIds.map((id) => ({
-          id,
-          role: 'user',
-          content: '',
-          replacement: this.runtime.replacementFor(id),
-        })),
-      );
-      if (selected.length) {
-        const candidate = this.runtime.prepare(
-          [{ start_id: selected[0].id, end_id: selected.at(-1)!.id, replacement_markdown: saved.summary }],
-          saved.key,
-        );
-        this.runtime.adopt(candidate.commit);
-      }
-    }
+    if (saved) this.runtime.adoptNativeCompaction(saved);
     this.engine.compacted({
       kind: 'native',
       newSummaryTokens: [],
@@ -288,14 +280,26 @@ export function renderMessages<T>(
 ): T[] {
   const output: T[] = [];
   const emitted = new Set<string>();
+  const order = new Map<string, number>();
+  let position = 0;
+  for (const id of originals.keys()) order.set(id, position++);
   let selected = new Map<string, Message[]>();
   function flush() {
-    for (const [id, original] of originals) {
-      const parts = selected.get(id);
-      if (parts) {
-        output.push(slice(original, parts, !emitted.has(id)));
-        emitted.add(id);
-      }
+    if (!selected.size) return;
+    const entries: [number, string, Message[]][] = [];
+    let prevPos = -1;
+    let sorted = true;
+    for (const [id, parts] of selected) {
+      const pos = order.get(id);
+      if (pos === undefined) continue;
+      if (pos < prevPos) sorted = false;
+      prevPos = pos;
+      entries.push([pos, id, parts]);
+    }
+    if (!sorted) entries.sort((a, b) => a[0] - b[0]);
+    for (const [, id, parts] of entries) {
+      output.push(slice(originals.get(id)!, parts, !emitted.has(id)));
+      emitted.add(id);
     }
     selected = new Map();
   }

@@ -75,6 +75,8 @@ export class Runtime {
         .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
         .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
     );
+    const nextNodes: Record<string, Node> = { ...this.state.nodes };
+    let nextId = this.state.nextId;
     const base: string[] = [];
     const added: Node[] = [];
     const covered = new Set(
@@ -104,29 +106,31 @@ export class Runtime {
           );
         if (prefix) {
           id = prefix.id;
-          this.state.nodes[id] = {
+          nextNodes[id] = {
             id,
             messages: structuredClone(group),
             sources: [],
             complete: isComplete(group),
           };
-          added.push(this.state.nodes[id]);
+          added.push(nextNodes[id]);
         }
       }
       if (!id) {
-        id = `r${String(this.state.nextId++).padStart(6, '0')}`;
-        this.state.nodes[id] = {
+        id = `r${String(nextId++).padStart(6, '0')}`;
+        nextNodes[id] = {
           id,
           messages: structuredClone(group),
           sources: [],
           complete: isComplete(group),
         };
-        added.push(this.state.nodes[id]);
+        added.push(nextNodes[id]);
       }
       base.push(id);
     }
-    this.state.base = base;
-    this.storage.append(this.state, added);
+    const nextState: State = { ...this.state, nextId, base, nodes: nextNodes };
+    // Persist journal changes before updating in-memory state so transient I/O errors stay recoverable.
+    this.storage.append(nextState, added);
+    this.state = nextState;
     return this.view();
   }
 
@@ -323,7 +327,9 @@ export class Runtime {
       this.storage.publish(saved);
       this.storage.activate(commit);
     } catch (error) {
-      this.storage.publish(this.state);
+      try {
+        this.storage.publish(this.state);
+      } catch {}
       throw error;
     }
     this.state = saved;
@@ -365,6 +371,75 @@ export class Runtime {
     return Object.values(this.state.nodes).find((node) => node.hostKey === hostKey)?.id;
   }
 
+  /** Adopt a persisted host native compaction, unwrapping any straddling Penro summary so kept messages stay visible. */
+  adoptNativeCompaction(saved: { key: string; summary: string; prefixIds: string[] }): void {
+    if (!saved.summary?.trim() || this.replacementFor(saved.key)) return;
+    const selected = new Set<string>();
+    for (const id of saved.prefixIds) {
+      selected.add(messageIdentity({ id, role: 'user', content: '' }));
+      const rep = this.replacementFor(id);
+      if (rep) {
+        for (const src of sourceMessages(this.state, rep)) selected.add(messageIdentity(src));
+      }
+    }
+    const contains = (message: Message) => selected.has(messageIdentity(message));
+    const candidate = structuredClone(this.state);
+
+    // Unwrap any Penro summary whose sources straddle the host cut boundary so kept messages survive intact.
+    for (;;) {
+      const straddled = new Set<string>();
+      for (const id of currentIds(candidate)) {
+        const node = candidate.nodes[id];
+        if (!node) continue;
+        const sources = sourceMessages(candidate, id);
+        if (node.messages && sources.some(contains) && !sources.every(contains)) {
+          throw new Error(
+            'Host compaction boundary cuts a contiguous tool block; retain the entire block or select all of it.',
+          );
+        }
+        if (node.text !== undefined && sources.some(contains) && !sources.every(contains)) {
+          straddled.add(id);
+        }
+      }
+      if (!straddled.size) break;
+      const beforeLen = candidate.edits.length;
+      candidate.edits = candidate.edits.filter((edit) => {
+        if (edit.replacement && straddled.has(edit.replacement)) return false;
+        if (edit.insertAfter && straddled.has(edit.sources[0])) return false;
+        return true;
+      });
+      if (candidate.edits.length === beforeLen) break;
+    }
+
+    const coveredIds: string[] = [];
+    for (const id of currentIds(candidate)) {
+      const node = candidate.nodes[id];
+      if (!node) continue;
+      const sources = sourceMessages(candidate, id);
+      if (node.messages && sources.some(contains) && !sources.every(contains)) {
+        throw new Error(
+          'Host compaction boundary cuts a contiguous tool block; retain the entire block or select all of it.',
+        );
+      }
+      if (sources.length > 0 && sources.every(contains)) coveredIds.push(id);
+    }
+    if (!coveredIds.length) return;
+
+    const order = candidate.nextId++;
+    const replacement = `x${String(order).padStart(6, '0')}`;
+    const summaryNode: Node = {
+      id: replacement,
+      text: saved.summary,
+      sources: coveredIds,
+      complete: true,
+      hostKey: saved.key,
+    };
+    candidate.nodes[replacement] = summaryNode;
+    candidate.edits.push({ sources: coveredIds, replacement, order });
+    const commit = this.storage.commit(candidate, [summaryNode]);
+    this.adopt(commit);
+  }
+
   /** Map a host-selected region onto whole nodes in the effective list. */
   project(messages: Message[]): Node[] {
     const selected = new Set(messages.flatMap(messageSlices).map(messageIdentity));
@@ -381,7 +456,7 @@ export class Runtime {
           'Host compaction boundary cuts a contiguous tool block; retain the entire block or select all of it.',
         );
       }
-      return node.messages ? sources.every(contains) : sources.some(contains);
+      return sources.length > 0 && sources.every(contains);
     });
   }
 

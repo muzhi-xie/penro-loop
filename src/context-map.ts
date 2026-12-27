@@ -2,8 +2,12 @@ import type { Node } from './messages.ts';
 import { estimateNodeTokens, estimateTextTokens } from './measure.ts';
 import { textBlocks } from './content.ts';
 export { textBlocks };
+const PENRO_RECEIPT_BODY =
+  /^(?:(?:Replaced|Deleted)(?:\s+preparation)?\s+[rx]\d+(?:–[rx]\d+)?(?:\s+with\s+x\d+)?\.|Appended correction to [rx]\d+\.?)(?:\s+(?:(?:Replaced|Deleted)(?:\s+preparation)?\s+[rx]\d+(?:–[rx]\d+)?(?:\s+with\s+x\d+)?\.|Appended correction to [rx]\d+\.?))*$/;
+
 export function isReceiptContent(content: unknown): boolean {
-  return /^\s*<penro_receipt>[^<>]+<\/penro_receipt>\s*$/.test(textBlocks(content));
+  const match = /^\s*<penro_receipt>([^<>]+)<\/penro_receipt>\s*$/.exec(textBlocks(content));
+  return Boolean(match && PENRO_RECEIPT_BODY.test(match[1].trim()));
 }
 
 function snippet(text: string) {
@@ -126,8 +130,14 @@ function renderRows(
   // Point to the hidden prefix without advertising it as a replaceable span, while preserving readable titles on visible rows.
   if (estimateTextTokens(lines.join('\n')) > budget) {
     const index = 'Earlier groups: use penro_context find for exact boundaries.';
-    while (lines.length > 1 && estimateTextTokens([index, ...lines].join('\n')) > budget) lines.shift();
-    lines.unshift(index);
+    let lo = 0;
+    let hi = lines.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (estimateTextTokens([index, ...lines.slice(mid)].join('\n')) <= budget) hi = mid;
+      else lo = mid + 1;
+    }
+    lines = [index, ...lines.slice(lo)];
   }
   const mapText = lines.join('\n');
   return { mapText, lineCount: lines.length, mapTokens: estimateTextTokens(mapText) };

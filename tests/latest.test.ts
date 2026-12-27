@@ -5,6 +5,7 @@ import { PolicyController, SessionEstimators, type PolicyNode } from '../src/pol
 import { formatHits } from '../src/lookup.ts';
 import { UnifiedExpectedValueEngine } from '../src/engine.ts';
 import { readTargets } from '../src/read-targets.ts';
+import { estimateTextTokens } from '../src/measure.ts';
 import { session } from './session.ts';
 
 const length = (s: string) => s.length;
@@ -558,4 +559,31 @@ test('experimental excess reread reports cannot borrow weight from future offloa
   est.registerReread(NaN);
   for (let i = 0; i < 9; i++) est.registerOffload();
   assert.equal(est.getOffloadPrior(), 11 / 20);
+});
+
+test('buildTransientNotice skips context map work when shouldNotify is false and estimateTextTokens avoids repeated-char stalls', (t) => {
+  let estimatorCalls = 0;
+  const countingEstimator = (s: string) => {
+    estimatorCalls++;
+    return s.length;
+  };
+  const loop = new PenroLoop({ ...session(t), usableWindow: 128000, tokenEstimator: countingEstimator });
+  const msgs = Array.from({ length: 120 }, (_, i) => ({
+    id: `m${i}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `turn message number ${i} with ordinary text`,
+  }));
+  loop.sync(msgs);
+  loop.recordUsage({ input: 5000, output: 100 });
+  estimatorCalls = 0;
+  const notice = loop.buildTransientNotice();
+  assert.equal(notice, undefined);
+  // Only toPolicyNodes should run (120 nodes); map building and iterative trimming must not execute.
+  assert.ok(estimatorCalls <= 125, `expected <= 125 estimator calls when !shouldNotify, got ${estimatorCalls}`);
+
+  const t0 = performance.now();
+  const repTokens = estimateTextTokens('A'.repeat(8192));
+  const elapsedMs = performance.now() - t0;
+  assert.equal(repTokens, 1024);
+  assert.ok(elapsedMs < 500, `expected bounded encoding time for 8192 repeated chars, took ${elapsedMs.toFixed(1)}ms`);
 });

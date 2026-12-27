@@ -48,11 +48,37 @@ type ToolOutput =
   | { format: 'txt' }
   | { format: 'json'; value: unknown }
   | { format: 'jsonl'; lines: string[]; first: object };
+type RawJsonLike = { rawJSON: string };
+type JsonWithRaw = typeof JSON & {
+  rawJSON?: (text: string) => RawJsonLike;
+  isRawJSON?: (value: unknown) => value is RawJsonLike;
+};
+const jsonApi = JSON as JsonWithRaw;
+
+function parseJsonPreservingBigInts(text: string): unknown {
+  // Fast path: avoid reviver overhead unless a 16+ digit integer appears.
+  if (!/\d{16}/.test(text) || typeof jsonApi.rawJSON !== 'function') return JSON.parse(text);
+  return (JSON.parse as (s: string, reviver: (k: string, v: unknown, ctx?: { source?: string }) => unknown) => unknown)(
+    text,
+    (_key, value, ctx) => {
+      if (
+        typeof value === 'number' &&
+        ctx?.source &&
+        /^-?\d{16,}$/.test(ctx.source) &&
+        !Number.isSafeInteger(value)
+      ) {
+        return jsonApi.rawJSON!(ctx.source);
+      }
+      return value;
+    },
+  );
+}
+
 export function classifyToolOutput(fullText: string, formatHint = ''): ToolOutput {
   const trimmed = fullText.trimStart();
   if (!/^[{["\dtnf-]/.test(trimmed) && !/(?:^|\.)jsonl?$/i.test(formatHint)) return { format: 'txt' };
   try {
-    return { format: 'json', value: JSON.parse(fullText) };
+    return { format: 'json', value: parseJsonPreservingBigInts(fullText) };
   } catch {}
   const lines = fullText
     .trim()
@@ -79,6 +105,7 @@ export function classifyToolOutput(fullText: string, formatHint = ''): ToolOutpu
 }
 function summarizeJsonValue(value: unknown): string {
   if (value === null) return 'null';
+  if (typeof jsonApi.isRawJSON === 'function' && jsonApi.isRawJSON(value)) return value.rawJSON.slice(0, 40);
   if (Array.isArray(value)) return `array(${value.length})`;
   if (typeof value === 'object') return `object(${Object.keys(value).length} keys)`;
   if (typeof value === 'string')

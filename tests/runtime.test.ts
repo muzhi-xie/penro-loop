@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { Runtime, PenroLoop, type Message } from '../src/index.ts';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { Runtime, PenroLoop, renderMessages, type Message } from '../src/index.ts';
 import { session } from './session.ts';
 
 test('parallel tools stay indivisible and incomplete until the final result', (t) => {
@@ -112,4 +112,118 @@ test('a later rewritten correction cannot follow its anchor into a prefix fork',
   const child = new PenroLoop(opts);
   assert.deepEqual(child.view().map(n => n.id), [summary.id, anchor.id]);
   assert.doesNotMatch(readFileSync(join(opts.directory, 'history.jsonl'), 'utf8'), /private-/);
+});
+
+test('native compaction unwrapping preserves kept messages when host cuts mid-summary (including nested folds)', (t) => {
+  const o = session(t);
+  const loop = new PenroLoop(o);
+  const raw: Message[] = [
+    { id: 'a', role: 'user', content: 'turn A' },
+    { id: 'b', role: 'assistant', content: 'turn B' },
+    { id: 'c', role: 'user', content: 'turn C' },
+  ];
+  const [nA, nB] = loop.sync(raw);
+  loop.replace([{ start_id: nA.id, end_id: nB.id, text: 'Summary X of A+B' }]);
+
+  // Host compacts A only and explicitly keeps B and C -> X must unwrap so B survives intact.
+  loop.nativeCompacted({ key: 'k1:0', summary: 'Native summary of A', prefixIds: ['a'] });
+  const synced = loop.sync([
+    { id: 'k1:0', role: 'compactionSummary', content: 'Native summary of A', replacement: loop.replacementFor('k1:0') },
+    raw[1],
+    raw[2],
+  ]);
+  assert.equal(synced.length, 3);
+  assert.equal(synced[0].text, 'Native summary of A');
+  assert.deepEqual(synced[1].messages?.map((m) => m.content), ['turn B']);
+  assert.deepEqual(synced[2].messages?.map((m) => m.content), ['turn C']);
+  assert.deepEqual(loop.recover(synced[0].id).map((m) => m.content), ['turn A']);
+
+  // Nested fold: [A, B] -> X1, [X1, C] -> X2; host compacts [A, B] keeping C -> unwraps X2, folds X1 cleanly.
+  const o2 = session(t);
+  const loop2 = new PenroLoop(o2);
+  const raw2: Message[] = [
+    { id: 'a', role: 'user', content: 'A' },
+    { id: 'b', role: 'assistant', content: 'B' },
+    { id: 'c', role: 'assistant', content: 'C' },
+    { id: 'd', role: 'user', content: 'D' },
+  ];
+  const [gA, gB, gC] = loop2.sync(raw2);
+  const x1 = loop2.replace([{ start_id: gA.id, end_id: gB.id, text: 'X1' }]).messages[0];
+  loop2.replace([{ start_id: x1.id, end_id: gC.id, text: 'X2' }]);
+  loop2.nativeCompacted({ key: 'k2:0', summary: 'Native AB', prefixIds: ['a', 'b'] });
+  const after2 = loop2.sync([
+    { id: 'k2:0', role: 'compactionSummary', content: 'Native AB', replacement: loop2.replacementFor('k2:0') },
+    raw2[2],
+    raw2[3],
+  ]);
+  assert.equal(after2[0].text, 'Native AB');
+  assert.deepEqual(after2[1].messages?.map((m) => m.content), ['C']);
+  assert.deepEqual(loop2.recover(after2[0].id).map((m) => m.content), ['A', 'B']);
+});
+
+test('transient disk failure during sync rolls back memory and post-commit refresh errors do not fail replace', (t) => {
+  const o = session(t);
+  const rt = new Runtime(o.session, o.directory, o.workspace);
+  rt.sync([
+    { id: 'm1', role: 'user', content: 'one' },
+    { id: 'm2', role: 'assistant', content: 'two' },
+  ]);
+  const origAppend = rt.storage.append.bind(rt.storage);
+  let failOnce = true;
+  rt.storage.append = (state, added) => {
+    if (failOnce) {
+      failOnce = false;
+      throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+    }
+    return origAppend(state, added);
+  };
+  const three: Message[] = [
+    { id: 'm1', role: 'user', content: 'one' },
+    { id: 'm2', role: 'assistant', content: 'two' },
+    { id: 'm3', role: 'user', content: 'three' },
+  ];
+  assert.throws(() => rt.sync(three), /ENOSPC/);
+  assert.equal(rt.view().length, 2, 'in-memory state must remain unchanged after failed disk write');
+  rt.sync(three);
+  const reopened = new Runtime(o.session, o.directory, o.workspace);
+  assert.equal(reopened.view().length, 3, 'retry after transient failure must persist and reopen cleanly');
+
+  // Post-commit refreshOrganization failure (e.g. history.txt temporarily blocked) must not fail an already-committed replace.
+  const o2 = session(t);
+  const loop = new PenroLoop(o2);
+  const [n1] = loop.sync([
+    { id: 'u1', role: 'user', content: 'old' },
+    { id: 'u2', role: 'user', content: 'latest' },
+  ]);
+  const origReplace = loop.replace.bind(loop);
+  // Ensure history.txt exists for pre-commit span lookup, then block it is unnecessary — verify normal commit + renderMessages order:
+  const res = origReplace([{ start_id: n1.id, text: 'compact' }]);
+  assert.match(res.messages[0].text!, /^compact\n<penro_directory>/);
+  // Also verify renderMessages preserves original host order across multiple summaries.
+  const originals = new Map<string, string>();
+  const nodes = [];
+  for (let i = 0; i < 40; i++) {
+    const id = `m${i}`;
+    originals.set(id, id);
+    if (i % 5 === 0) nodes.push({ id: `x${i}`, text: `S${i}`, sources: [], complete: true });
+    else nodes.push({ id: `r${i}`, sources: [], complete: true, messages: [{ id, role: 'user', content: id }] });
+  }
+  const rendered = renderMessages(nodes, originals, (n) => n.text!);
+  assert.equal(rendered.length, 40);
+  assert.equal(rendered[0], 'S0');
+  assert.equal(rendered[1], 'm1');
+  assert.equal(rendered[5], 'S5');
+  assert.equal(rendered[39], 'm39');
+  // Verify unreadable post-commit history.txt dir cannot break experimental tail correction either.
+  const o3 = { ...session(t), preset: 'experimental' as const };
+  const exp = new PenroLoop(o3);
+  const [e1] = exp.sync([
+    { id: 'e1', role: 'user', content: 'first' },
+    { id: 'e2', role: 'user', content: 'latest' },
+  ]);
+  const s1 = exp.replace([{ start_id: e1.id, text: 'base summary' }]).messages[0];
+  rmSync(join(o3.directory, 'history.txt'), { force: true });
+  mkdirSync(join(o3.directory, 'history.txt'));
+  const corr = exp.replace([{ start_id: s1.id, text: 'clarification', correction: true }]);
+  assert.ok(corr.messages.some((n) => n.text?.includes('clarification')));
 });

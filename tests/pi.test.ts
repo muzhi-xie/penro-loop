@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   createPiExtension,
   deferStaleThreshold,
@@ -1311,4 +1311,233 @@ test('Pi penro_context accepts strict-schema empty placeholders and false/null o
   const expRes = await expTool.execute(expCallId, { action: 'replace', changes: [dynamicPiChange] }, null, null, expCtx);
   assert.equal(expRes.details.status, 'replaced');
   assert.equal(piCorrectionReads, 1);
+});
+
+test('Pi skips nested codemode tool_result offloads and locates compactionSummary dynamically after system messages', (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop;
+  const ctx = { cwd: o.workspace, sessionManager: { getSessionId: () => o.session } };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c), tokenEstimator: (s) => s.length })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    registerTool() {},
+    registerCommand() {},
+  });
+  hooks.session_start({}, ctx);
+  core.recordUsage({ input: 5000, output: 100 });
+  const nested = hooks.tool_result(
+    { toolName: 'bash', parentToolCallId: 'codemode-1', input: { command: 'test' }, content: [{ type: 'text', text: 'x'.repeat(50000) }] },
+    ctx,
+  );
+  assert.equal(nested, undefined, 'nested sub-tool outputs must not be offloaded');
+  assert.equal(core.status().bash_ingress_offload_count, 0);
+
+  // Dynamic compactionSummary index when preceded by a system message at :0.
+  const o2 = session(t);
+  const hooks2: Record<string, Function> = {};
+  let core2!: PenroLoop;
+  const msgs2: any[] = [
+    { role: 'user', content: 'turn 1' },
+    { role: 'user', content: 'turn 2' },
+  ];
+  const entries2: any[] = msgs2.map((m, i) => ({ sourceEntry: { id: 'm' + i }, messages: [m] }));
+  const ctx2 = {
+    cwd: o2.workspace,
+    sessionManager: { getSessionId: () => o2.session, buildSessionProjection: () => ({ entries: entries2, messages: msgs2 }) },
+  };
+  createPiExtension({ agentDir: o2.workspace, onCore: (c) => (core2 = c) })({
+    on: (name: string, fn: Function) => (hooks2[name] = fn),
+    registerTool() {},
+    registerCommand() {},
+  });
+  hooks2.session_before_compact({ reason: 'manual', preparation: { firstKeptEntryId: 'm1' } }, ctx2);
+  const compEntry = { id: 'cmp1', firstKeptEntryId: 'm1', summary: 'native after sys' };
+  const sysMsg = { role: 'system', content: 'sys' };
+  const compMsg = { role: 'compactionSummary', summary: compEntry.summary };
+  entries2[0] = { sourceEntry: compEntry, messages: [sysMsg, compMsg] };
+  msgs2.splice(0, 1, sysMsg, compMsg);
+  hooks2.session_compact({ compactionEntry: compEntry }, ctx2);
+  assert.ok(core2.replacementFor('cmp1:1'), 'compactionSummary at :1 must be linked');
+  assert.deepEqual(core2.recover(core2.replacementFor('cmp1:1')!).map((m) => m.content), ['turn 1']);
+});
+
+test('Pi session_before_compact aligns straddling cut boundaries and feeds logical summaries (with frozen fallback)', (t) => {
+  for (const freezePreparation of [false, true]) {
+    const o = session(t);
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    const messages: any[] = [
+      { role: 'user', content: 'turn A' },
+      { role: 'user', content: 'turn B' },
+      { role: 'user', content: 'turn C' },
+    ];
+    const entries: any[] = messages.map((m, i) => ({ sourceEntry: { id: 'e' + i }, messages: [m] }));
+    const ctx = {
+      cwd: o.workspace,
+      sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ entries, messages }) },
+    };
+    createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+      registerCommand() {},
+    });
+    hooks.context({ messages }, ctx);
+    const [nA, nB] = core.view();
+    core.replace([{ start_id: nA.id, end_id: nB.id, text: 'Logical summary X of A+B' }]);
+
+    const preparation: any = {
+      firstKeptEntryId: 'e1',
+      messagesToSummarize: [messages[0]],
+      isSplitTurn: false,
+    };
+    if (freezePreparation) Object.freeze(preparation);
+    hooks.session_before_compact({ reason: 'manual', preparation }, ctx);
+
+    if (!freezePreparation) {
+      assert.equal(preparation.firstKeptEntryId, 'e2', 'cut boundary must snap outside straddled summary X');
+      assert.equal(preparation.messagesToSummarize.length, 1);
+      assert.match(preparation.messagesToSummarize[0].content, /Logical summary X of A\+B/);
+      const compEntry = { id: 'c1', firstKeptEntryId: 'e2', summary: 'Native summary of X' };
+      entries.splice(0, 2, { sourceEntry: compEntry, messages: [{ role: 'compactionSummary', summary: compEntry.summary }] });
+      messages.splice(0, 2, entries[0].messages[0]);
+      hooks.session_compact({ compactionEntry: compEntry }, ctx);
+      assert.deepEqual(core.recover(core.replacementFor('c1:0')!).map((m) => m.content), ['turn A', 'turn B']);
+    } else {
+      const compEntry = { id: 'c1', firstKeptEntryId: 'e1', summary: 'Native summary of A only' };
+      entries.splice(0, 1, { sourceEntry: compEntry, messages: [{ role: 'compactionSummary', summary: compEntry.summary }] });
+      messages.splice(0, 1, entries[0].messages[0]);
+      hooks.session_compact({ compactionEntry: compEntry }, ctx);
+      const out = hooks.context({ messages }, ctx).messages;
+      assert.equal(out.length, 3);
+      assert.equal(out[1].content, 'turn B');
+      assert.equal(out[2].content, 'turn C');
+      assert.deepEqual(core.recover(core.replacementFor('c1:0')!).map((m) => m.content), ['turn A']);
+    }
+  }
+});
+
+test('Pi /tree branch switch resets cleanly without leaking old branch summaries across switch, reload, and fork', (t) => {
+  const o = session(t);
+  let sessionId = 'tree-sess';
+  const branchA = [
+    { sourceEntry: { id: 'e0' }, messages: [{ role: 'user', content: 'common A' }] },
+    { sourceEntry: { id: 'e1' }, messages: [{ role: 'assistant', content: 'old branch B secret' }] },
+    { sourceEntry: { id: 'e2' }, messages: [{ role: 'user', content: 'old branch C' }] },
+  ];
+  const branchB = [
+    { sourceEntry: { id: 'e0' }, messages: [{ role: 'user', content: 'common A' }] },
+    { sourceEntry: { id: 'e3' }, messages: [{ role: 'user', content: 'new branch D' }] },
+  ];
+  let activeEntries = branchA;
+  const makeCtx = () => ({
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      buildSessionProjection: () => ({
+        entries: activeEntries,
+        messages: activeEntries.flatMap((e) => e.messages),
+      }),
+    },
+  });
+  const mount = () => {
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+      registerCommand() {},
+    });
+    return { hooks, getCore: () => core };
+  };
+
+  const inst1 = mount();
+  const ctx = makeCtx();
+  inst1.hooks.session_start({}, ctx);
+  inst1.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx);
+  const [n0, n1] = inst1.getCore().view();
+  inst1.getCore().replace([{ start_id: n0.id, end_id: n1.id, text: 'Summary X containing old branch B secret' }]);
+
+  // Switch to Branch B via /tree -> must not leak Summary X or old branch B secret.
+  activeEntries = branchB;
+  inst1.hooks.session_tree({}, ctx);
+  const outB = inst1.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.doesNotMatch(JSON.stringify(outB), /old branch B secret|Summary X/);
+  assert.deepEqual(outB.map((m: any) => m.content), ['common A', 'new branch D']);
+
+  // Continuing on Branch B, creating a Branch B summary, and reloading Pi keeps Branch B's summary intact.
+  activeEntries = [
+    ...branchB,
+    { sourceEntry: { id: 'e4' }, messages: [{ role: 'assistant', content: 'branch B reply' }] },
+    { sourceEntry: { id: 'e5' }, messages: [{ role: 'user', content: 'branch B follow-up' }] },
+  ];
+  inst1.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx);
+  const [b0, b1] = inst1.getCore().view();
+  inst1.getCore().replace([{ start_id: b0.id, end_id: b1.id, text: 'Summary Y on Branch B' }]);
+  const inst2 = mount();
+  inst2.hooks.session_start({}, ctx);
+  const outBReload = inst2.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.doesNotMatch(JSON.stringify(outBReload), /old branch B secret|Summary X/);
+  assert.match(JSON.stringify(outBReload), /Summary Y on Branch B/);
+
+  // Folding a native compaction summary with newer work must NOT trigger a false branch reset.
+  const oFold = session(t);
+  const fHooks: Record<string, Function> = {};
+  let fCore!: PenroLoop;
+  const fEntries: any[] = [
+    { sourceEntry: { id: 'f0' }, messages: [{ role: 'user', content: 'turn 0' }] },
+    { sourceEntry: { id: 'f1' }, messages: [{ role: 'assistant', content: 'turn 1' }] },
+    { sourceEntry: { id: 'f2' }, messages: [{ role: 'user', content: 'turn 2' }] },
+  ];
+  const fCtx = {
+    cwd: oFold.workspace,
+    sessionManager: {
+      getSessionId: () => oFold.session,
+      buildSessionProjection: () => ({ entries: fEntries, messages: fEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  createPiExtension({ agentDir: oFold.workspace, onCore: (c) => (fCore = c) })({
+    on: (name: string, fn: Function) => (fHooks[name] = fn),
+    registerTool() {},
+    registerCommand() {},
+  });
+  fHooks.session_start({}, fCtx);
+  fHooks.context({ messages: fEntries.flatMap((e) => e.messages) }, fCtx);
+  fHooks.session_before_compact({ reason: 'manual', preparation: { firstKeptEntryId: 'f1' } }, fCtx);
+  const fComp = { id: 'fc1', firstKeptEntryId: 'f1', summary: 'Native K0' };
+  fEntries.splice(0, 1, { sourceEntry: fComp, messages: [{ role: 'compactionSummary', summary: fComp.summary }] });
+  fHooks.session_compact({ compactionEntry: fComp }, fCtx);
+  const [fk, f1Node] = fCore.view();
+  const foldCoreBefore = fCore;
+  fCore.replace([{ start_id: fk.id, end_id: f1Node.id, text: 'Folded native + turn 1' }]);
+  fEntries.push({ sourceEntry: { id: 'f3' }, messages: [{ role: 'user', content: 'turn 3' }] });
+  const fOut = fHooks.context({ messages: fEntries.flatMap((e) => e.messages) }, fCtx).messages;
+  assert.equal(fCore, foldCoreBefore, 'folding a native summary must keep the same active archive');
+  assert.match(JSON.stringify(fOut), /Folded native \+ turn 1/);
+
+  // Switching back to Branch A restores Branch A's original archive and summary X.
+  activeEntries = branchA;
+  inst2.hooks.session_tree({}, ctx);
+  const outA = inst2.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.match(JSON.stringify(outA), /Summary X/);
+
+  // Peeking at an earlier prefix turn via /tree and returning to Branch A's tip restores Branch A's summary X.
+  activeEntries = branchA.slice(0, 1);
+  inst2.hooks.session_tree({}, ctx);
+  const outPrefix = inst2.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.doesNotMatch(JSON.stringify(outPrefix), /Summary X/);
+  activeEntries = branchA;
+  inst2.hooks.session_tree({}, ctx);
+  const outAReturn = inst2.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.match(JSON.stringify(outAReturn), /Summary X/);
+
+  // Forking from Branch B into a new session must not copy Branch A's old summary or fail.
+  activeEntries = branchB;
+  const prevFile = join(o.workspace, 'prev-tree-session.jsonl');
+  writeFileSync(prevFile, JSON.stringify({ type: 'session', id: 'tree-sess' }) + '\n');
+  sessionId = 'forked-from-b';
+  const inst3 = mount();
+  inst3.hooks.session_start({ reason: 'fork', previousSessionFile: prevFile }, ctx);
+  const outFork = inst3.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.doesNotMatch(JSON.stringify(outFork), /old branch B secret|Summary X/);
+  assert.deepEqual(outFork.map((m: any) => m.content), ['common A', 'new branch D']);
 });
