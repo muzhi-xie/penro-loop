@@ -22,7 +22,12 @@ function publicChanges(changes: Replacement[], wire: Host) {
     if (raw?.start_id !== change.start_id || (raw.end_id ?? undefined) !== change.end_id ||
         !(raw.text === null && change.text === null || typeof raw.text === 'string' && typeof change.text === 'string'))
       throw Error('Replacement does not match the recorded call.');
-    return raw.text === change.text ? change : { ...change, text: raw.text };
+    if (raw.text === change.text && change.correction !== false && change.override !== false) return change;
+    // Strict OMP calls can fill disabled flags that non-experimental presets require to be absent.
+    const result = { ...change, text: raw.text };
+    if (result.correction === false) delete result.correction;
+    if (result.override === false) delete result.override;
+    return result;
   });
 }
 

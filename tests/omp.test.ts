@@ -106,12 +106,19 @@ test('linear OMP calls consume just the successful replace, persist the edit and
   assert.equal((await h.view()).at(-1)!.role, 'toolResult');
 });
 
-test('recorded public values, not expanded execution secrets, enter the summary', async t => {
+test('explicit false experimental flags allow replace with recorded public text, not expanded secrets', async t => {
   const h = await host(t), start_id = h.core().view()[1].id;
-  const args = (text: string) => ({ action: 'replace', changes: [{ start_id, text }] });
+  const args = (text: string) => ({ action: 'replace', changes: [{ start_id, text, correction: false, override: false }] });
   await h.call(args('private expansion'), [], args('public token'));
-  assert.match((await h.view())[1].content, /public token/);
+  assert.match((await h.view())[1].content, /<penro_summary[^>]*>.*public token/s);
   assert.doesNotMatch(h.history(), /private expansion/);
+});
+
+test('the default preset rejects an enabled override without writing', async t => {
+  const h = await host(t), start_id = h.core().view()[1].id;
+  const change = { start_id, text: 'blue sample', correction: false, override: true };
+  await assert.rejects(h.call({ action: 'replace', changes: [change] }), /Invalid range/);
+  assert.equal(h.core().history().length, 0);
 });
 
 test('a parallel call cannot consume a pending sibling, nor replay on reopen', async t => {
