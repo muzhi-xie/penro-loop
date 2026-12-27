@@ -1045,8 +1045,35 @@ test('DSH penro_context handles empty placeholders and reports actionable errors
     { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: JSON.stringify(replaceArgs) }]) },
     { surfaceOp: 'append' },
   );
-  assert.equal((await penroTool.execute(replaceArgs, { callId, agent })).status, 'replaced');
+  const firstRes = await penroTool.execute(replaceArgs, { callId, agent });
+  assert.equal(firstRes.status, 'replaced');
   assert.equal(replaceArgs.queries, null);
+  session.append('tool/result', { turn: 2, step: 1, message: toolResultMsg(callId, firstRes.text) }, { surfaceOp: 'append' });
+
+  // Getter TOCTOU guard: end_id is snapshotted once so DSH preflight and archive normalization cannot diverge.
+  session.append('assistant/message', { turn: 2, step: 2, message: assistantMsg([{ type: 'text', text: 'More logs' }]) }, { surfaceOp: 'append' });
+  session.append('user/message', userMsg('Next step'), { surfaceOp: 'append' });
+  const lookup2 = await penroTool.execute({ action: 'find', queries: ['More logs'] }, { callId: 'dsh-find-2', agent });
+  const targetId2 = lookup2.text.match(/\b(r\d{6,})\b/)?.[1];
+  assert.ok(targetId2);
+  let endIdReads = 0;
+  const getterChange: Record<string, unknown> = { start_id: targetId2, text: 'Condensed more logs.' };
+  Object.defineProperty(getterChange, 'end_id', {
+    enumerable: true,
+    get() {
+      endIdReads++;
+      return endIdReads === 1 ? targetId2 : orphanId;
+    },
+  });
+  const callId2 = 'dsh-getter-replace';
+  const getterArgs = { action: 'replace', changes: [getterChange] };
+  session.append(
+    'assistant/message',
+    { turn: 3, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId2, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes: [{ start_id: targetId2, end_id: targetId2, text: 'Condensed more logs.' }] }) }]) },
+    { surfaceOp: 'append' },
+  );
+  assert.equal((await penroTool.execute(getterArgs, { callId: callId2, agent })).status, 'replaced');
+  assert.equal(endIdReads, 1);
 });
 
 test('DSH preserves provider identity when resolving GPT-6.2+ active-work hysteresis defaults', async (t) => {

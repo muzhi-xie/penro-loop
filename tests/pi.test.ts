@@ -1217,4 +1217,43 @@ test('Pi penro_context accepts strict-schema empty placeholders and false/null o
     ),
     /No selected changes/,
   );
+
+  // Getter TOCTOU guard: Pi evaluates change flags once across core.replace and replacementAction.
+  const expSession = session(t);
+  const expHooks: Record<string, Function> = {};
+  let expCore!: PenroLoop, expTool: any;
+  const expMsgs: any[] = [
+    { role: 'user', content: 'Initial task' },
+    { role: 'assistant', content: 'Detailed output' },
+    { role: 'user', content: 'Current task' },
+  ];
+  const expCtx = {
+    cwd: expSession.workspace,
+    sessionManager: { getSessionId: () => expSession.session, buildSessionProjection: () => ({ messages: expMsgs }) },
+  };
+  createPiExtension({ preset: 'experimental', agentDir: expSession.workspace, onCore: (c) => (expCore = c) })({
+    on: (name: string, fn: Function) => (expHooks[name] = fn),
+    registerTool: (val: unknown) => (expTool = val),
+    registerCommand() {},
+  });
+  expHooks.session_start({}, expCtx);
+  expHooks.context({ messages: expMsgs }, expCtx);
+  const [firstSummary] = expCore.replace([{ start_id: expCore.view()[0].id, text: 'Initial summary' }]).messages;
+  let piCorrectionReads = 0;
+  const dynamicPiChange: Record<string, unknown> = { start_id: firstSummary.id, text: 'Fact correction' };
+  Object.defineProperty(dynamicPiChange, 'correction', {
+    enumerable: true,
+    get() {
+      piCorrectionReads++;
+      return piCorrectionReads === 1;
+    },
+  });
+  const expCallId = 'pi-getter-correction';
+  expMsgs.push({
+    role: 'assistant',
+    content: [{ type: 'toolCall', id: expCallId, name: expTool.name, arguments: { action: 'replace', changes: [{ start_id: firstSummary.id, text: 'Fact correction', correction: true }] } }],
+  });
+  const expRes = await expTool.execute(expCallId, { action: 'replace', changes: [dynamicPiChange] }, null, null, expCtx);
+  assert.equal(expRes.details.status, 'replaced');
+  assert.equal(piCorrectionReads, 1);
 });

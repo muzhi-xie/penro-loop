@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { statSync, readlinkSync, symlinkSync, writeFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { PenroLoop, type Message, type Replacement } from '../src/spi.ts';
-import { tool } from '../src/tool.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { recoverBody, readable } from '../src/structure-view.ts';
 import { session } from './session.ts';
 
@@ -230,4 +230,111 @@ test('penro_context JSON Schema accepts strict-schema placeholders and rejects i
   ]) {
     assert.equal(matchesJsonSchema(schema, invalid), false, `schema must reject ${JSON.stringify(invalid)}`);
   }
+});
+
+test('replace snapshots change inputs once so getters cannot diverge between validation and SPI handling', (t) => {
+  const loop = new PenroLoop({ ...session(t), preset: 'experimental' });
+  const [a] = loop.sync([
+    { id: 'u1', role: 'user', content: 'old prompt' },
+    { id: 'u2', role: 'user', content: 'current request' },
+  ]);
+  const [summary] = loop.replace([{ start_id: a.id, text: 'old summary' }]).messages;
+  let startReads = 0;
+  let correctionReads = 0;
+  const dynamicChange = {} as Replacement;
+  Object.defineProperties(dynamicChange, {
+    start_id: {
+      enumerable: true,
+      get() {
+        startReads++;
+        return startReads === 1 ? summary.id : 'r999999';
+      },
+    },
+    text: { enumerable: true, value: 'updated fact' },
+    correction: {
+      enumerable: true,
+      get() {
+        correctionReads++;
+        return correctionReads === 1;
+      },
+    },
+  });
+  const res = loop.replace([dynamicChange]);
+  assert.equal(startReads, 1);
+  assert.equal(correctionReads, 1);
+  assert.equal(res.receipt, 'Appended correction to ' + summary.id);
+  assert.match(res.messages.at(-1)!.text!, /Correction.*updated fact/);
+
+  // A getter deleting a sibling own key must never expose an inherited __proto__ endpoint across presets.
+  for (const preset of ['paper-v1', 'latest', 'experimental'] as const) {
+    const l = new PenroLoop({ ...session(t), preset });
+    const [g1, g2, g3] = l.sync([
+      { id: 'm1', role: 'user', content: 'first' },
+      { id: 'm2', role: 'assistant', content: 'second' },
+      { id: 'm3', role: 'assistant', content: 'third' },
+      { id: 'm4', role: 'user', content: 'current' },
+    ]);
+    const deletingChange = Object.create({ end_id: g3.id }) as Record<string, unknown>;
+    Object.defineProperties(deletingChange, {
+      start_id: {
+        enumerable: true,
+        get() {
+          delete deletingChange.end_id;
+          return g1.id;
+        },
+      },
+      end_id: { enumerable: true, configurable: true, value: g1.id },
+      text: { enumerable: true, value: null },
+    });
+    const after = l.replace([deletingChange as unknown as Replacement]).messages;
+    assert.deepEqual(
+      after.map((n) => n.id),
+      [g2.id, g3.id, l.view().at(-1)!.id],
+    );
+  }
+
+  // Repeated references to the same change object deduplicate to a single snapshot, and unknown getters are never invoked.
+  const l2 = new PenroLoop({ ...session(t), preset: 'latest' });
+  const [n1, n2] = l2.sync([
+    { id: 'd1', role: 'user', content: 'one' },
+    { id: 'd2', role: 'assistant', content: 'two' },
+    { id: 'd3', role: 'user', content: 'latest' },
+  ]);
+  let dupReads = 0;
+  const dupChange = {} as Replacement;
+  Object.defineProperty(dupChange, 'start_id', {
+    enumerable: true,
+    get() {
+      dupReads++;
+      return dupReads === 1 ? n1.id : n2.id;
+    },
+  });
+  Object.defineProperty(dupChange, 'text', { enumerable: true, value: null });
+  assert.throws(() => l2.replace([dupChange, dupChange]), /Overlapping or incomplete groups/);
+  assert.equal(dupReads, 1);
+
+  let unknownGetterCalled = false;
+  const badFieldChange: Record<string, unknown> = { start_id: n1.id, text: null };
+  Object.defineProperty(badFieldChange, 'evil', {
+    enumerable: true,
+    get() {
+      unknownGetterCalled = true;
+      return 'boom';
+    },
+  });
+  assert.throws(() => l2.replace([badFieldChange as unknown as Replacement]), /unknown field\(s\) "evil"/);
+  assert.equal(unknownGetterCalled, false);
+
+  let ninthQueryCalled = false;
+  const bigQueries = Array.from({ length: 8 }, () => 'q');
+  Object.defineProperty(bigQueries, 8, {
+    enumerable: true,
+    get() {
+      ninthQueryCalled = true;
+      return 'ninth';
+    },
+  });
+  const parsedBig = parsePenroContextArgs({ action: 'find', queries: bigQueries });
+  assert.equal(parsedBig.action, 'find');
+  assert.equal(ninthQueryCalled, false);
 });

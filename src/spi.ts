@@ -5,6 +5,7 @@ import { Runtime } from './runtime.ts';
 import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
+import { snapshotChangeInputs } from './tool.ts';
 import { refreshOrganization, currentRows } from './readable.ts';
 import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
@@ -125,17 +126,18 @@ export class PenroLoop {
   }
   /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
   replace(changes: Replacement[], callId?: string) {
+    const snapshot = snapshotChangeInputs(changes) as Replacement[];
     return this.measured(() => {
       const before = this.view();
       const newSummaryTokens: number[] = [];
       const sizes = new Map<string, number>();
-      const result = replaceRanges(this.runtime, this.archive, changes, callId, (chosen, text) => {
+      const result = replaceRanges(this.runtime, this.archive, snapshot, callId, (chosen, text) => {
         for (const node of chosen) sizes.set(node.id, Math.max(1, estimateNodeTokens(node)));
         if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
       }, this.preset);
-      if (this.preset === 'experimental' && Object.hasOwn(changes[0], 'correction') && changes[0].correction) {
+      if (this.preset === 'experimental' && Object.hasOwn(snapshot[0], 'correction') && snapshot[0].correction === true) {
         refreshOrganization(this.runtime);
-        return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id };
+        return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + snapshot[0].start_id };
       }
       const after = new Set(result.messages.map((n) => n.id));
       const removed = before.filter((n) => n.complete && !after.has(n.id));

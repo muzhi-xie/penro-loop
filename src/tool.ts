@@ -46,16 +46,67 @@ export const tool = {
 };
 
 const ALLOWED_TOOL_KEYS: ReadonlySet<string> = new Set(['action', 'queries', 'changes']);
+const CHANGE_KNOWN_FIELDS = ['start_id', 'end_id', 'text', 'correction', 'override'] as const;
+const CHANGE_KNOWN_SET: ReadonlySet<string> = new Set(CHANGE_KNOWN_FIELDS);
+const SNAPSHOTTED_CHANGES = new WeakSet<readonly unknown[]>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const own = (record: Record<string, unknown>, key: string): unknown =>
-  Object.hasOwn(record, key) ? record[key] : undefined;
+const own = (record: Record<string, unknown>, key: string): unknown => {
+  const desc = Object.getOwnPropertyDescriptor(record, key);
+  return desc ? (desc.get ? desc.get.call(record) : desc.value) : undefined;
+};
 
 function isEmptyDirectionalField(value: unknown): boolean {
   return value === undefined || value === null || (Array.isArray(value) && value.length === 0);
+}
+
+function snapshotArray(values: readonly unknown[]): readonly unknown[] {
+  return Object.freeze(
+    Array.from({ length: values.length }, (_, i) => {
+      const desc = Object.getOwnPropertyDescriptor(values, i);
+      return desc ? (desc.get ? desc.get.call(values) : desc.value) : undefined;
+    }),
+  );
+}
+
+/** Freeze an own-property single-read snapshot of `changes` so preflight, archive, SPI, and UI never reread getters or see prototype properties. */
+export function snapshotChangeInputs(changes: unknown): unknown {
+  if (!Array.isArray(changes) || SNAPSHOTTED_CHANGES.has(changes)) return changes;
+  const seen = new Map<Record<string, unknown>, Record<string, unknown>>();
+  const copy = Array.from({ length: changes.length }, (_, i) => {
+    const entryDesc = Object.getOwnPropertyDescriptor(changes, i);
+    const item = entryDesc ? (entryDesc.get ? entryDesc.get.call(changes) : entryDesc.value) : undefined;
+    if (!isRecord(item)) return item;
+    const cached = seen.get(item);
+    if (cached) return cached;
+    const record: Record<string, unknown> = {};
+    // Preserve unknown enumerable keys by name without invoking any getters; normalizeChange rejects them before reading fields.
+    let hasUnknown = false;
+    for (const key of Object.keys(item)) {
+      if (!CHANGE_KNOWN_SET.has(key)) {
+        hasUnknown = true;
+        Object.defineProperty(record, key, { value: undefined, enumerable: true });
+      }
+    }
+    if (!hasUnknown) {
+      const ownKnown = CHANGE_KNOWN_FIELDS.filter((key) => Object.hasOwn(item, key));
+      for (const key of ownKnown) {
+        const desc = Object.getOwnPropertyDescriptor(item, key);
+        if (!desc) continue;
+        const value = desc.get ? desc.get.call(item) : desc.value;
+        Object.defineProperty(record, key, { value, enumerable: true });
+      }
+    }
+    Object.freeze(record);
+    seen.set(item, record);
+    return record;
+  });
+  Object.freeze(copy);
+  SNAPSHOTTED_CHANGES.add(copy);
+  return copy;
 }
 
 export type ParsedPenroContextArgs =
@@ -92,7 +143,9 @@ export function parsePenroContextArgs(args: unknown): ParsedPenroContextArgs {
       `Invalid penro_context arguments: omit "${extra}" when action is "${action}" (pass only action and ${needed}).`,
     );
   }
-  return action === 'find' ? { action, queries: neededVal } : { action, changes: neededVal };
+  return action === 'find'
+    ? Object.freeze({ action, queries: Array.isArray(neededVal) && neededVal.length <= 8 ? snapshotArray(neededVal) : neededVal })
+    : Object.freeze({ action, changes: snapshotChangeInputs(neededVal) });
 }
 
 /** Validate shared `penro_context` envelope & mutually exclusive fields across host adapters. */

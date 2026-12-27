@@ -23,7 +23,7 @@ export function offloadAction(savedTokens: number) {
 }
 
 export function replacementAction(preset: PenroLoop['preset'], [first]: Replacement[], receipt: string) {
-  const correction = preset === 'experimental' && Object.hasOwn(first, 'correction') && first.correction;
+  const correction = preset === 'experimental' && Boolean(first) && Object.hasOwn(first, 'correction') && first.correction === true;
   return correction ? 'Correction' : receipt.replace(/\s+/g, ' ').slice(0, 40);
 }
 
