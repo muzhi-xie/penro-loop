@@ -2,6 +2,12 @@ import type { Edit, Node } from './messages.ts';
 export function withContextInstructions(system: string | undefined, instructions: string): string {
   return system ? `${system}\n\n${instructions}` : instructions;
 }
+export function activeContextInstructions(archive: string, fidelityContract?: string): string {
+  return (
+    `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
+    (fidelityContract ? '\n' + fidelityContract : '')
+  );
+}
 export function summaryMessage(node: Node): string {
   const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const directory = /\n<penro_directory>\n([\s\S]*)\n<\/penro_directory>$/.exec(node.text!);

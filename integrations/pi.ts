@@ -23,7 +23,7 @@ import {
   type MessageContent,
   type Replacement,
 } from '../src/spi.ts';
-import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
+import { activeContextInstructions, summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { PiSession } from './pi-session.ts';
 import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
@@ -405,8 +405,7 @@ export function createPiExtension(options: PiOptions = {}) {
       return {
         systemPrompt: withContextInstructions(
           event.systemPrompt,
-          `Penro Loop: use penro_context to condense obsolete work when worthwhile. Preserve the latest request, exact facts and unresolved work. Summaries, receipts and notices are context metadata. Read original evidence in ${core.archive}/history.txt using the indexed line numbers. Continue the task after a successful edit.` +
-            (core.fidelityContract ? '\n' + core.fidelityContract : ''),
+          activeContextInstructions(core.archive, core.fidelityContract),
         ),
       };
     });
