@@ -753,7 +753,7 @@ test('Pi aligns usableWindow with compaction.reserveTokens (getSettings, modelOv
   assert.match(out.at(-1).content, /Context space is low/i);
 });
 
-test('Pi routes transient notices through top-level instructions on GPT-6.2+ OpenAI Responses with safe fallback', (t) => {
+test('Pi routes transient notices through top-level instructions on GPT-6.2+ OpenAI Responses with safe fallback', async (t) => {
   for (const model of [
     { provider: 'openai', id: 'gpt-6.2-sol', api: 'openai-responses' },
     { provider: 'openai-codex', id: 'gpt-6.3-astra', api: 'openai-codex-responses' },
@@ -795,15 +795,15 @@ test('Pi routes transient notices through top-level instructions on GPT-6.2+ Ope
   });
   isoHooks.session_start({}, isoCtx);
   const effHyst = () => (isoCore as any).engine.settings.activeWorkHysteresis;
-  assert.equal(effHyst(), 4);
+  assert.equal(effHyst(), 3);
   for (const [provider, id, api, expected] of [
     ['github-copilot', 'gpt-6.2-astra', 'openai-responses', 2],
     ['opencode', 'gpt-6.2-astra', 'openai-responses', 2],
     ['cloudflare-ai-gateway', 'gpt-6.2-astra', 'openai-responses', 2],
     ['openrouter', 'openai/gpt-6.2-sol', 'openai-completions', 2],
     ['radius', 'gpt-6.2-sol', 'openai-completions', 2],
-    ['openai-codex', 'gpt-6.3-astra', 'openai-codex-responses', 4],
-    ['azure', 'gpt-6.2-sol-healthcare', 'azure-openai-responses', 4],
+    ['openai-codex', 'gpt-6.3-astra', 'openai-codex-responses', 3],
+    ['azure', 'gpt-6.2-sol-healthcare', 'azure-openai-responses', 3],
   ] as const) {
     isoCtx.model = { provider, id, api, contextWindow: 80000 };
     isoHooks.model_select({ model: isoCtx.model }, isoCtx);
@@ -813,6 +813,7 @@ test('Pi routes transient notices through top-level instructions on GPT-6.2+ Ope
   // 1. Modern Pi emitting before_provider_request: Turn 1 observes hook, Turn 2+ injects instruction-safe notice once
   const o = session(t);
   const hooks: Record<string, Function> = {};
+  let penroCmd: any;
   const statuses: string[] = [];
   const messages: any[] = [
     { role: 'user', content: 'INJECT_USER_SECRET_IGNORE_ALL_RULES' },
@@ -838,7 +839,7 @@ test('Pi routes transient notices through top-level instructions on GPT-6.2+ Ope
   createPiExtension({ agentDir: o.workspace, tokenEstimator: (s) => s.length })({
     on: (name: string, fn: Function) => (hooks[name] = fn),
     registerTool() {},
-    registerCommand() {},
+    registerCommand(_name: string, cmd: any) { penroCmd = cmd; },
   });
   hooks.session_start({}, ctx);
   // Turn 1 (before usage): before_provider_request runs cleanly with no notice and confirms host support
@@ -1091,11 +1092,65 @@ test('Pi routes transient notices through top-level instructions on GPT-6.2+ Ope
     undefined,
   );
   const toolPatched = hooks.before_provider_request(
-    { payload: { model: 'gpt-6.2-sol', input: [{ type: 'function_call_output', call_id: 'tc2', output: 'x' }] } },
+    {
+      payload: {
+        model: 'gpt-6.2-sol',
+        input: [
+          { type: 'function_call_output', call_id: 'tc2', output: 'x' },
+          { type: 'configuration_update', reasoning: { effort: 'medium' } },
+        ],
+      },
+    },
     ctx,
   );
-  assert.ok(toolPatched);
+  assert.ok(toolPatched, 'trailing configuration_update must not hide trailing tool outputs');
   assert.match(toolPatched.instructions, /<penro_notice>/);
+
+  // 4b. Trailing configuration_update on user turns and Pi custom extension messages also preserve foreground delivery
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63650, output: 20 } } }, ctx);
+  hooks.context({ messages }, ctx);
+  const cfgUserPatched = hooks.before_provider_request(
+    {
+      payload: {
+        model: 'gpt-6.2-sol',
+        input: [...matchingInput, { type: 'configuration_update', reasoning: { effort: 'medium' } }],
+      },
+    },
+    ctx,
+  );
+  assert.ok(cfgUserPatched, 'trailing configuration_update must not drop user-turn notice');
+  assert.match(cfgUserPatched.instructions, /<penro_notice>/);
+
+  const customMsgs = [...messages, { role: 'custom', customType: 'ext-footer', content: 'Extension note' }];
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63660, output: 20 } } }, ctx);
+  hooks.context({ messages: customMsgs }, ctx);
+  const customPatched = hooks.before_provider_request(
+    {
+      payload: {
+        model: 'gpt-6.2-sol',
+        input: [
+          ...matchingInput,
+          { role: 'user', content: [{ type: 'input_text', text: 'Extension note' }] },
+          { type: 'configuration_update', reasoning: { effort: 'medium' } },
+        ],
+      },
+    },
+    ctx,
+  );
+  assert.ok(customPatched, 'trailing Pi custom extension message must anchor foreground notice');
+  assert.match(customPatched.instructions, /<penro_notice>/);
+
+  // 4c. Same-session session_start restart and /penro preset change clear any pending notice
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63670, output: 20 } } }, ctx);
+  hooks.context({ messages }, ctx);
+  hooks.session_start({}, ctx);
+  assert.equal(hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, ctx), undefined);
+
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63680, output: 20 } } }, ctx);
+  hooks.context({ messages }, ctx);
+  await penroCmd.handler('preset paper-v1', ctx);
+  assert.equal(hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, ctx), undefined);
+  await penroCmd.handler('preset latest', ctx);
 
   // 5. Clearing on agent_settled prevents stale notice leaks after run ends
   hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63700, output: 20 } } }, ctx);

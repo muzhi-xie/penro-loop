@@ -105,7 +105,7 @@ test('DeepSeek Flash defaults to lambda=2 on latest/experimental while paper-v1 
   assert.equal(dsLatest.status().lambda, 2);
 });
 
-test('GPT-6.2+ models default activeWorkHysteresis to 4 on latest/experimental while paper-v1 and other models stay at 2', (t) => {
+test('GPT-6.2+ models default activeWorkHysteresis to 3 on latest/experimental while paper-v1 and other models stay at 2', (t) => {
   for (const model of [
     'gpt-6.2-sol',
     'gpt-6.2-astra',
@@ -122,7 +122,7 @@ test('GPT-6.2+ models default activeWorkHysteresis to 4 on latest/experimental w
     'gpt-7.0-mini',
   ]) {
     assert.equal(isPrefixBoundOpenAIModel(model), true, model);
-    assert.equal(resolveDefaultActiveWorkHysteresis(model), 4, model);
+    assert.equal(resolveDefaultActiveWorkHysteresis(model), 3, model);
   }
   for (const model of [
     'gpt-6-sol',
@@ -178,10 +178,10 @@ test('GPT-6.2+ models default activeWorkHysteresis to 4 on latest/experimental w
 
   const effectiveHysteresis = (loop: PenroLoop) => (loop as any).engine.settings.activeWorkHysteresis;
   const latest62 = new PenroLoop({ ...session(t), model: 'gpt-6.2-sol' });
-  assert.equal(effectiveHysteresis(latest62), 4);
+  assert.equal(effectiveHysteresis(latest62), 3);
   assert.equal('active_work_hysteresis' in latest62.status(), false, 'public status() shape must stay unchanged');
   const exp63 = new PenroLoop({ ...session(t), model: 'gpt-6.3-astra', preset: 'experimental' });
-  assert.equal(effectiveHysteresis(exp63), 4);
+  assert.equal(effectiveHysteresis(exp63), 3);
 
   // Explicit activeWorkHysteresis overrides model defaults and survives updateModel
   const override = new PenroLoop({ ...session(t), model: 'gpt-6.2-sol', activeWorkHysteresis: 2.5 });
@@ -193,7 +193,7 @@ test('GPT-6.2+ models default activeWorkHysteresis to 4 on latest/experimental w
   latest62.updateModel({ model: 'gpt-5.4' });
   assert.equal(effectiveHysteresis(latest62), 2);
   latest62.updateModel({ model: 'gpt-6.3-astra' });
-  assert.equal(effectiveHysteresis(latest62), 4);
+  assert.equal(effectiveHysteresis(latest62), 3);
   latest62.updateModel({ model: 'claude-opus-4-7' });
   assert.equal(effectiveHysteresis(latest62), 2);
 
@@ -201,7 +201,7 @@ test('GPT-6.2+ models default activeWorkHysteresis to 4 on latest/experimental w
   const paper62 = new PenroLoop({ ...session(t), model: 'gpt-6.2-sol', preset: 'paper-v1' });
   assert.equal(effectiveHysteresis(paper62), 2);
   paper62.setPreset('latest');
-  assert.equal(effectiveHysteresis(paper62), 4);
+  assert.equal(effectiveHysteresis(paper62), 3);
   paper62.setPreset('paper-v1');
   assert.equal(effectiveHysteresis(paper62), 2);
 

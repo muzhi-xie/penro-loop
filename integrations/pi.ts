@@ -393,6 +393,7 @@ export function createPiExtension(options: PiOptions = {}) {
       unregister = undefined;
     };
     on('session_start', (event, ctx) => {
+      pendingInstructionsNotice = undefined;
       const core = coreFor(ctx, event);
       refresh(ctx, core, display);
       disposeStarline();
@@ -453,7 +454,11 @@ export function createPiExtension(options: PiOptions = {}) {
       pendingInstructionsNotice = undefined;
       display.noticeKind = noticeKind(transient);
       if (transient) {
-        if (beforeProviderRequestObserved && usesOpenAIResponsesInstructionsNotice(ctx.model)) {
+        const tailAnchor =
+          beforeProviderRequestObserved && usesOpenAIResponsesInstructionsNotice(ctx.model)
+            ? extractTailAnchor(messages)
+            : undefined;
+        if (tailAnchor) {
           const sessionId =
             ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
           pendingInstructionsNotice = {
@@ -465,7 +470,7 @@ export function createPiExtension(options: PiOptions = {}) {
             api: String(ctx.model.api),
             sessionId: String(sessionId),
             requestsAtCreate: currentRequests,
-            tailAnchor: extractTailAnchor(messages),
+            tailAnchor,
             injected: false,
           };
         } else {
@@ -572,8 +577,13 @@ export function createPiExtension(options: PiOptions = {}) {
       refresh(ctx, core, display);
     });
     async function openSettings(ctx: Host, core: PenroLoop, anchor?: unknown) {
+      let lastPreset = core.preset;
       try {
         const warning = await settings(ctx, file, core, next => {
+          if (core.preset !== lastPreset) {
+            lastPreset = core.preset;
+            pendingInstructionsNotice = undefined;
+          }
           display.prefs = next;
           refresh(ctx, core, display);
         }, anchor);
@@ -589,9 +599,12 @@ export function createPiExtension(options: PiOptions = {}) {
         const cmd = args.trim();
         const core = coreFor(ctx);
         if (cmd === 'settings') return openSettings(ctx, core);
-        return runCommand(cmd, ctx, core, display,
+        const beforePreset = core.preset;
+        const message = runCommand(cmd, ctx, core, display,
           'Usage: /penro status | /penro settings | /penro panel on|off | /penro preset latest|paper-v1|experimental',
         );
+        if (core.preset !== beforePreset) pendingInstructionsNotice = undefined;
+        return message;
       },
     });
     pi.registerTool({

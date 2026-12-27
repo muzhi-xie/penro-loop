@@ -1086,11 +1086,18 @@ test('DSH preserves provider identity when resolving GPT-6.2+ active-work hyster
   await runPreStep(agent, [userMsg('hi')], 1, 1, { provider: 'openrouter', model: 'openai/gpt-6.2-sol' });
   assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 2, 'non-OpenAI provider must stay at 2x');
 
-  // Switching session modelSelection to official openai activates 4x default on latest
+  // Switching session modelSelection to official openai activates 3x default on latest
   await runPreStep(agent, [], 1, 2, { provider: 'openai', model: 'gpt-6.2-sol' });
-  assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 4, 'OpenAI GPT-6.2+ must use 4x');
+  assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 3, 'OpenAI GPT-6.2+ must use 3x');
 
   // Switching to github-copilot drops back to 2x
   await runPreStep(agent, [], 1, 3, { provider: 'github-copilot', model: 'gpt-6.2-astra' });
   assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 2, 'github-copilot must stay at 2x');
+
+  // When requestContext supplies only model without provider, retain matching header/agent provider (non-OpenAI stays 2x)
+  const copilotSession = new FakeDshSession('dsh-provider-fallback', workspace, (s, ev) => emitSync('session/event', s, ev), 200000, 'gpt-6.2-sol');
+  (copilotSession as any).requestHeader = () => ({ config: { provider: 'github-copilot', model: 'gpt-6.2-sol' } });
+  const copilotAgent = { session: copilotSession, options: { provider: 'github-copilot', model: 'gpt-6.2-sol' } };
+  await runPreStep(copilotAgent, [userMsg('hi')], 1, 1);
+  assert.equal(capturedCore.engine.settings.activeWorkHysteresis, 2, 'requestContext model without provider must retain matching github-copilot provider');
 });

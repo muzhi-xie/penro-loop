@@ -33,7 +33,7 @@ export type ModelCard = {
 };
 
 /** Default active-work hysteresis for GPT-6.2+ models whose encrypted reasoning binds to the exact prompt prefix. */
-export const PREFIX_BOUND_OPENAI_ACTIVE_WORK_HYSTERESIS = 4;
+export const PREFIX_BOUND_OPENAI_ACTIVE_WORK_HYSTERESIS = 3;
 
 /** Built-in reference cards: standard USD per million text tokens [input, cache read, output].
  * Host-supplied priceRates or cost always take precedence.

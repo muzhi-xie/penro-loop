@@ -82,7 +82,7 @@ export function extractTailAnchor(messages: readonly Host[]): TailAnchor | undef
       const [callId] = msg.toolCallId.split('|');
       if (callId) return { kind: 'tool_call_id', value: callId };
     }
-    if (msg.role === 'user') {
+    if (msg.role === 'user' || msg.role === 'custom') {
       const text = textBlocks(msg.content).trim();
       const parts = Array.isArray(msg.content) ? msg.content : [];
       const hasNonText = Array.isArray(msg.content)
@@ -136,10 +136,19 @@ function isToolOutputItem(row: Host): boolean {
 }
 
 function inputMatchesAnchor(input: readonly unknown[], anchor: TailAnchor): boolean {
-  if (!input.length) return false;
+  let end = input.length - 1;
+  while (end >= 0) {
+    const item = input[end];
+    if (item && typeof item === 'object' && !Array.isArray(item) && (item as Host).type === 'configuration_update') {
+      end--;
+      continue;
+    }
+    break;
+  }
+  if (end < 0) return false;
   if (anchor.kind === 'tool_call_id') {
-    // Only inspect the contiguous trailing tool-output batch at the end of input[].
-    for (let i = input.length - 1; i >= 0; i--) {
+    // Inspect the contiguous trailing tool-output batch before any trailing configuration_update items.
+    for (let i = end; i >= 0; i--) {
       const item = input[i];
       if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
       const row = item as Host;
@@ -148,8 +157,8 @@ function inputMatchesAnchor(input: readonly unknown[], anchor: TailAnchor): bool
     }
     return false;
   }
-  // For user turns, require the actual tail item of input[] to be that user message.
-  const tail = input[input.length - 1];
+  // For user/custom turns, require the last conversation item before trailing configuration_update items to match.
+  const tail = input[end];
   if (!tail || typeof tail !== 'object' || Array.isArray(tail)) return false;
   const row = tail as Host;
   if (row.role !== 'user') return false;
@@ -281,7 +290,7 @@ export function applyOpenAIResponsesNotice(
   if (!payloadModelMatches(record.model, pending, activeModel)) {
     return { applied: false };
   }
-  if (pending.tailAnchor && !inputMatchesAnchor(record.input, pending.tailAnchor)) {
+  if (!pending.tailAnchor || !inputMatchesAnchor(record.input, pending.tailAnchor)) {
     return { applied: false };
   }
   if (record.instructions !== undefined && typeof record.instructions !== 'string') {

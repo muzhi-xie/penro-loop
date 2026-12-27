@@ -485,13 +485,15 @@ function modelSettingsFor(
   const reqCtx = safeRead(() => session?.requestContext?.());
   const header = safeRead(() => session?.requestHeader?.());
   const rawModel = selectedModel ?? reqCtx?.model ?? header?.config?.model ?? agent?.options?.model ?? options.model;
+  const matchingProvider = (source?: { provider?: unknown; model?: unknown }) =>
+    typeof source?.provider === 'string' && (!source.model || source.model === rawModel) ? source.provider : undefined;
   const provider =
     selectedModel !== undefined
-      ? selectedProvider ?? reqCtx?.provider ?? header?.config?.provider ?? agent?.options?.provider
+      ? selectedProvider ?? reqCtx?.provider ?? matchingProvider(header?.config) ?? matchingProvider(agent?.options)
       : reqCtx?.model !== undefined
-        ? reqCtx?.provider
+        ? reqCtx?.provider ?? matchingProvider(header?.config) ?? matchingProvider(agent?.options)
         : header?.config?.model !== undefined
-          ? header?.config?.provider
+          ? header?.config?.provider ?? matchingProvider(agent?.options)
           : agent?.options?.model !== undefined
             ? agent?.options?.provider
             : undefined;
