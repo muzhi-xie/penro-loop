@@ -183,11 +183,15 @@ export function createOmpExtension(options: PiOptions = {}) {
         instructions = pendingNotice(sdk, ctx, core, messages, notice, core.status().requests);
         return { messages };
       }
+      // A fresh foreground map advertises current IDs just like an explicit find.
+      state.needFind = false;
       return { messages: messages.concat({ role: 'user', attribution: 'agent', synthetic: true, content: notice, timestamp: 0 }) };
     });
     pi.on('before_provider_request', (event: Host, ctx: Host) => {
-      if (instructions && active && current(ctx) && enabled(ctx))
-        return applyNotice(event.payload, ctx, instructions, active.core, sideReminders);
+      if (!instructions || !active || !current(ctx) || !enabled(ctx)) return;
+      const payload = applyNotice(event.payload, ctx, instructions, active.core, sideReminders);
+      if (payload) active.needFind = false;
+      return payload;
     });
 
     // assistant_message precedes dispatch; Harmony recovery can emit only message_end.
@@ -268,7 +272,9 @@ export function createOmpExtension(options: PiOptions = {}) {
         const action = validatePenroContextArgs(args);
         if (!active || !current(ctx) || !enabled(ctx)) throw Error('penro_context is unavailable in this session.');
         const { core } = active;
-        const { key, wire } = pending(sdk, ctx, active, id);
+        const { key, wire, message } = pending(sdk, ctx, active, id);
+        // A retried tool has no assistant_message event, but its result still needs projection.
+        if (!response && message.usage) response = { key: keyFor(message) };
         if (action === 'find') {
           const hits = findResult(core, key, wire.queries ?? args.queries);
           active.needFind = false;

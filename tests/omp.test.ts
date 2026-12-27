@@ -131,6 +131,37 @@ test('a parallel call cannot consume a pending sibling, nor replay on reopen', a
   assert.equal(h.core().history().length, 0);
 });
 
+for (const first of ['agent_start', 'execute', 'changed prefix', 'changed call', 'successful result']) {
+  test(`OMP retry only reopens the exact failed solo Penro call: ${first}`, async t => {
+    const h = await host(t);
+    const args = { action: 'replace', changes: [{ start_id: h.core().view()[1].id, text: 'blue sample',
+      correction: false, override: false }] };
+    const call: Host = { type: 'toolCall', name: 'penro_context', id: 'wire', arguments: args };
+    h.push('assistant', [call], { stopReason: 'toolUse', usage: { input: 200, output: 30 } });
+    h.push('toolResult', 'prior result', { toolCallId: 'wire', toolName: 'penro_context', isError: first !== 'successful result' });
+    await h.fire('agent_end');
+    const prior = h.core().archive;
+    await h.open();
+    h.branch.pop();
+    if (first === 'changed prefix') h.branch[1].message.content = 'unrelated source';
+    if (first === 'changed call') call.arguments = { ...args, changes: [{ start_id: 'r000001', text: null }] };
+    if (first === 'agent_start') await h.fire('agent_start');
+    if (first !== 'agent_start' && first !== 'execute') {
+      await assert.rejects(h.execute(call.arguments), /Stale/);
+      assert.equal(h.core().history().length, 0);
+      return;
+    }
+    const result = await h.execute(args);
+    h.push('toolResult', result.content, { toolCallId: 'wire', toolName: 'penro_context', details: result.details });
+    assert.ok(hasSummary(await h.view()));
+    assert.equal(h.core().status().requests, 0);
+    await h.open();
+    assert.equal(h.core().archive, prior);
+    assert.ok(hasSummary(await h.view()));
+    assert.equal(h.core().history().length, 1);
+  });
+}
+
 test('a direct fork uses the public prefix boundary, without the later parent turn', async t => {
   const h = await host(t);
   await h.replace();
@@ -280,6 +311,48 @@ test('pressure and authorization follow the active model; retry the same notice,
   assert.equal(await h.fire('before_agent_start', { systemPrompt: [] }), undefined);
   assert.deepEqual(h.tools, ['penro_context']);
 });
+
+for (const delivery of ['context', 'Codex instructions', 'declined Codex instructions']) {
+  test(`after an offline edit, replace requires a delivered map or find: ${delivery}`, async t => {
+    const h = await host(t), prior = h.core().archive, stale = h.core().view()[1].id;
+    h.branch[1].message.content = 'one old fact revised ' + 'evidence '.repeat(12000);
+    if (delivery !== 'context') Object.assign(h.ctx.model, {
+      provider: 'openai-codex', api: 'openai-codex-responses', id: 'gpt-6.3-astra',
+    });
+    await h.open();
+    assert.notEqual(h.core().archive, prior);
+    h.fire('assistant_message', { message: { role: 'assistant', usage: { input: 108000, output: 1 }, timestamp: 9 } });
+    await h.fire('before_agent_start', { systemPrompt: [] });
+    const tail = (await h.view()).at(-1)!;
+    const replace = (start_id: string) => h.call({ action: 'replace',
+      changes: [{ start_id, text: 'blue sample', correction: false, override: false }] });
+    const declined = delivery === 'declined Codex instructions';
+    let sent;
+    if (delivery !== 'context') {
+      assert.equal(tail.content, 'current');
+      sent = await h.fire('before_provider_request', { payload: {
+        model: h.ctx.model.id, input: [{ role: 'user', content: declined ? 'other' : 'current' }],
+        instructions: 'base', prompt_cache_key: h.header.id, client_metadata: { session_id: h.header.id, turn_id: 'turn' },
+      } });
+    } else assert.equal(tail.role, 'user');
+    if (declined) {
+      assert.equal(sent, undefined);
+      await assert.rejects(replace(stale), /History changed/);
+      assert.equal(h.core().history().length, 0);
+      h.push('toolResult', 'History changed', { toolCallId: 'wire', toolName: 'penro_context', isError: true });
+      await h.replace();
+    } else {
+      const notice = delivery === 'context' ? tail.content : sent.instructions;
+      assert.match(notice, /<penro_notice>[\s\S]*Current context map/);
+      const work = /^(r\d+)  work  /m.exec(notice);
+      assert.ok(work);
+      await replace(work[1]);
+    }
+    assert.ok(hasSummary(await h.view()));
+    await h.open();
+    assert.ok(hasSummary(await h.view()));
+  });
+}
 
 for (const first of ['context', 'turn_end']) {
   test(`pressure advances once when ${first} arrives first, including Harmony recovery`, async t => {

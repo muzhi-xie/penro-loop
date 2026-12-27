@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { qualifyModelId } from '../src/policy-types.ts';
 import { PenroLoop, sessionDirectory, type Message } from '../src/spi.ts';
-import { canonical, projection, type Host } from './omp-messages.ts';
+import { blocks, canonical, projection, type Host } from './omp-messages.ts';
 import { PiSession } from './pi-session.ts';
 import type { PiOptions } from './pi.ts';
 
@@ -82,6 +82,29 @@ export function stale(state: LinearSession, sm: Host) {
   return state.revision !== sm.bodyRevision || (state.length > 0 && sm.getModelBranchView()[state.length - 1] !== state.tail);
 }
 
+// OMP /retry removes a failed result and re-executes its assistant without a new model turn.
+function aligned(sdk: Host, ctx: Host, state: LinearSession) {
+  const sm = ctx.sessionManager;
+  if (!stale(state, sm)) return true;
+  const failed = state.records.at(-1);
+  if (state.revision !== sm.bodyRevision || !failed?.isError || !failed.resultFor ||
+      state.records.at(-2)?.calls?.length !== 1 || Object.hasOwn(state.core.receipts, failed.resultFor)) return false;
+  const branch: Host[] = sm.getModelBranchView();
+  const index = branch.findLastIndex(row => row.type === 'message');
+  const message = branch[index]?.message;
+  if (message?.role !== 'assistant') return false;
+  const call = blocks(message).find(b => b.type === 'toolCall' && b.name === 'penro_context');
+  if (!call) return false;
+  const { records, callId } = batch(sdk, ctx, state.core, call.id);
+  if (callId !== failed.resultFor || records.length !== state.records.length - 1 ||
+      digest(records) !== digest(state.records, records.length)) return false;
+  // The entire prefix, including the recorded call, matched. Reopen only that last exchange.
+  state.records.length -= 2;
+  state.length = state.openedAt = index;
+  state.tail = branch[index - 1];
+  return true;
+}
+
 function publish(state: Pick<LinearSession, 'core' | 'home' | 'run' | 'owner' | 'file'>,
   ctx: Host, data: ReturnType<typeof batch>, saved?: Head) {
   const { core, home, run, owner } = state, { records, originals } = data;
@@ -131,7 +154,7 @@ export function sync(sdk: Host, ctx: Host, state: LinearSession, options: PiOpti
     const prefixIds = kept > 0 ? state.records.slice(0, kept).map(m => m.id) : [];
     state.core.nativeCompacted(compact.id && compact.summary && prefixIds.length
       ? { key: compact.id + ':0', summary: compact.summary, prefixIds } : undefined);
-  } else if (stale(state, sm)) return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
+  } else if (!aligned(sdk, ctx, state)) return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
   else if (state.length === sm.getModelBranchView().length && state.model === ctx.model) return state;
   const data = batch(sdk, ctx, state.core);
   if (!compact && (data.records.length < state.records.length || state.records.some((m, i) => m.id !== data.records[i].id) ||
@@ -143,10 +166,10 @@ export function sync(sdk: Host, ctx: Host, state: LinearSession, options: PiOpti
 export function pending(sdk: Host, ctx: Host, state: LinearSession, id: string) {
   const branch: Host[] = ctx.sessionManager.getModelBranchView();
   const index = branch.findLastIndex(row => row.type === 'message' && row.message.role === 'assistant');
-  if (index < state.openedAt || stale(state, ctx.sessionManager)) throw Error('Stale Penro call. Run find again.');
+  if (!aligned(sdk, ctx, state) || index < state.openedAt) throw Error('Stale Penro call. Run find again.');
   const data = batch(sdk, ctx, state.core, id);
   const call = branch[index].message.content.find((b: Host) => b.type === 'toolCall' && b.id === id && b.name === 'penro_context');
   if (!data.callId || !call) throw Error('Run penro_context as a recorded tool call.');
   state.core.sync(data.records);
-  return { key: data.callId, wire: call.arguments };
+  return { key: data.callId, wire: call.arguments, message: branch[index].message };
 }
