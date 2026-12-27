@@ -1096,6 +1096,7 @@ test('DSH preserves provider identity when resolving GPT-6.2+ active-work hyster
 
   // When requestContext supplies only model without provider, retain matching header/agent provider (non-OpenAI stays 2x)
   const copilotSession = new FakeDshSession('dsh-provider-fallback', workspace, (s, ev) => emitSync('session/event', s, ev), 200000, 'gpt-6.2-sol');
+  (copilotSession as any).requestContext = () => ({ model: 'gpt-6.2-sol', contextWindow: 200000 });
   (copilotSession as any).requestHeader = () => ({ config: { provider: 'github-copilot', model: 'gpt-6.2-sol' } });
   const copilotAgent = { session: copilotSession, options: { provider: 'github-copilot', model: 'gpt-6.2-sol' } };
   await runPreStep(copilotAgent, [userMsg('hi')], 1, 1);

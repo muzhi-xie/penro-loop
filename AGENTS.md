@@ -10,7 +10,6 @@
 - **Release tracks**: `main` is the maintainer-reviewed stable branch (never push directly); `ai-preview` is the rapid preview branch for testing verified changes before promotion to `main`.
 - **Engineering standards**:
   - **Root-cause & sibling-class fixes**: identify the underlying root cause behind any bug or PR and address sibling failure classes across hosts (Pi, DSH, SPI) rather than patching single symptoms.
-  - **Core path first**: optimize for real daily sessions and host flows; avoid speculative edge-case over-engineering until observed in practice.
   - **4-layer responsibility split**: keep core economics & archive integrity in `src/`; keep host protocol/settings/UI translation in `integrations/`; leave filesystem sandboxing, auth, and execution isolation to the host harness; resolve third-party provider quirks upstream (or isolate temporary shims in a dedicated removable compatibility module rather than hardcoding into main adapters).
   - **Lean always-on prompts, actionable errors**: keep always-sent tool schemas and system instructions compact (guarded by `tests/scenarios.test.ts`), and put detailed self-healing guidance in on-error messages.
   - **Scrutinize hardcoded numbers**: justify any hardcoded limit, cutoff, or default threshold with measured data or physical bounds and validate across a multi-scale test matrix (`128K`–`1M` windows, varying reserves, short vs. long sessions).

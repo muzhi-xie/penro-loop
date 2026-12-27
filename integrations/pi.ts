@@ -394,6 +394,7 @@ export function createPiExtension(options: PiOptions = {}) {
     };
     on('session_start', (event, ctx) => {
       pendingInstructionsNotice = undefined;
+      display.noticeKind = '';
       const core = coreFor(ctx, event);
       refresh(ctx, core, display);
       disposeStarline();
@@ -582,6 +583,7 @@ export function createPiExtension(options: PiOptions = {}) {
           if (core.preset !== lastPreset) {
             lastPreset = core.preset;
             pendingInstructionsNotice = undefined;
+            display.noticeKind = '';
           }
           display.prefs = next;
           refresh(ctx, core, display);
@@ -602,7 +604,11 @@ export function createPiExtension(options: PiOptions = {}) {
         const message = runCommand(cmd, ctx, core, display,
           'Usage: /penro status | /penro settings | /penro panel on|off | /penro preset latest|paper-v1|experimental',
         );
-        if (core.preset !== beforePreset) pendingInstructionsNotice = undefined;
+        if (core.preset !== beforePreset) {
+          pendingInstructionsNotice = undefined;
+          display.noticeKind = '';
+          refresh(ctx, core, display);
+        }
         return message;
       },
     });
