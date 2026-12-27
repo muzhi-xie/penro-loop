@@ -114,7 +114,7 @@ function correction(loop: PenroLoop) {
   const before = loop.replace([{ start_id: old.id, text: 'count 41' }]).messages;
   const edit = { start_id: before[0].id, text: 'count 42' };
   if (loop.preset !== 'experimental') {
-    assert.throws(() => loop.replace([{ ...edit, correction: true }]), /Invalid range/);
+    assert.throws(() => loop.replace([{ ...edit, correction: true }]), /requires the experimental preset/);
     const after = loop.replace([edit]).messages;
     assert.equal(after.length, before.length);
     assert.match(after[0].text!, /^count 42/);

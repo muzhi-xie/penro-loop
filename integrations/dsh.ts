@@ -10,11 +10,12 @@ import {
   type Message,
   type MessageContent,
   type Node,
+  type Replacement,
 } from '../src/spi.ts';
 import type { Preset } from '../src/presets.ts';
 import { summaryMessage, receiptMessage } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
-import { tool, validatePenroContextArgs } from '../src/tool.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { textBlocks } from '../src/content.ts';
 import { qualifyModelId } from '../src/policy-types.ts';
 
@@ -679,9 +680,11 @@ function preflightRequestedChanges(
   const ids = beforeNodes.map((n) => n.id);
   const index = buildSurfaceIndex(session, state);
   for (const change of changes) {
-    if (!change || typeof change !== 'object') continue;
-    const startId = (change as Host).start_id;
-    const endId = (change as Host).end_id ?? startId;
+    if (!change || typeof change !== 'object' || Array.isArray(change)) continue;
+    const record = change as Record<string, unknown>;
+    const startId = Object.hasOwn(record, 'start_id') ? record.start_id : undefined;
+    const rawEndId = Object.hasOwn(record, 'end_id') ? record.end_id : undefined;
+    const endId = rawEndId === undefined || rawEndId === null ? startId : rawEndId;
     if (typeof startId !== 'string' || typeof endId !== 'string') continue;
     const sIdx = ids.indexOf(startId);
     const eIdx = ids.indexOf(endId);
@@ -1178,8 +1181,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         },
       },
       async execute(args: unknown, exec: Host) {
-        const actionName = validatePenroContextArgs(args);
-        const input = args as Host;
+        const parsed = parsePenroContextArgs(args);
         const session = exec?.agent?.session;
         if (!session) throw Error('penro_context requires an active DSH session');
         const state = stateFor(session, exec.agent);
@@ -1189,9 +1191,9 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         flushPendingSurfaceCommit(session, state);
         const before = syncSessionMessages(session, state);
 
-        if (actionName === 'find') {
+        if (parsed.action === 'find') {
           const self = before.find((n) => n.messages?.some((m) => m.calls?.includes(String(exec.callId))));
-          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(input.queries)) || 'No matching current groups.'}`;
+          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(state.core.find(parsed.queries as string[])) || 'No matching current groups.'}`;
           return {
             status: 'context_lookup',
             text,
@@ -1206,10 +1208,11 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         }
 
         const callId = String(exec.callId);
+        const changes = parsed.changes as Replacement[];
         // Preflight DSH surface spans & tool-pair closure BEFORE committing to Penro disk storage.
-        preflightRequestedChanges(input.changes, before, session, state, callId);
+        preflightRequestedChanges(changes, before, session, state, callId);
 
-        const result = state.core.replace(input.changes, callId);
+        const result = state.core.replace(changes, callId);
         updateNodeCounts(state, result.messages);
         const afterById = new Map(result.messages.map((n) => [n.id, n]));
         const surfaceIndex = buildSurfaceIndex(session, state);

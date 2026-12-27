@@ -21,10 +21,11 @@ import {
   type HostOptions,
   type Message,
   type MessageContent,
+  type Replacement,
 } from '../src/spi.ts';
 import { summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { PiSession } from './pi-session.ts';
-import { tool, validatePenroContextArgs } from '../src/tool.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 import { qualifyModelId } from '../src/policy-types.ts';
 import {
@@ -600,15 +601,16 @@ export function createPiExtension(options: PiOptions = {}) {
       parameters: tool.schema,
       executionMode: 'sequential',
       async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
-        const actionName = validatePenroContextArgs(args);
+        const parsed = parsePenroContextArgs(args);
         const core = coreFor(ctx),
           messages = projection(ctx);
         if (messages) exchange(messages, core, ctx);
-        if (actionName === 'find') return findResult(core, callId, args.queries);
-        const result = core.replace(args.changes, callId);
+        if (parsed.action === 'find') return findResult(core, callId, parsed.queries as string[]);
+        const changes = parsed.changes as Replacement[];
+        const result = core.replace(changes, callId);
         pendingInstructionsNotice = undefined;
         display.noticeKind = '';
-        display.action = replacementAction(core.preset, args.changes, result.receipt);
+        display.action = replacementAction(core.preset, changes, result.receipt);
         refresh(ctx, core, display);
         return replacementResult(result);
       },
