@@ -49,6 +49,7 @@ export class AnthropicSseTap {
   private readonly onToolCall?: (call: ToolCall) => void;
   private chunks: string[] = [];
   private carry = '';
+  private errored = false;
 
   constructor(onToolCall?: (call: ToolCall) => void) {
     this.onToolCall = onToolCall;
@@ -86,7 +87,12 @@ export class AnthropicSseTap {
     } catch {
       return;
     }
-    if (!object(data)) return;
+    if (this.errored || !object(data)) return;
+    if ((data.type ?? event) === 'error' || Boolean(data.error)) {
+      this.errored = true;
+      this.observed.completed = false;
+      return;
+    }
     switch (data.type ?? event) {
       case 'content_block_start': {
         const call = toolCall(data.content_block);
@@ -117,7 +123,7 @@ export class AnthropicSseTap {
       this.chunks = [];
       this.carry = '';
     }
-    if (this.observed.completed || this.observed.stopReason)
+    if (!this.errored && (this.observed.completed || this.observed.stopReason))
       this.observed.usage = usageOf(this.counts);
     return this.observed;
   }

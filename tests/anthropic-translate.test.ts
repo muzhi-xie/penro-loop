@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { PenroLoop, type Node } from '../src/spi.ts';
 import { groupMessages, isComplete } from '../src/messages.ts';
@@ -67,6 +68,30 @@ test('human identities survive reminder changes, repeats and tool continuations'
   assert.equal(next.hasNewUserTurn, false);
 });
 
+test('identity preserves plain text and includes canonical media even without a caption', () => {
+  const caption = text('describe');
+  const digest = createHash('sha256').update('describe').digest('hex').slice(0, 16);
+  const identity = (message: Message) => {
+    const messages = [message];
+    return [deriveStreamKey({ messages }), toPenroMessages(messages, {}).records[0].id];
+  };
+  for (const message of [user('describe'), user([caption])])
+    assert.deepEqual(identity(message), [digest, 'u:txt:' + digest + ':0']);
+  for (const type of ['image', 'document']) {
+    for (const prefix of [[], [caption]]) {
+      const a = user([...prefix, { type, source: { data: 'A', format: 'raw' } }]);
+      const b = user([...prefix, { type, source: { data: 'B', format: 'raw' } }]);
+      const retry = user([...prefix, { source: { format: 'raw', data: 'A' }, type, cache_control: { type: 'ephemeral' } }]);
+      assert.deepEqual(identity(a), identity(retry));
+      assert.notEqual(identity(a)[0], identity(b)[0]);
+      assert.notEqual(identity(a)[1], identity(b)[1]);
+    }
+  }
+  const args = (input: unknown) => toPenroMessages([assistant([{ ...call('read'), input }])], {}).records[0].callContents;
+  assert.deepEqual(args({ z: { b: 2, a: 1 }, a: 3 }), args({ a: 3, z: { a: 1, b: 2 } }));
+  assert.notDeepEqual(args({ type: 'setting', cache_control: 1 }), args({ type: 'setting', cache_control: 2 }));
+});
+
 test('single and batched tool results close the exact SPI group without losing wire blocks', () => {
   const thinking = { type: 'thinking', thinking: 'plan', signature: 'keep' };
   const extra = { type: 'image', source: { data: 'small' } };
@@ -77,7 +102,7 @@ test('single and batched tool results close the exact SPI group without losing w
   assert.equal(originals.get('u:tr:a,z'), outputs);
   assert.deepEqual(records[0].calls, ['z', 'a']);
   assert.deepEqual(records[0].callContents, { z: 'Read {"path":"z"}', a: 'Read {"path":"a"}' });
-  assert.equal(records[0].bodyContent, JSON.stringify([text('here'), extra]));
+  assert.deepEqual(JSON.parse(records[0].bodyContent!), [text('here'), extra]);
   assert.deepEqual(records[0].content, [
     { type: 'thinking', text: 'plan' }, text('here'),
     { type: 'tool_call', name: 'Read', arguments: { path: 'z' } }, extra,
@@ -125,6 +150,21 @@ test('cache budget keeps the latest markers and strips any transient marker with
     assert.deepEqual(all.filter((b) => b.cache_control).map((b) => b.text), expected);
   }
   assert.deepEqual(original, before);
+});
+
+test('request caching reserves one breakpoint alongside tools, system and messages', (t) => {
+  const core = new PenroLoop(session(t));
+  const cache_control = { type: 'ephemeral' };
+  const mark = (value: string) => ({ ...text(value), cache_control });
+  const body = {
+    cache_control, tools: [{ name: 'Read', cache_control }], system: [mark('system')],
+    messages: [user([mark('first')]), assistant([mark('middle')]), user([mark('last')])],
+  };
+  const projected = projectAnthropicRequest(body, core, { frozen: true });
+  assert.ok(projected.projected);
+  assert.equal((JSON.stringify(projected.body).match(/"cache_control"/g) ?? []).length, 4);
+  assert.deepEqual(projected.body.messages, [user([text('first')]), assistant([text('middle')]), user([mark('last')])]);
+  assert.deepEqual(projected.body.cache_control, cache_control);
 });
 
 test('projection merges roles, isolates transient notices, and fails open for invalid closure', (t) => {
@@ -354,6 +394,23 @@ test('SSE scans fragmented frames linearly and accepts every split blank line', 
   }
   tap.push('data: {"type":"message_stop"}\r');
   assert.deepEqual(tap.finish(), { completed: true, toolCalls: expected, usage: undefined });
+});
+
+test('SSE errors invalidate usage even after a stop reason and before a trailing stop', () => {
+  for (const error of [
+    { type: 'error', error: { type: 'overloaded_error' } }, {}, { type: 'message_delta', error: true },
+  ]) {
+    for (const trailingStop of [false, true]) {
+      const tap = new AnthropicSseTap();
+      tap.push('data: {"type":"message_start","message":{"usage":{"input_tokens":9}}}\n\n');
+      tap.push('data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n');
+      tap.push('event: error\ndata: ' + JSON.stringify(error) + '\n\n');
+      if (trailingStop) tap.push('data: {"type":"message_stop"}\n\n');
+      const observed = tap.finish();
+      assert.equal(observed.completed, false);
+      assert.equal(observed.usage, undefined);
+    }
+  }
 });
 
 test('direct split usage ignores zero regressions, bad counts and incomplete streams', () => {

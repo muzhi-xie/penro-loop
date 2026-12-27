@@ -34,9 +34,12 @@ export interface PluginBuildOptions {
 }
 
 export function generatePluginFiles(options: PluginBuildOptions): Record<string, string> {
-  const { nodePath = process.execPath, cliEntryPath, mcpEntryPath, hooksEntryPath, runtimeFile, version = '1.2.0' } = options;
+  const { nodePath = process.execPath, cliEntryPath, mcpEntryPath, hooksEntryPath, runtimeFile, version = '1.2.1' } = options;
   const cli = cliEntryPath ? `${quote(nodePath)} ${quote(cliEntryPath)}` : 'penro-claude';
   const proxy = (action: string) => `${cli} proxy ${action} --runtime-file ${quote(runtimeFile)}`;
+  const selected = (action: string) => proxy(action) + ' --session-id <session-id>';
+  const selection = 'Replace <session-id> with the Session ID from SessionStart. ' +
+    'If missing, list sessions with `' + proxy('status') + '` first.';
   function hook(event: ClaudeHookEvent, matcher?: string) {
     const command = [quote(nodePath), quote(hooksEntryPath), event, '--runtime-file', quote(runtimeFile)].join(' ');
     return [{ matcher, hooks: [{ type: 'command', command, timeout: 5 }] }];
@@ -64,12 +67,12 @@ description: Inspect or control the Penro Loop proxy for this session
 ---
 
 For /penro, use status by default. Run only the requested command from this list
-and report the result. Use --session-id or --session-key to select one session.
+and report the result. ${selection}
 
-- \`${proxy('status')}\`
-- \`${proxy('freeze')}\`
-- \`${proxy('unfreeze')}\`
-- \`${proxy('preset latest')}\` (replace latest with paper-v1 or experimental if requested)
+- \`${selected('status')}\`
+- \`${selected('freeze')}\`
+- \`${selected('unfreeze')}\`
+- \`${selected('preset latest')}\` (replace latest with paper-v1 or experimental if requested)
 - \`${proxy('doctor')}\`
 
 Request: $ARGUMENTS
@@ -83,8 +86,10 @@ Use \`penro_context\` with \`action="find"\` and queries to locate completed gro
 When folding obsolete work is worthwhile, call \`action="replace"\` with changes alone
 after all other tools finish. Preserve exact facts, the latest request and open tasks.
 Read originals via \`<penro_directory>\` whenever a detail needs verification.
-Use \`${proxy('freeze')}\` to pause edits and offloading before exit.
-Resume with \`${proxy('unfreeze')}\`.
+${selection}
+Use \`${selected('status')}\` to inspect this session.
+Use \`${selected('freeze')}\` to pause edits and offloading before exit.
+Resume with \`${selected('unfreeze')}\`. Change presets with \`${selected('preset latest')}\`.
 `,
     'README.md': `# Penro Loop for Claude Code
 
@@ -445,11 +450,32 @@ async function healthy(runtime: RuntimeFile | undefined, fetchImpl: typeof fetch
   }
 }
 
+function isVanished(error: unknown) {
+  const err = error as NodeJS.ErrnoException | undefined;
+  return err?.code === 'ENOENT' || err?.code === 'ESTALE' || err?.errno === -116;
+}
+
+function statOrMissing(path: string) {
+  try {
+    return statSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    if (!isVanished(error)) throw error;
+  }
+}
+
+function unlinkQuiet(path: string) {
+  try {
+    rmSync(path, { force: true });
+  } catch (error) {
+    if (!isVanished(error)) throw error;
+  }
+}
+
 function lockContents(path: string) {
   try {
     return readFileSync(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (!isVanished(error)) throw error;
   }
 }
 
@@ -466,7 +492,7 @@ function lockHolder(raw: string) {
 function staleLock(path: string, raw: string) {
   const holder = lockHolder(raw);
   if (!holder) {
-    const stat = statSync(path, { throwIfNoEntry: false });
+    const stat = statOrMissing(path);
     return stat && Date.now() - stat.mtimeMs > 1000;
   }
   if (Date.now() - holder.at > 30_000) return true;
@@ -483,7 +509,7 @@ function reapLock(lockPath: string, raw: string) {
   try {
     renameSync(lockPath, reapPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    if (isVanished(error)) return true;
     throw error;
   }
   try {
@@ -496,7 +522,7 @@ function reapLock(lockPath: string, raw: string) {
     }
     return false;
   } finally {
-    rmSync(reapPath, { force: true });
+    unlinkQuiet(reapPath);
   }
 }
 
@@ -518,7 +544,7 @@ async function withLock<T>(lockPath: string, fn: () => T | Promise<T>, timeoutMs
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       }
     } finally {
-      rmSync(temp, { force: true });
+      unlinkQuiet(temp);
     }
     if (Date.now() >= deadline) throw Error('Timed out waiting for proxy runtime lock');
     const raw = lockContents(lockPath);
@@ -528,15 +554,15 @@ async function withLock<T>(lockPath: string, fn: () => T | Promise<T>, timeoutMs
   try {
     return await fn();
   } finally {
-    if (statSync(lockPath, { throwIfNoEntry: false })?.ino === myIno &&
-        lockHolder(lockContents(lockPath) ?? '')?.id === lockId) rmSync(lockPath, { force: true });
+    if (statOrMissing(lockPath)?.ino === myIno &&
+        lockHolder(lockContents(lockPath) ?? '')?.id === lockId) unlinkQuiet(lockPath);
   }
 }
 
 async function removeOwnedRuntime(path: string, owner: Pick<RuntimeFile, 'pid' | 'token'>) {
   await withLock(path + '.lock', () => {
     const current = runtimeAt(path);
-    if (current?.pid === owner.pid && current.token === owner.token) rmSync(path, { force: true });
+    if (current?.pid === owner.pid && current.token === owner.token) unlinkQuiet(path);
   });
 }
 
@@ -710,25 +736,33 @@ export async function runClaudeCli(argv = process.argv.slice(2), deps: CliDepend
     }
 
     if (command === 'run') {
-      const stale = Object.entries(pluginFiles(runtimeFile)).some(([name, expected]) => {
-        const path = join(pluginDir, name);
-        return !existsSync(path) || readFileSync(path, 'utf8') !== expected;
+      // Serialize the shared plugin refresh so another run cannot observe a partial manifest.
+      await withLock(join(stateDir, 'plugin.lock'), () => {
+        const stale = Object.entries(pluginFiles(runtimeFile)).some(([name, expected]) => {
+          const path = join(pluginDir, name);
+          return !existsSync(path) || readFileSync(path, 'utf8') !== expected;
+        });
+        if (stale) installClaudePlugin(paths);
       });
-      if (stale) installClaudePlugin(paths);
-      if (runtime && await healthy(runtime, fetchImpl)) return await runClaude(pluginDir, runtime.url, forwarded, env);
-      let temporary;
+      const running = runtime && await healthy(runtime, fetchImpl) ? runtime : runtimeAt(runtimeFile);
+      if (running && (running === runtime || await healthy(running, fetchImpl)))
+        return await runClaude(pluginDir, running.url, forwarded, { ...env, PENRO_RUNTIME_FILE: runtimeFile });
+
+      const runDir = join(stateDir, 'runs', 'run-' + process.pid + '-' + randomBytes(6).toString('hex'));
+      const tempRuntimeFile = join(runDir, 'runtime.json');
+      const tempPluginDir = join(runDir, 'plugin');
+      mkdirSync(runDir, { recursive: true, mode: 0o700 });
       try {
-        temporary = await launchProxy(flags, stateDir, runtimeFile, upstream(), fetchImpl);
-      } catch (error) {
-        if (!(error instanceof ProxyAlreadyRunningError)) throw error;
-        const running = runtimeAt(runtimeFile);
-        if (!running || !await healthy(running, fetchImpl)) throw error;
-        return await runClaude(pluginDir, running.url, forwarded, env);
-      }
-      try {
-        return await runClaude(pluginDir, temporary.url, forwarded, env);
+        for (const [name, contents] of Object.entries(pluginFiles(tempRuntimeFile)))
+          atomicWrite(join(tempPluginDir, name), contents);
+        const temporary = await launchProxy(flags, stateDir, tempRuntimeFile, upstream(), fetchImpl);
+        try {
+          return await runClaude(tempPluginDir, temporary.url, forwarded, { ...env, PENRO_RUNTIME_FILE: tempRuntimeFile });
+        } finally {
+          await temporary.stop();
+        }
       } finally {
-        await temporary.stop();
+        rmSync(runDir, { recursive: true, force: true });
       }
     }
 

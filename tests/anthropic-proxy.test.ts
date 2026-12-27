@@ -3,13 +3,13 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { lookup } from 'node:dns/promises';
 import { once } from 'node:events';
-import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  createAnthropicProxy, readRuntimeFile, writeRuntimeFile, type AnthropicProxyHandle,
+  createAnthropicProxy, readRuntimeFile, writeRuntimeFile, type AnthropicProxyHandle, type AnthropicProxyOptions,
 } from '../integrations/anthropic-proxy.ts';
 import { deriveStreamKey, type AnthropicContentBlock, type AnthropicRequest } from '../integrations/anthropic-translate.ts';
 import { AnthropicSseTap } from '../integrations/anthropic-sse.ts';
@@ -41,7 +41,8 @@ function request(first = 'old question'): AnthropicRequest {
 
 interface Incoming { url: string; method: string; headers: http.IncomingHttpHeaders; raw: string }
 type Respond = (res: http.ServerResponse, input: Incoming) => void;
-async function fixture(t: TestContext, tokenEstimator?: TokenEstimator, baseQuery = '') {
+async function fixture(t: TestContext, tokenEstimator?: TokenEstimator, baseQuery = '',
+  limits: Pick<AnthropicProxyOptions, 'maxBodyBytes' | 'maxSessions' | 'maxBindings'> = {}) {
   const { workspace } = session(t);
   const received: Incoming[] = [];
   const cores = new Map<string, PenroLoop>();
@@ -67,7 +68,7 @@ async function fixture(t: TestContext, tokenEstimator?: TokenEstimator, baseQuer
   let url: string;
   async function start() {
     proxy = createAnthropicProxy({
-      storageDir: workspace, workspace, upstreamUrl, tokenEstimator,
+      storageDir: workspace, workspace, upstreamUrl, tokenEstimator, ...limits,
       onCore(key, core) {
         cores.set(key, core);
         const notice = core.buildTransientNotice.bind(core);
@@ -227,7 +228,7 @@ test('chaining routes streaming find and JSON replace by call ID across two stre
   assert.ok(!JSON.stringify(status).includes(f.proxy.controlToken));
 });
 
-test('session controls select the first stream while tool operations require an exact stream', async (t) => {
+test('session controls and unbound offloads prefer the primary while bound calls keep their stream', async (t) => {
   const f = await fixture(t);
   const main = request();
   const side = request('side task');
@@ -253,6 +254,13 @@ test('session controls select the first stream while tool operations require an 
   assert.equal(frozen.primary, true);
   assert.equal(frozen.usableWindow, status.usableWindow);
   assert.equal(f.proxy.status(sideKey).frozen, false);
+  const large = { toolName: 'Bash', text: 'large output\n'.repeat(20000) };
+  assert.deepEqual(await f.control('offload', { sessionId, ...large }), { offloaded: false });
+  for (const selector of [{ sessionId, callId }, { sessionKey: sideKey }]) {
+    const saved = await f.control('offload', { ...selector, ...large });
+    assert.equal(saved.offloaded, true);
+    assert.ok(saved.file.startsWith(secondary.archive));
+  }
   const resumed = await f.control('unfreeze', { sessionId });
   assert.equal(resumed.sessionKey, mainKey);
   assert.equal(resumed.frozen, false);
@@ -268,7 +276,7 @@ test('session controls select the first stream while tool operations require an 
   await (await f.send(main, path, 'other')).text();
   const rebound = await f.control('bind-call', { sessionId: 'other', callId });
   assert.equal(rebound.sessionKey, 'other.' + deriveStreamKey(main));
-  for (const [route, body] of [['freeze', {}], ['offload', { sessionId, toolName: 'Read', text: 'small' }]] as const) {
+  for (const [route, body] of [['freeze', {}], ['offload', {}]] as const) {
     const response = await fetch(f.url + '/_penro/' + route, {
       method: 'POST', headers: { authorization: 'Bearer ' + f.proxy.controlToken }, body: JSON.stringify(body),
     });
@@ -425,8 +433,90 @@ test('helpers, probes, unknown counts, errors and unrelated routes stay transpar
   const [key, core] = [...f.cores][0];
   assert.match(key, /^h_[0-9a-f]{64}\.[0-9a-f]{16}$/);
   assert.equal(core.archive, join(f.workspace, '.penro', key));
+  assert.deepEqual(f.proxy.status(), { sessions: [] });
+  assert.ok(!existsSync(join(core.archive, 'proxy-state.json')));
   assert.equal(core.status().requests, 0);
 });
+
+for (const failure of ['HTTP 500', 'network failure']) {
+  test(failure + ' rolls back the transcript and leaves a pending primary handoff retryable', async (t) => {
+    const f = await fixture(t);
+    const main = request();
+    await (await f.send(main)).text();
+    const [key, core] = [...f.cores][0];
+    const file = join(core.archive, 'proxy-state.json');
+    const before = readFileSync(file, 'utf8');
+    const view = core.view();
+    const update = t.mock.method(core, 'updateModel');
+    const next = structuredClone(main);
+    next.model = 'model-b';
+    next.messages.push({ role: 'assistant', content: 'done' }, { role: 'user', content: 'new work' });
+    const errorBytes = Buffer.from([0, 255, 13, 10]);
+    async function reject(body: AnthropicRequest) {
+      const snapshot = readFileSync(file, 'utf8');
+      let pending: { snapshot: string; primary: unknown; updates: number } | undefined;
+      const updates = update.mock.callCount();
+      f.reply((res) => {
+        pending = {
+          snapshot: readFileSync(file, 'utf8'), primary: f.proxy.status(key).primary, updates: update.mock.callCount(),
+        };
+        if (failure === 'network failure') return res.destroy();
+        res.writeHead(500, { 'retry-after': '7' });
+        res.end(errorBytes);
+      });
+      const response = await f.send(body);
+      assert.deepEqual(pending, { snapshot, primary: true, updates });
+      if (failure === 'network failure') {
+        assert.equal(response.status, 502);
+        assert.deepEqual(await response.json(), { error: 'Upstream request failed' });
+      } else {
+        assert.equal(response.status, 500);
+        assert.equal(response.headers.get('retry-after'), '7');
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), errorBytes);
+      }
+      f.reply((res) => res.end(JSON.stringify({ usage })));
+    }
+    await reject(next);
+    assert.equal(update.mock.callCount(), 0);
+    assert.deepEqual(core.view(), view);
+    assert.equal(readFileSync(file, 'utf8'), before);
+    const status = await f.control('status?sessionId=' + sessionId);
+    assert.equal(status.projectionActive, false);
+    assert.equal(status.contextLimitError, false);
+    assert.deepEqual(status.telemetry, JSON.parse(before).telemetry);
+    assert.equal(status.sessionKey, key);
+    await (await f.send(main, path + '/count_tokens')).text();
+    assert.deepEqual(core.view(), view);
+    await (await f.send(next)).text();
+    assert.deepEqual(f.turns, [true, true, true]);
+    assert.equal(update.mock.callCount(), 1);
+    assert.equal(f.proxy.status(key).conflicted, false);
+    assert.equal(f.proxy.status(key).projectionActive, true);
+    const after = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(after.recordIds.length, next.messages.length);
+    assert.notEqual(after.telemetry.lastUserHash, JSON.parse(before).telemetry.lastUserHash);
+
+    await f.control('native-compact', { sessionId });
+    const marker = join(f.workspace, '.penro', '.primary', sessionId + '.json');
+    const pending = readFileSync(marker, 'utf8');
+    const committed = readFileSync(file, 'utf8');
+    const rewritten = request('rewritten opening');
+    const candidate = sessionId + '.' + deriveStreamKey(rewritten);
+    await reject(rewritten);
+    assert.equal(readFileSync(marker, 'utf8'), pending);
+    assert.equal(readFileSync(file, 'utf8'), committed);
+    const primary = await f.control('status?sessionId=' + sessionId);
+    assert.equal(primary.sessionKey, key);
+    assert.equal(primary.projectionActive, false);
+    assert.throws(() => f.proxy.status(candidate), /Unknown sessionKey/);
+    assert.ok(!existsSync(join(f.cores.get(candidate)!.archive, 'proxy-state.json')));
+    await (await f.send(rewritten)).text();
+    assert.deepEqual(f.turns.slice(-2), [true, true]);
+    assert.equal((await f.control('status?sessionId=' + sessionId)).sessionKey, candidate);
+    assert.equal(f.proxy.status(key).primary, false);
+    assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), { primarySessionKey: candidate });
+  });
+}
 
 const responses = [
   { route: path, stream: false, body: JSON.stringify({ content: [toolBlock('answer')], usage }) },
@@ -459,6 +549,30 @@ test('corrupt saved state preserves request bytes and complete JSON, SSE and cou
   }
 });
 
+test('corrupt frozen state never registers a writable session on retries', async (t) => {
+  const f = await fixture(t);
+  await (await f.send(request())).text();
+  const [sessionKey, core] = [...f.cores][0];
+  await f.control('freeze', { sessionKey });
+  const file = join(core.archive, 'proxy-state.json');
+  const corrupt = readFileSync(file, 'utf8').trimEnd().slice(0, -1);
+  assert.match(corrupt, /"frozen":true/);
+  writeFileSync(file, corrupt);
+  await f.restart();
+  const raw = JSON.stringify(request(), null, 2) + '\n';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await f.sendRaw(raw);
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal(f.received.at(-1)!.raw, raw);
+    assert.deepEqual(f.proxy.status(), { sessions: [] });
+    assert.throws(() => f.proxy.handleToolCall({
+      sessionKey, action: 'replace', changes: [{ start_id: 'r000001', text: null }],
+    }), /Unknown sessionKey/);
+    assert.equal(readFileSync(file, 'utf8'), corrupt);
+  }
+});
+
 test('request and response persistence failures never truncate successful upstream replies', async (t) => {
   const f = await fixture(t);
   await (await f.send(request())).text();
@@ -481,11 +595,62 @@ test('request and response persistence failures never truncate successful upstre
       const response = await f.sendRaw(raw, route);
       assert.equal(response.status, 200);
       assert.equal(await response.text(), body);
-      if (beforeRequest && route === path) assert.equal(f.received.at(-1)!.raw, raw);
+      if (route === path) assert.equal(f.proxy.status([...f.cores.keys()][0]).projectionActive, true);
       rmSync(file, { recursive: true });
     }
   }
-  assert.equal(core.status().requests, 3);
+  assert.equal(core.status().requests, 5);
+});
+
+test('context limits on non-success replies suspend projection without changing saved usage', async (t) => {
+  const f = await fixture(t);
+  const main = request();
+  await (await f.send(main)).text();
+  const [key, core] = [...f.cores][0];
+  const file = join(core.archive, 'proxy-state.json');
+  const saved = readFileSync(file, 'utf8');
+  for (const [status, message, limited] of [
+    [413, 'maximum context exceeded', true], [422, 'context_length_exceeded', true],
+    [400, 'too many tokens', true], [413, 'payload too large', false],
+  ] as const) {
+    f.reply((res) => { res.writeHead(status); res.end(message); });
+    const response = await f.send(main);
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), message);
+    assert.equal(f.proxy.status(key).projectionActive, false);
+    assert.equal(f.proxy.status(key).contextLimitError, limited);
+    assert.equal(readFileSync(file, 'utf8'), saved);
+  }
+});
+
+test('projection status requires a live success after restart and after an unprojected turn', async (t) => {
+  const f = await fixture(t);
+  const main = request();
+  await (await f.send(main)).text();
+  const [key, core] = [...f.cores][0];
+  const file = join(core.archive, 'proxy-state.json');
+  const saved = readFileSync(file, 'utf8');
+  assert.equal(f.proxy.status(key).projectionActive, true);
+  await f.restart();
+  let beforeHeaders: unknown;
+  f.reply((res) => {
+    beforeHeaders = f.proxy.status(key).projectionActive;
+    res.end(JSON.stringify({ usage }));
+  });
+  await (await f.send(main)).text();
+  assert.equal(beforeHeaders, false);
+  assert.equal(f.proxy.status(key).projectionActive, true);
+  const accepted = readFileSync(file, 'utf8');
+  assert.equal(JSON.parse(accepted).telemetry.requests, JSON.parse(saved).telemetry.requests + 1);
+  const raw = JSON.stringify({ ...main, tools: [] }, null, 2);
+  await (await f.sendRaw(raw)).text();
+  assert.equal(f.received.at(-1)!.raw, raw);
+  assert.equal(f.proxy.status(key).projectionActive, false);
+  assert.equal(readFileSync(file, 'utf8'), accepted);
+  await (await f.send(main, path + '/count_tokens')).text();
+  assert.equal(f.proxy.status(key).projectionActive, false);
+  await (await f.send(main)).text();
+  assert.equal(f.proxy.status(key).projectionActive, true);
 });
 
 test('projection, usage and stream parser exceptions stay local', async (t) => {
@@ -502,6 +667,7 @@ test('projection, usage and stream parser exceptions stay local', async (t) => {
     assert.equal(f.received.at(-1)!.raw, raw);
     assert.equal(mock.mock.callCount(), 1);
     mock.mock.restore();
+    assert.equal(f.proxy.status([...f.cores.keys()][0]).projectionActive, false);
   }
   const record = t.mock.method(core, 'recordUsage', fail);
   for (const { stream, body } of responses.slice(0, 2)) {
@@ -692,7 +858,7 @@ test('MCP uses the shared tool schema and metadata priorities and surfaces contr
     },
   });
   assert.deepEqual(await dispatch('initialize'), {
-    protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'penro-loop', version: '1.2.0' },
+    protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'penro-loop', version: '1.2.1' },
   });
   assert.deepEqual(await dispatch('tools/list'), {
     tools: [{ name: 'penro_context', description: tool.description, inputSchema: tool.schema }],
@@ -714,9 +880,28 @@ test('MCP uses the shared tool schema and metadata priorities and surfaces contr
     { ...expected, body: { ...args, callId: 'b', sessionId: 't' } },
     { ...expected, body: { ...args, callId: 'c' } },
   ]);
+  for (const invalid of [{ ...args, changes: [] }, { ...args, sessionKey: 'other' }, { action: 'invalid' }]) {
+    const reply = await mcpCall(dispatch, 'invalid', invalid);
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0].text, /Invalid penro_context/);
+  }
   const unknown = await dispatch('tools/call', { name: 'other' }) as Reply;
   assert.equal(unknown.isError, true);
   assert.equal(requests.length, 3);
+});
+
+test('proxy validates the shared envelope and every supplied selector before routing', async (t) => {
+  const f = await fixture(t);
+  await (await f.send(request())).text();
+  const [sessionKey] = f.cores.keys();
+  const args = { action: 'find', queries: ['old'], sessionKey, sessionId, callId: 'test' };
+  assert.equal((await f.control('tool', args)).status, 'context_lookup');
+  for (const extra of [{ changes: [] }, { unknown: true }, { action: 'replace' }])
+    assert.match((await f.control('tool', { ...args, ...extra }, 400)).error, /Invalid penro_context/);
+  for (const key of ['callId', 'sessionKey', 'sessionId']) {
+    for (const invalid of [' ', null, 42])
+      assert.equal((await f.control('tool', { ...args, [key]: invalid }, 400)).error, 'Expected ' + key);
+  }
 });
 
 test('one MCP deadline covers stalled headers and body reads and releases the next ping', async () => {
@@ -857,6 +1042,7 @@ test('fail-open sync still keeps state.records, bindings and usage accounting al
   await (await f.send(body)).text();
   const core = [...f.cores.values()][0];
   assert.equal(core.status().requests, 1);
+  assert.equal(f.proxy.status([...f.cores.keys()][0]).projectionActive, false);
   const lookup = await mcpCall(f.dispatch(), 'next', { action: 'find', queries: ['first task'] });
   assert.ok(!lookup.isError);
   assert.match(lookup.content[0].text, /r000001/);
@@ -904,6 +1090,53 @@ for (const restart of [false, true]) {
     assert.equal(f.proxy.status(key).conflicted, true);
     assert.equal(readFileSync(file, 'utf8'), saved);
   });
+}
+
+for (const mutation of ['image', 'block order', 'tool input', 'assistant body']) {
+  for (const restart of [false, true]) {
+    test('continuity rejects changed ' + mutation + (restart ? ' after restart' : ' in memory'), async (t) => {
+      const f = await fixture(t);
+      const main = branch('read');
+      const caption = { type: 'text', text: 'describe' };
+      const image = { type: 'image', source: { data: 'A', format: 'raw' } };
+      main.messages[0].content = [caption, image];
+      const call = { ...toolBlock('read'), name: 'Read', input: { path: 'a', options: { b: 2, a: 1 } } };
+      const explanation = { type: 'text', text: 'reading' };
+      main.messages[1].content = [explanation, call];
+      main.messages.push({ role: 'assistant', content: 'done' }, { role: 'user', content: 'next' });
+      const headers = { 'x-penro-stream-id': 'fixed' };
+      await (await f.sendRaw(JSON.stringify(main), path, headers)).text();
+      const [key, core] = [...f.cores][0];
+      core.replace([{ start_id: core.view()[1].id, text: 'private summary' }]);
+      const file = join(core.archive, 'proxy-state.json');
+      const saved = readFileSync(file, 'utf8');
+      const ids = JSON.parse(saved).recordIds;
+      assert.match(ids[0], /^u:txt:[0-9a-f]{16}:0#[0-9a-f]{12}$/);
+      assert.match(ids[1], /^a:tu:read#[0-9a-f]{12}$/);
+      const retry = structuredClone(main);
+      const cache_control = { type: 'ephemeral' };
+      retry.messages[0].content = [caption, { source: { format: 'raw', data: 'A' }, type: 'image', cache_control }];
+      retry.messages[1].content = [{ ...explanation, cache_control },
+        { ...call, input: { options: { a: 1, b: 2 }, path: 'a' } }];
+      await (await f.sendRaw(JSON.stringify(retry), path + '/count_tokens', headers)).text();
+      assert.match(f.received.at(-1)!.raw, /private summary/);
+      if (restart) await f.restart();
+      const changed = structuredClone(main);
+      if (mutation === 'image') changed.messages[0].content = [caption, { ...image, source: { ...image.source, data: 'B' } }];
+      if (mutation === 'block order') changed.messages[0].content = [image, caption];
+      if (mutation === 'tool input') changed.messages[1].content = [explanation, { ...call, input: { ...call.input, path: 'b' } }];
+      if (mutation === 'assistant body') changed.messages[1].content = [{ ...explanation, text: 'different' }, call];
+      const raw = JSON.stringify(changed, null, 2) + '\n';
+      for (const route of [path + '/count_tokens', path]) {
+        await (await f.sendRaw(raw, route, headers)).text();
+        assert.equal(f.received.at(-1)!.raw, raw);
+        assert.doesNotMatch(f.received.at(-1)!.raw, /private summary|penro_summary/);
+        assert.equal(readFileSync(file, 'utf8'), saved);
+        if (!restart || route === path) assert.equal(f.proxy.status(key).conflicted, route === path);
+      }
+      assert.equal(f.proxy.status(key).projectionActive, false);
+    });
+  }
 }
 
 test('a divergent count before any conflict cannot borrow a summary or poison the original stream', async (t) => {
@@ -1254,6 +1487,55 @@ test('primary role persists across proxy restart even when secondary stream arri
   assert.equal((await f.control('status?sessionKey=' + mainKey)).primary, true);
   assert.equal((await f.control('status?sessionKey=' + subKey)).primary, false);
   assert.equal((await f.control('status?sessionKey=' + sub2Key)).primary, false);
+});
+
+test('body limits reject oversized messages and authenticated controls without forwarding', async (t) => {
+  const f = await fixture(t, undefined, '', { maxBodyBytes: 32 });
+  const boundary = 'x'.repeat(32);
+  assert.equal((await f.sendRaw(boundary)).status, 200);
+  assert.equal(f.received[0].raw, boundary);
+  const expected = { error: 'Request body too large' };
+  const response = await f.sendRaw(boundary + 'x');
+  assert.equal(response.status, 413);
+  assert.deepEqual(await response.json(), expected);
+  assert.deepEqual(await f.control('offload', { text: boundary }, 413), expected);
+  assert.equal(f.received.length, 1);
+  assert.equal(f.cores.size, 0);
+});
+
+test('LRU retirement respects control hits and restores frozen state and telemetry from disk', async (t) => {
+  const f = await fixture(t, undefined, '', { maxSessions: 2 });
+  const body = request();
+  const key = (id: string) => id + '.' + deriveStreamKey(body);
+  for (const id of ['first', 'second']) await (await f.send(body, path, id)).text();
+  const second = f.cores.get(key('second'))!;
+  const file = join(second.archive, 'proxy-state.json');
+  await f.control('freeze', { sessionId: 'second' });
+  const saved = readFileSync(file, 'utf8');
+  await f.control('status?sessionId=first');
+  await (await f.send(body, path, 'third')).text();
+  assert.equal((await f.control('status')).sessions.length, 2);
+  assert.throws(() => f.proxy.status(key('second')), /Unknown sessionKey/);
+  assert.equal(readFileSync(file, 'utf8'), saved);
+  await (await f.send(body, path, 'second')).text();
+  assert.notEqual(f.cores.get(key('second')), second);
+  const restored = await f.control('status?sessionId=second');
+  assert.equal(restored.frozen, true);
+  assert.equal(restored.telemetry.requests, 2);
+  assert.equal(restored.conflicted, false);
+  assert.equal(restored.primary, true);
+  assert.throws(() => f.proxy.status(key('first')), /Unknown sessionKey/);
+  assert.equal((await f.control('status')).sessions.length, 2);
+});
+
+test('a configured binding cap retains only the newest call', async (t) => {
+  const f = await fixture(t, undefined, '', { maxBindings: 1 });
+  await (await f.send(request('side task'))).text();
+  f.reply((res) => res.end(JSON.stringify({ content: [toolBlock('first'), toolBlock('last')] })));
+  await (await f.send(request())).text();
+  const find = (callId: string) => f.proxy.handleToolCall({ callId, action: 'find', queries: ['old question'] });
+  assert.throws(() => find('first'), /sessionKey/);
+  assert.match(find('last').text, /old question/);
 });
 
 test('the binding index evicts oldest calls and never forwards the control credential', async (t) => {

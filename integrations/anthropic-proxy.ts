@@ -6,6 +6,7 @@ import * as http from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { textBlocks } from '../src/content.ts';
+import { validatePenroContextArgs } from '../src/tool.ts';
 import { formatHits } from '../src/lookup.ts';
 import {
   PenroLoop, resolvePreset, sessionDirectory, type HostOptions, type Message,
@@ -13,12 +14,12 @@ import {
 } from '../src/spi.ts';
 import { AnthropicSseTap, parseAnthropicJsonResponse } from './anthropic-sse.ts';
 import {
-  deriveStreamKey, isMainPenroRequest, PENRO_TOOL_RE, projectAnthropicRequest,
+  canonicalJson, deriveStreamKey, isMainPenroRequest, PENRO_TOOL_RE, projectAnthropicRequest,
   toPenroMessages, type AnthropicRequest,
 } from './anthropic-translate.ts';
 
 const loopback = '127.0.0.1';
-const maxBindings = 2048;
+class PayloadTooLargeError extends Error {}
 
 export interface AnthropicProxyOptions extends HostOptions {
   upstreamUrl?: string;
@@ -29,6 +30,9 @@ export interface AnthropicProxyOptions extends HostOptions {
   controlToken?: string;
   contextWindow?: number;
   reserveTokens?: number;
+  maxBodyBytes?: number;
+  maxSessions?: number;
+  maxBindings?: number;
   fetchImpl?: typeof fetch;
   lookupImpl?: typeof lookup;
   onCore?: (sessionKey: string, core: PenroLoop) => void;
@@ -74,6 +78,9 @@ interface Session extends Omit<SavedState, 'preset' | 'recordIds'> {
   streamKey: string;
   primary: boolean;
   conflicted: boolean;
+  lastProjected: boolean;
+  contextLimitError: boolean;
+  lastActiveAt: number;
   expectNativeCompaction: boolean;
   file: string;
   model?: string;
@@ -127,20 +134,26 @@ function loadState(file: string): SavedState | null | undefined {
 
 function filterConsumedIds(ids: string[], receipts: Record<string, string>) {
   return ids.filter((id) => !id.startsWith('a:tu:') ||
-    !id.slice(5).split(',').every((callId) => Object.hasOwn(receipts, callId)));
+    !id.split('#', 1)[0].slice(5).split(',').every((callId) => Object.hasOwn(receipts, callId)));
 }
 
 function canonicalRecordIds(
   records: Message[], receipts: Record<string, string>, translation?: ReturnType<typeof toPenroMessages>,
 ) {
   const ids = records.filter((m) => m.role !== 'hostNotice').map((m) => {
-    if (!m.id.startsWith('u:tr:')) return m.id;
-    // Hash the original result even when projection substitutes a receipt on retry.
-    if (translation?.consumed.size && m.id.slice(5).split(',').some((id) => translation.consumed.has(id))) {
-      m = toPenroMessages([translation.originals.get(m.id)!], {}).records[0];
-    }
-    const result = [m.content, m.isError ?? false, m.resultContents ?? null, m.resultErrors ?? null];
-    return m.id + '#' + createHash('sha256').update(JSON.stringify(result)).digest('hex').slice(0, 12);
+    let value: unknown;
+    if (m.id.startsWith('u:tr:')) {
+      // Hash the original result even when projection substitutes a receipt on retry.
+      if (translation?.consumed.size && m.id.slice(5).split(',').some((id) => translation.consumed.has(id))) {
+        m = toPenroMessages([translation.originals.get(m.id)!], {}).records[0];
+      }
+      value = [m.content, m.isError ?? false, m.resultContents ?? null, m.resultErrors ?? null];
+    } else if (m.id.startsWith('a:tu:')) {
+      value = [m.calls ?? null, m.callContents ?? null, m.bodyContent ?? null];
+    } else if (Array.isArray(m.content) && m.content.some((block) => block.type !== 'text')) {
+      value = m.content;
+    } else return m.id;
+    return m.id + '#' + createHash('sha256').update(canonicalJson(value)).digest('hex').slice(0, 12);
   });
   return filterConsumedIds(ids, receipts);
 }
@@ -179,10 +192,24 @@ function send(res: http.ServerResponse, status: number, data: unknown) {
   res.end(JSON.stringify(data));
 }
 
-async function readBody(req: http.IncomingMessage) {
+async function readBody(req: http.IncomingMessage, maxBodyBytes: number) {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk);
-  return Buffer.concat(chunks);
+  let size = 0;
+  // Leave the socket open long enough to deliver a 413, including for chunked requests.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > maxBodyBytes) {
+      req.resume();
+      throw new PayloadTooLargeError('Request body too large');
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+function isContextLimitError(status: number, bytes: Buffer) {
+  return status >= 400 && /context[_ -]?length|prompt is too long|too many tokens|maximum context|token limit/i
+    .test(bytes.toString('utf8'));
 }
 
 function requestHeaders(req: http.IncomingMessage) {
@@ -229,8 +256,12 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     host = loopback, port = 0, storageDir = join(homedir(), '.penro-proxy'), workspace = process.cwd(),
     upstreamUrl = process.env.PENRO_UPSTREAM_URL || 'https://api.anthropic.com',
     controlToken = randomBytes(32).toString('hex'), fetchImpl = globalThis.fetch, lookupImpl = lookup,
-    contextWindow = 200000, reserveTokens = 16000, onCore, onShutdown, ...settings
+    contextWindow = 200000, reserveTokens = 16000, onCore, onShutdown,
+    maxBodyBytes = 64 * 1024 * 1024, maxSessions = 128, maxBindings = 2048, ...settings
   } = options;
+  for (const [name, limit] of Object.entries({ maxBodyBytes, maxSessions, maxBindings })) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw Error('Expected a positive integer for ' + name);
+  }
   if (host !== loopback) throw Error('Only the IPv4 loopback address may be used');
   required(controlToken, 'a nonempty control token');
   const expected = Buffer.from('Bearer ' + controlToken);
@@ -250,7 +281,32 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
   type Binding = { sessionKey: string; toolName: string; at: number; batch?: Batch };
   const toolUseIndex = new Map<string, Binding>();
 
+  function touch(state: Session) {
+    state.lastActiveAt = Date.now();
+    // Map order breaks ties between hits in the same millisecond.
+    if (sessions.get(state.sessionKey) === state) {
+      sessions.delete(state.sessionKey);
+      sessions.set(state.sessionKey, state);
+    }
+    return state;
+  }
+
+  function activate(state: Session) {
+    sessions.set(state.sessionKey, state);
+    touch(state);
+    if (sessions.size <= maxSessions) return;
+    let oldest: Session | undefined;
+    for (const candidate of sessions.values()) {
+      if (!oldest || candidate.lastActiveAt < oldest.lastActiveAt) oldest = candidate;
+    }
+    if (!oldest) return;
+    const { sessionKey, sessionId } = oldest;
+    sessions.delete(sessionKey);
+    if (![...sessions.values()].some((s) => s.sessionId === sessionId)) primaries.delete(sessionId);
+  }
+
   function bind(state: Session, callId: string, toolName: string, batch?: Batch) {
+    touch(state);
     toolUseIndex.delete(callId);
     toolUseIndex.set(callId, { sessionKey: state.sessionKey, toolName, at: Date.now(), batch });
     if (toolUseIndex.size > maxBindings) toolUseIndex.delete(toolUseIndex.keys().next().value!);
@@ -266,7 +322,7 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     }
   }
 
-  function claimPrimary(sessionId: string, sessionKey: string): PrimaryMarker {
+  function loadPrimary(sessionId: string): PrimaryMarker | undefined {
     const active = primaries.get(sessionId);
     if (active) return active;
     try {
@@ -284,9 +340,6 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     } catch {
       // A missing or corrupt marker can be rebuilt from the first active stream.
     }
-    const marker = { primarySessionKey: sessionKey };
-    setPrimary(sessionId, marker);
-    return marker;
   }
 
   function promote(state: Session, pending = false) {
@@ -307,21 +360,25 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
       pendingProfile: pending ? state.profile : undefined });
   }
 
-  function getSession(sessionId: string, streamKey: string, model: string | undefined, readOnly: boolean, profile: string) {
+  function getSession(
+    sessionId: string, streamKey: string, model: string | undefined, readOnly: boolean, profile: string,
+  ): { state: Session | undefined; handoff: boolean; previousPrimary?: Session } {
     const sessionKey = sessionId + '.' + streamKey;
     const active = sessions.get(sessionKey);
-    if (active || readOnly) return { state: active, handoff: false };
+    if (active || readOnly) return { state: active && touch(active), handoff: false };
     const directory = sessionDirectory(storageDir, sessionKey);
     const file = join(directory, 'proxy-state.json');
     const saved = loadState(file);
-    const marker = claimPrimary(sessionId, sessionKey);
-    const from = marker.pendingCompactionFrom;
+    if (saved === null) return { state: undefined, handoff: false };
+    const marker = loadPrimary(sessionId);
+    const from = marker?.pendingCompactionFrom;
     // Only a genuinely new stream can take over a rewritten opening.
     const handoff = !!from && from !== sessionKey && saved === undefined &&
-      (!marker.pendingProfile || marker.pendingProfile === profile);
+      (!marker?.pendingProfile || marker.pendingProfile === profile);
     const old = handoff ? sessions.get(from) : undefined;
     const inherited = handoff && !old
       ? loadState(join(sessionDirectory(storageDir, from), 'proxy-state.json')) : undefined;
+    if (inherited === null) return { state: undefined, handoff: false };
     const core = new PenroLoop({
       ...settings, session: sessionKey, directory, workspace, usableWindow,
       model: model ?? settings.model, preset: saved?.preset ?? old?.core.preset ?? inherited?.preset ?? settings.preset,
@@ -330,20 +387,21 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
       core.view().flatMap((node) => node.messages ?? core.sources(node.id)), core.receipts);
     const state: Session = {
       sessionId, streamKey, sessionKey, core, model, file, records: [], lastRecordIds, profile: saved?.profile,
-      primary: marker.primarySessionKey === sessionKey, conflicted: false, expectNativeCompaction: from === sessionKey,
+      lastProjected: false, contextLimitError: false, lastActiveAt: Date.now(),
+      primary: marker?.primarySessionKey === sessionKey, conflicted: false, expectNativeCompaction: from === sessionKey,
       frozen: saved?.frozen ?? old?.frozen ?? inherited?.frozen ?? false, telemetry: saved?.telemetry ?? { requests: 0 },
     };
-    // Publish a handoff candidate only after a successful sync.
-    if (!handoff) sessions.set(sessionKey, state);
+    // Restore verified sessions for controls, but publish new streams only on upstream acceptance.
+    if (saved) activate(state);
     onCore?.(sessionKey, core);
-    return { state: saved === null ? undefined : state, handoff };
+    return { state, handoff, previousPrimary: old };
   }
 
   function select({ callId, sessionId, sessionKey }: Selector, opts?: { preferPrimary?: boolean }): Session {
     const key = (callId && toolUseIndex.get(callId)?.sessionKey) || sessionKey;
     if (key) {
       const state = sessions.get(key);
-      if (state) return state;
+      if (state) return touch(state);
       throw Error('Unknown sessionKey');
     }
     const id = sessionId === undefined ? undefined : normalize(required(sessionId, 'sessionId'));
@@ -351,12 +409,12 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     if (opts?.preferPrimary) {
       if (id !== undefined) {
         const primary = matches.find((s) => s.primary);
-        if (primary) return primary;
+        if (primary) return touch(primary);
         throw Error('Expected an active primary session for this sessionId. Supply an explicit sessionKey.');
       }
-      if (matches.length === 1 && matches[0].primary) return matches[0];
+      if (matches.length === 1 && matches[0].primary) return touch(matches[0]);
     } else if (matches.length === 1) {
-      return matches[0];
+      return touch(matches[0]);
     }
     throw Error('Expected one active session. Supply a bound callId or an explicit sessionKey.');
   }
@@ -364,7 +422,8 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
   function snapshot(state: Session) {
     const { sessionKey, sessionId, streamKey, frozen, core, telemetry } = state;
     return { sessionKey, sessionId, streamKey, primary: state.primary, conflicted: state.conflicted,
-      usableWindow, frozen, preset: core.preset,
+      projectionActive: !frozen && !state.conflicted && state.lastProjected && !state.contextLimitError,
+      contextLimitError: state.contextLimitError, usableWindow, frozen, preset: core.preset,
       telemetry: structuredClone(telemetry), requests: core.status().requests };
   }
   function status(sessionKey?: string) {
@@ -373,17 +432,13 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
   }
 
   function handleToolCall(input: ToolCallInput): ToolCallResult {
-    if (!input || Object.keys(input).some((key) =>
-      !['action', 'queries', 'changes', 'callId', 'sessionKey', 'sessionId'].includes(key)))
-      throw Error('Invalid penro_context arguments');
-    const { action, callId, queries, changes } = input;
-    if (action === 'find' && changes !== undefined)
-      throw Error('Invalid penro_context arguments: omit "changes" when action is "find" (pass only action and queries).');
-    if (action === 'replace' && queries !== undefined)
-      throw Error('Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).');
-    if (action !== 'find' && action !== 'replace')
-      throw Error('Invalid penro_context action: expected "find" or "replace".');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Invalid penro_context arguments');
+    const { callId, sessionId, sessionKey, ...args } = input;
+    const action = validatePenroContextArgs(args);
+    const { queries, changes } = args;
     if (callId !== undefined) required(callId, 'callId');
+    if (sessionKey !== undefined) required(sessionKey, 'sessionKey');
+    if (sessionId !== undefined) required(sessionId, 'sessionId');
     const state = select(input);
     requireUnambiguous(state);
     const { core } = state;
@@ -434,12 +489,15 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     }
     if (req.method !== 'POST') return send(res, 404, { error: 'Unknown control route' });
     if (route === '/_penro/shutdown') {
+      res.setHeader('connection', 'close');
       res.once('finish', () => {
-        void Promise.resolve().then(onShutdown ?? stop).catch(() => stop());
+        setImmediate(() => {
+          void Promise.resolve().then(onShutdown ?? stop).catch(() => stop());
+        });
       });
       return send(res, 200, { ok: true });
     }
-    const payload = parseJson(await readBody(req));
+    const payload = parseJson(await readBody(req, maxBodyBytes));
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error('Expected JSON object');
     if (route === '/_penro/tool') return send(res, 200, handleToolCall(payload as ToolCallInput));
     const data = payload as Selector & Record<string, unknown>;
@@ -465,7 +523,7 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
         return send(res, 200, snapshot(state));
       }
       case '/_penro/offload': {
-        const state = select(data);
+        const state = select(data, { preferPrimary: true });
         requireUnambiguous(state);
         if (typeof data.text !== 'string') throw Error('Expected text');
         const toolName = required(data.toolName, 'toolName');
@@ -518,20 +576,27 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     if (authorize(req.headers.authorization, expected)) headers.delete('authorization');
     if (upstreamBasicAuth && !headers.has('authorization')) headers.set('authorization', upstreamBasicAuth);
     let body: BodyInit | undefined;
-    let tracked: Session | undefined;
+    let attempted: Session | undefined;
+    let pendingCommit: {
+      state: Session; previousRecords: Message[]; records: Message[]; nextIds: string[];
+      profile: string; lastUserHash: string; handoff: boolean; promoteAfter: boolean;
+      model?: string; projected: boolean;
+    } | undefined;
     if (method !== 'GET' && method !== 'HEAD') {
-      const bytes = await readBody(req);
+      const bytes = await readBody(req, maxBodyBytes);
       body = bytes;
       if (method === 'POST' && (url.pathname === '/v1/messages' || url.pathname === '/v1/messages/count_tokens')) {
         try {
           const parsed = parseJson(bytes) as AnthropicRequest;
+          const readOnly = url.pathname.endsWith('/count_tokens');
+          const id = normalize(headers.get('x-claude-code-session-id') ?? 'default');
+          const explicit = headers.get('x-penro-stream-id') || headers.get('x-claude-code-agent-id');
           if (isMainPenroRequest(url.pathname, parsed)) {
-            const readOnly = url.pathname.endsWith('/count_tokens');
-            const id = normalize(headers.get('x-claude-code-session-id') ?? 'default');
-            const explicit = headers.get('x-penro-stream-id') || headers.get('x-claude-code-agent-id');
             const profile = requestProfile(parsed, !!explicit);
-            const { state, handoff } = getSession(id, explicit ? normalize(explicit) : deriveStreamKey(parsed),
+            const { state, handoff, previousPrimary } = getSession(id, explicit ? normalize(explicit) : deriveStreamKey(parsed),
               parsed.model, readOnly, profile);
+            // A failed handoff must allow recovery on the still-current primary.
+            if (!readOnly) attempted = previousPrimary ?? state;
             if (state && !state.conflicted) {
               const receipts = state.core.receipts;
               const translation = toPenroMessages(parsed.messages, receipts);
@@ -543,38 +608,94 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
                 if (!readOnly) state.conflicted = true;
                 throw Error('Divergent transcript');
               }
-              if (!readOnly && parsed.model && parsed.model !== state.model) {
-                state.core.updateModel({ model: parsed.model, usableWindow });
-                state.model = parsed.model;
-              }
+              const previousRecords = state.records;
               const newTurn = !!lastUserHash && lastUserHash !== state.telemetry.lastUserHash;
               const projection = projectAnthropicRequest(parsed, state.core, {
-                readOnly, frozen: state.frozen, newTurn, translation, previous: state.records,
+                readOnly, frozen: state.frozen, newTurn, translation, previous: previousRecords,
               });
               if (projection.projected) body = JSON.stringify(projection.body);
               if (!readOnly && projection.synced) {
                 const unchangedRetry = prevIds.length > 0 && continues && nextIds.length === prevIds.length;
-                tracked = state;
-                state.records = records;
-                state.lastRecordIds = nextIds;
-                state.profile = profile;
-                if (handoff) sessions.set(state.sessionKey, state);
-                if (handoff || (state.expectNativeCompaction && !unchangedRetry)) promote(state);
-                state.telemetry.lastUserHash = lastUserHash;
-                persist(state);
+                pendingCommit = {
+                  state, previousRecords, records, nextIds, profile, lastUserHash, handoff,
+                  promoteAfter: handoff || (state.expectNativeCompaction && !unchangedRetry),
+                  model: parsed.model, projected: projection.projected,
+                };
               }
             }
+          } else if (!readOnly && parsed?.max_tokens !== 1 && Array.isArray(parsed?.messages) && parsed.messages.length) {
+            // A known stream can lose the tool. Relay verbatim and invalidate stale projection status.
+            const key = id + '.' + (explicit ? normalize(explicit) : deriveStreamKey(parsed));
+            const active = sessions.get(key);
+            if (active) attempted = touch(active);
           }
         } catch {
           body = bytes;
-          tracked = undefined;
         }
       }
     }
-    const upstream = await fetchImpl(target, { method, body, headers, signal: abort.signal, redirect: 'manual' });
+
+    function rollback() {
+      if (attempted) attempted.lastProjected = false;
+      if (!pendingCommit) return;
+      const { state, previousRecords } = pendingCommit;
+      // A fresh candidate has an empty baseline. A restored session may have only saved IDs.
+      if (previousRecords.length || !state.lastRecordIds.length) {
+        try {
+          state.core.sync(previousRecords);
+        } catch {
+          // Preserve the original upstream failure.
+        }
+      }
+    }
+
+    let upstream: Response;
+    try {
+      upstream = await fetchImpl(target, { method, body, headers, signal: abort.signal, redirect: 'manual' });
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+    if (upstream.status !== 200) {
+      rollback();
+      const bytes = Buffer.from(await upstream.arrayBuffer());
+      if (attempted) attempted.contextLimitError = isContextLimitError(upstream.status, bytes);
+      res.writeHead(upstream.status, responseHeaders(upstream.headers, false));
+      res.end(bytes);
+      return;
+    }
+
+    // Commit before consuming any response bytes. A streaming tool can call back immediately.
+    const state = pendingCommit?.state;
+    if (pendingCommit && state) {
+      const { model, records, nextIds, profile, lastUserHash, projected, handoff, promoteAfter } = pendingCommit;
+      if (model && model !== state.model) {
+        try {
+          state.core.updateModel({ model, usableWindow });
+          state.model = model;
+        } catch {
+          // A local model refresh must not suppress an accepted response.
+        }
+      }
+      state.records = records;
+      state.lastRecordIds = nextIds;
+      state.profile = profile;
+      state.telemetry.lastUserHash = lastUserHash;
+      state.lastProjected = projected && !state.conflicted;
+      if (projected) state.contextLimitError = false;
+      if (handoff || !sessions.has(state.sessionKey)) activate(state);
+      else touch(state);
+      if (promoteAfter || !loadPrimary(state.sessionId)) promote(state);
+      try {
+        persist(state);
+      } catch {
+        // The accepted transcript remains usable in memory.
+      }
+    } else if (attempted) {
+      attempted.lastProjected = false;
+    }
     const streaming = upstream.headers.get('content-type')?.toLowerCase().includes('text/event-stream') ?? false;
     const outgoing = responseHeaders(upstream.headers, streaming);
-    const state = upstream.status === 200 ? tracked : undefined;
     const batch: Batch = { count: 0 };
     function register(call: { id: string; name: string }) {
       batch.count++;
@@ -645,6 +766,7 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     } catch (error) {
       if (res.destroyed) return;
       if (res.headersSent) res.destroy();
+      else if (error instanceof PayloadTooLargeError) send(res, 413, { error: error.message });
       else if (local) send(res, 400, { error: error instanceof Error ? error.message : 'Invalid request' });
       else send(res, 502, { error: 'Upstream request failed' });
     }

@@ -27,6 +27,7 @@ export interface AnthropicRequest {
   tools?: { name?: string; [key: string]: unknown }[];
   model?: string;
   max_tokens?: number;
+  cache_control?: unknown;
   stream?: boolean;
   [key: string]: unknown;
 }
@@ -77,11 +78,27 @@ function hash(value: string) {
   return createHash('sha256').update(value).digest('hex').slice(0, 16);
 }
 
+// Tool arguments are application data, even when they resemble cache-marked blocks.
+export function canonicalJson(value: unknown, stripBlockMarkers = true): string {
+  return JSON.stringify(value, (_key, item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const keys = Object.keys(item).sort();
+    return Object.fromEntries(keys
+      .filter((key) => !(stripBlockMarkers && key === 'cache_control' && typeof item.type === 'string'))
+      .map((key) => [key, item[key]]));
+  });
+}
+
+function messageIdentity(text: string, all: AnthropicContentBlock[]) {
+  const nonText = all.filter((block) => block.type !== 'text');
+  return nonText.length ? canonicalJson([text, nonText]) : text;
+}
+
 export function deriveStreamKey(body: AnthropicRequest): string {
   for (const message of body.messages) {
     if (message.role !== 'user') continue;
-    const text = plain(message.content);
-    if (text) return hash(text);
+    const identity = messageIdentity(plain(message.content), blocks(message));
+    if (identity) return hash(identity);
   }
   const first = body.messages[0];
   return hash(JSON.stringify([first?.role, first?.content]));
@@ -153,10 +170,10 @@ export function toPenroMessages(messages: AnthropicMessage[], receipts: Readonly
       if (active.length) {
         record.calls = active.map((b) => b.id!);
         record.callContents = Object.fromEntries(active.map((b) => [
-          b.id!, b.name + ' ' + JSON.stringify(b.input ?? {}),
+          b.id!, b.name + ' ' + canonicalJson(b.input ?? {}, false),
         ]));
       }
-      if (body.length) record.bodyContent = JSON.stringify(body);
+      if (body.length) record.bodyContent = canonicalJson(body);
     } else if (results.length) {
       const id = groupId('u:tr:', results.map((b) => b.tool_use_id!));
       const active = results.filter((b) => !consumed.has(b.tool_use_id!));
@@ -185,7 +202,7 @@ export function toPenroMessages(messages: AnthropicMessage[], receipts: Readonly
       record = { id: unique('u:rem:', textBlocks(msg.content)), role: 'hostNotice', content: textBlocks(msg.content) };
     } else {
       const text = plain(msg.content);
-      const id = unique(msg.role[0] + ':txt:', text || JSON.stringify(msg.content));
+      const id = unique(msg.role[0] + ':txt:', messageIdentity(text, all) || JSON.stringify(msg.content));
       hasNewUserTurn = msg.role === 'user';
       if (hasNewUserTurn) lastUserHash = hash(id);
       const content = all.every((b) => b.type === 'text') ? textBlocks(msg.content) : all.map(toContent);
@@ -220,9 +237,10 @@ function markerCount(value: unknown): number {
 }
 
 export function enforceCacheControlBudget(
-  tools: unknown, system: unknown, messages: AnthropicMessage[], maxTotal = 4,
+  tools: unknown, system: unknown, messages: AnthropicMessage[], maxTotal = 4, requestCacheControl?: unknown,
 ): AnthropicMessage[] {
-  const budget = Math.max(0, maxTotal - markerCount(tools) - markerCount(system));
+  const requestMarker = requestCacheControl && typeof requestCacheControl === 'object' ? 1 : 0;
+  const budget = Math.max(0, maxTotal - requestMarker - markerCount(tools) - markerCount(system));
   const marked: AnthropicContentBlock[] = [];
   const output = messages.map((msg) => {
     if (typeof msg.content === 'string') return { ...msg };
@@ -414,7 +432,7 @@ export function projectAnthropicRequest(
       noticeKind = /Context space is low/i.test(notice) ? 'urgent' : 'notice';
     }
   }
-  const messages = enforceCacheControlBudget(body.tools, body.system, merged);
+  const messages = enforceCacheControlBudget(body.tools, body.system, merged, 4, body.cache_control);
   const validation = validateAnthropicMessages(messages);
   if (!validation.valid) return fallback(synced, validation.reason);
   return { body: { ...body, messages }, projected: true, synced, noticeKind };

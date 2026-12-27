@@ -26,6 +26,7 @@ export interface HookClientOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   usableWindow?: number;
+  compactBlockRatio?: number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -36,32 +37,30 @@ function nonempty(value: unknown): value is string {
   return typeof value === 'string' && !!value.trim();
 }
 
-function hasMediaBlock(response: unknown): boolean {
-  const blocks = Array.isArray(response)
-    ? response
-    : isObject(response) && Array.isArray(response.content) ? response.content : undefined;
-  if (!blocks) return false;
-  return blocks.some((block) =>
-    isObject(block) && (block.type === 'image' || block.type === 'audio' || block.type === 'resource'));
+function isTextBlock(block: unknown) {
+  return typeof block === 'string' || (isObject(block) && block.type === 'text' && typeof block.text === 'string');
+}
+
+function hasNonTextBlock(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasNonTextBlock);
+  if (!isObject(value)) return false;
+  return ('type' in value && !isTextBlock(value)) || Object.values(value).some(hasNonTextBlock);
+}
+
+function isPureTextResponse(response: unknown): boolean {
+  if (typeof response === 'string') return true;
+  if (Array.isArray(response)) return response.length > 0 && response.every(isTextBlock);
+  if (!isObject(response) || response.structuredContent !== undefined) return false;
+  if (Array.isArray(response.content)) return isPureTextResponse(response.content);
+  return !hasNonTextBlock(response);
 }
 
 function visibleText(response: unknown): string {
   if (typeof response === 'string') return response;
-  if (Array.isArray(response)) {
-    return response.map((item) => {
-      if (typeof item === 'string') return item;
-      return isObject(item) && typeof item.text === 'string' ? item.text : JSON.stringify(item);
-    }).join('\n');
-  }
-  if (!isObject(response)) return '';
-  if (Array.isArray(response.content)) {
-    const text = response.content.flatMap((block) => {
-      if (typeof block === 'string') return [block];
-      return isObject(block) && typeof block.text === 'string' ? [block.text] : [];
-    });
-    if (text.length) return text.join('\n');
-  }
-  return JSON.stringify(response);
+  const blocks = isObject(response) ? response.content : response;
+  return Array.isArray(blocks)
+    ? blocks.map((block) => typeof block === 'string' ? block : block.text).join('\n')
+    : JSON.stringify(response);
 }
 
 function connection(options: HookClientOptions) {
@@ -116,7 +115,8 @@ export async function handleClaudeHook(
             hookEventName: 'SessionStart',
             additionalContext: 'Penro Loop is active via penro_context (MCP). Use action="find" to locate completed ' +
               'groups and action="replace" alone to fold obsolete work when worthwhile. Preserve the latest user ' +
-              'request, exact facts, and unresolved work; read archived originals via <penro_directory> when exact details are needed.',
+              'request, exact facts, and unresolved work. Read originals via <penro_directory> for details.' +
+              (nonempty(sessionId) ? ` Session ID: ${sessionId}.` : ''),
           } };
         }
         break;
@@ -126,7 +126,7 @@ export async function handleClaudeHook(
         break;
       case 'post-tool-use': {
         if (typeof toolName !== 'string' || !toolName.startsWith('mcp__') || PENRO_TOOL_RE.test(toolName)) break;
-        if (hasMediaBlock(response)) break;
+        if (!isPureTextResponse(response)) break;
         const text = visibleText(response);
         if (!text) break;
         const isError = input.is_error === true || (isObject(response) && response.isError === true);
@@ -144,8 +144,11 @@ export async function handleClaudeHook(
           typeof data?.usableWindow === 'number' && Number.isFinite(data.usableWindow) && data.usableWindow > 0
             ? data.usableWindow : 184_000
         );
-        if (data?.frozen !== true && isObject(usage) && typeof usage.input === 'number' &&
-            usage.input < Math.floor(window * 0.85))
+        const ratio = options.compactBlockRatio ?? 0.85;
+        if (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) break;
+        if (data?.frozen !== true && data?.conflicted !== true && data?.contextLimitError !== true &&
+            data?.projectionActive !== false && isObject(usage) && typeof usage.input === 'number' &&
+            usage.input < Math.floor(window * ratio))
           return { decision: 'block', reason: 'Penro Loop projected context is still below the compaction threshold.' };
         break;
       }

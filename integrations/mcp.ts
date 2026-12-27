@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { tool } from '../src/tool.ts';
+import { tool, validatePenroContextArgs } from '../src/tool.ts';
 
 export interface McpServerOptions {
   proxyUrl: string;
@@ -29,7 +29,7 @@ export function createMcpDispatcher(options: McpServerOptions) {
       case 'initialize':
         return {
           protocolVersion: '2025-06-18', capabilities: { tools: {} },
-          serverInfo: { name: 'penro-loop', version: '1.2.0' },
+          serverInfo: { name: 'penro-loop', version: '1.2.1' },
         };
       case 'ping': return {};
       case 'resources/list': return { resources: [] };
@@ -39,8 +39,11 @@ export function createMcpDispatcher(options: McpServerOptions) {
       case 'tools/call': {
         if (params?.name !== 'penro_context') return failure('Expected penro_context');
         const args = params.arguments;
-        if (!object(args) || Object.keys(args).some((key) => !['action', 'queries', 'changes'].includes(key)))
-          return failure('Invalid penro_context arguments');
+        try {
+          validatePenroContextArgs(args);
+        } catch (error) {
+          return failure(error instanceof Error ? error.message : 'Invalid penro_context arguments');
+        }
         const meta = object(params._meta) ? params._meta : undefined;
         const callId = meta?.['claudecode/toolUseId'] ?? meta?.toolUseId ?? meta?.callId;
         const sessionId = meta?.sessionId ?? meta?.threadId;
@@ -56,7 +59,7 @@ export function createMcpDispatcher(options: McpServerOptions) {
           const response = await Promise.race([deadline, fetchImpl(endpoint, {
             method: 'POST', redirect: 'error', signal: controller.signal,
             headers: { authorization: 'Bearer ' + controlToken, 'content-type': 'application/json' },
-            body: JSON.stringify({ ...args, callId, sessionId }),
+            body: JSON.stringify({ ...args as Record<string, unknown>, callId, sessionId }),
           })]);
           const raw = await Promise.race([deadline, response.text()]);
           let data: unknown;

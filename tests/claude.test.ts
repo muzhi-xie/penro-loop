@@ -54,14 +54,14 @@ async function fixture(t: TestContext, config: Pick<AnthropicProxyOptions,
   const { url } = await proxy.start();
   const options = { proxyUrl: url, controlToken: proxy.controlToken };
   writeRuntimeFile(runtimeFile, { url, token: proxy.controlToken, pid: process.pid });
-  async function send(content = 'current request', stream = false) {
+  async function send(content = 'current request', stream = false, expectedStatus = 200) {
     const response = await fetch(url + '/v1/messages', {
       method: 'POST', headers: { 'x-claude-code-session-id': sessionId },
       body: JSON.stringify({
         model: 'test', tools: [{ name: penro }], messages: [{ role: 'user', content }], stream,
       }),
     });
-    assert.equal(response.status, 200);
+    assert.equal(response.status, expectedStatus);
     await response.text();
   }
   await send();
@@ -88,6 +88,9 @@ test('SessionStart supplies compact context only for a healthy proxy', async (t)
   assert.equal(detail.hookEventName, 'SessionStart');
   assert.match(detail.additionalContext, /penro_context.*"find".*"replace" alone.*<penro_directory>/);
   assert.ok(detail.additionalContext.length < 350);
+  assert.doesNotMatch(detail.additionalContext, /Session ID/);
+  const identified = await handleClaudeHook('session-start', ids, options);
+  assert.match((identified.hookSpecificOutput as typeof detail).additionalContext, /Session ID: sample\./);
   await proxy.stop();
   assert.deepEqual(await handleClaudeHook('session-start', {}, options), {});
 });
@@ -143,7 +146,13 @@ test('PostToolUse replaces only large external MCP results and preserves archive
   for (const tool_name of [penro, 'Bash', 'Read', 'penro_context'])
     assert.deepEqual(await handleClaudeHook('post-tool-use', { ...input, tool_name }, ignored.options), {});
   await handleClaudeHook('post-tool-use', { ...input, tool_response: '' }, ignored.options);
+  const link = { type: 'resource_link', uri: 'file:///demo' };
+  const block = { type: 'text', text };
   for (const media of [
+    link, [link], [block, link], { content: [block, link] }, { nested: [link] },
+    [block, { type: 'resource', uri: 'file:///demo' }], { content: [block], structuredContent: { value: 1 } },
+    { structuredContent: { value: 1 } }, [], { content: [] }, [block, { value: 7 }],
+    { content: [{ value: 7 }] }, [{ type: 'text', text: 7 }], [{ type: 'unknown', text }],
     { content: [{ type: 'image', data: 'abc' }, { type: 'text', text }] },
     [{ type: 'audio', data: 'abc' }, { type: 'text', text }],
     { content: [{ type: 'resource', uri: 'file:///demo' }, { type: 'text', text }] },
@@ -153,15 +162,14 @@ test('PostToolUse replaces only large external MCP results and preserves archive
 
 test('PostToolUse serializes visible blocks and forwards both forms of error indicator', async () => {
   const { options, calls } = recorder({ offloaded: false });
-  const blocks = [{ type: 'text', text: 'line' }, 'next', { value: 7 }];
+  const blocks = [{ type: 'text', text: 'line' }, 'next'];
   const cases = [
     { tool_response: blocks, is_error: true }, { tool_response: { content: blocks, isError: true } },
-    { tool_response: { value: 7 } }, { tool_response: 'plain' }, { tool_response: { content: [{ value: 7 }] } },
+    { tool_response: { value: 7 } }, { tool_response: 'plain' },
   ];
   for (const item of cases)
     assert.deepEqual(await handleClaudeHook('post-tool-use', { ...ids, tool_name: external, ...item }, options), {});
-  const text = 'line\nnext\n{"value":7}';
-  const expected = [text, 'line\nnext', '{"value":7}', 'plain', '{"content":[{"value":7}]}'];
+  const expected = ['line\nnext', 'line\nnext', '{"value":7}', 'plain'];
   assert.deepEqual(calls.map((call) => call.body), expected.map((value, i) => ({
     sessionId, callId: ids.tool_use_id, toolName: external, text: value, isError: i < 2,
   })));
@@ -192,6 +200,56 @@ test('PreCompact checks only automatic requests, strictly below the floored thre
     { telemetry: { lastUsage: { input: '1' } } }])
     assert.deepEqual(await handleClaudeHook('pre-compact', input, recorder(data).options), {});
 });
+
+test('PreCompact checks projection safety and validates custom thresholds', async () => {
+  const input = { ...ids, trigger: 'auto' };
+  const telemetry = { lastUsage: { input: 50 } };
+  const { options } = recorder({ telemetry, usableWindow: 100 });
+  for (const compactBlockRatio of [0, -1, 1, 2, NaN, Infinity, 0.5])
+    assert.deepEqual(await handleClaudeHook('pre-compact', input, { ...options, compactBlockRatio }), {});
+  assert.equal((await handleClaudeHook('pre-compact', input, { ...options, compactBlockRatio: 0.51 })).decision, 'block');
+  for (const flags of [{ conflicted: true }, { projectionActive: false }, { contextLimitError: true }]) {
+    const mock = recorder({ telemetry, ...flags });
+    assert.deepEqual(await handleClaudeHook('pre-compact', input, mock.options), {});
+  }
+});
+
+for (const contextWindow of [128_000, 200_000, 400_000, 1_000_000]) {
+  test('PreCompact allows recovery until a projected success at window ' + contextWindow, async (t) => {
+    let rejected = false;
+    const f = await fixture(t, {
+      contextWindow, reserveTokens: 0,
+      fetchImpl: async () => rejected
+        ? Response.json({ error: { message: 'prompt is too long' } }, { status: 400 })
+        : Response.json({ usage: { input_tokens: 500 } }),
+    });
+    const compact = () => handleClaudeHook('pre-compact', { ...ids, trigger: 'auto' }, f.options);
+    const status = () => f.proxy.status(f.sessionKey);
+    assert.equal((await compact()).decision, 'block');
+    rejected = true;
+    await f.send('current request', false, 400);
+    assert.equal(f.core.status().input, 500);
+    assert.equal(status().projectionActive, false);
+    assert.equal(status().contextLimitError, true);
+    assert.deepEqual(await compact(), {});
+    rejected = false;
+    await f.send();
+    assert.equal(status().projectionActive, true);
+    assert.equal(status().contextLimitError, false);
+    assert.equal((await compact()).decision, 'block');
+
+    const response = await fetch(f.url + '/v1/messages', {
+      method: 'POST',
+      headers: { 'x-claude-code-session-id': sessionId, 'x-penro-stream-id': String(status().streamKey) },
+      body: JSON.stringify({ tools: [{ name: penro }], messages: [{ role: 'user', content: 'different' }] }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal(status().conflicted, true);
+    assert.equal(status().projectionActive, false);
+    assert.deepEqual(await compact(), {});
+  });
+}
 
 test('PreCompact uses the live proxy window after reserves unless explicitly overridden', async (t) => {
   let tokens = 95_000;
@@ -305,7 +363,7 @@ test('plugin files are deterministic, use a top-level server map and quote every
   assert.deepEqual(files, generatePluginFiles(options));
   assert.deepEqual(Object.keys(files), paths);
   assert.deepEqual(JSON.parse(files[manifest]), {
-    name: 'penro-loop', version: '1.2.0', author: { name: 'Penro Loop' },
+    name: 'penro-loop', version: '1.2.1', author: { name: 'Penro Loop' },
     description: 'Cache-economic context self-management for Claude Code via local chaining proxy and MCP.',
     repository: 'https://github.com/muzhi-xie/penro-loop', license: 'Apache-2.0',
     keywords: ['context-management', 'kv-cache', 'mcp', 'claude-code'], mcpServers: './.mcp.json',
@@ -350,12 +408,15 @@ test('generated commands and skill run the specified CLI with the configured run
   assert.match(skill, /^---\nname: penro-loop\ndescription: .+\n---\n/);
   assert.ok(skill.split(/\s+/).length < 180);
   function commands(text: string) {
-    return [...text.matchAll(/`([^`]+ proxy [^`]+)`/g)].map((match) => shellArgs(match[1]));
+    assert.match(text, /Session ID from SessionStart/);
+    return [...text.matchAll(/`([^`]+ proxy [^`]+)`/g)].map((match) =>
+      shellArgs(match[1].replace('<session-id>', sessionId)));
   }
   const expected = (action: string) => [nodePath, cliEntryPath, 'proxy', ...action.split(' '), '--runtime-file', runtimeFile];
-  assert.deepEqual(commands(files['commands/penro.md']),
-    ['status', 'freeze', 'unfreeze', 'preset latest', 'doctor'].map(expected));
-  assert.deepEqual(commands(skill), ['freeze', 'unfreeze'].map(expected));
+  const selected = (action: string) => [...expected(action), '--session-id', sessionId];
+  const common = [expected('status'), selected('status'), selected('freeze'), selected('unfreeze'), selected('preset latest')];
+  assert.deepEqual(commands(files['commands/penro.md']), [...common, expected('doctor')]);
+  assert.deepEqual(commands(skill), common);
 });
 
 test('fresh settings installs discard stale backup data without an active install state', async (t) => {
@@ -880,8 +941,10 @@ test('concurrent detached starts publish one private runtime and stop a single l
     assert.ok(!existsSync(dirs.runtimeFile + '.start.lock'));
     assert.ok(!existsSync(dirs.runtimeFile + '.lock'));
     const reused = await invoke(...args);
+    assert.equal(reused.code, 0, reused.error);
     assert.deepEqual(JSON.parse(reused.output), { pid, url, runtimeFile: dirs.runtimeFile, alreadyRunning: true });
     const stopped = await invoke('proxy', 'stop', '--runtime-file', dirs.runtimeFile);
+    assert.equal(stopped.code, 0, stopped.error);
     assert.deepEqual(JSON.parse(stopped.output), { stopped: true });
     assert.ok(!existsSync(dirs.runtimeFile));
     await assert.rejects(fetch(url + '/_penro/health'));
@@ -893,6 +956,7 @@ test('concurrent detached starts publish one private runtime and stop a single l
     assert.equal(restarted.code, 0, restarted.error);
     assert.equal(new URL(JSON.parse(restarted.output).url).port, samePort);
     const stoppedAgain = await invoke('proxy', 'stop', '--runtime-file', dirs.runtimeFile);
+    assert.equal(stoppedAgain.code, 0, stoppedAgain.error);
     assert.deepEqual(JSON.parse(stoppedAgain.output), { stopped: true });
   } finally {
     if (existsSync(dirs.runtimeFile)) await invoke('proxy', 'stop');
@@ -910,10 +974,13 @@ test('run refreshes existing plugin paths before launch and preserves the settin
   const env = { PATH: [workspace, dirname(process.execPath)].join(delimiter), PLUGIN: pluginDir, EXPECTED: runtimeFile };
   writeFileSync(join(workspace, 'claude'), `#!/usr/bin/env node
 import('node:fs').then((fs) => {
-  const { PLUGIN, EXPECTED } = process.env;
-  fs.accessSync(EXPECTED);
+  const { PLUGIN, EXPECTED, PENRO_RUNTIME_FILE } = process.env;
+  const temporary = process.argv[3];
+  fs.accessSync(PENRO_RUNTIME_FILE);
+  if (fs.existsSync(EXPECTED) || PLUGIN === temporary) process.exitCode = 2;
   for (const file of ['.mcp.json', 'hooks/hooks.json']) {
     if (!fs.readFileSync(PLUGIN + '/' + file, 'utf8').includes(EXPECTED)) process.exitCode = 2;
+    if (!fs.readFileSync(temporary + '/' + file, 'utf8').includes(PENRO_RUNTIME_FILE)) process.exitCode = 2;
   }
 });
 `, { mode: 0o700 });
@@ -966,19 +1033,84 @@ test('run cleans up on spawn failure and uninstall leaves unrelated settings unt
   writeFileSync(dirs.settingsPath, '{"theme":"dark"}');
   assert.equal((await invoke('run')).code, 1);
   assert.ok(!existsSync(dirs.runtimeFile));
+  assert.deepEqual(readdirSync(join(dirs.stateDir, 'runs')), []);
   const result = await invoke('uninstall');
   assert.deepEqual(JSON.parse(result.output), { removedPlugin: true, restoredSettings: false, stoppedProxy: false });
   assert.equal(read(dirs.settingsPath), '{"theme":"dark"}');
 });
 
+test('concurrent run processes own separate plugins and proxies until each child exits', async (t) => {
+  const dirs = directories(t);
+  const runs = join(dirs.stateDir, 'runs');
+  writeFileSync(join(dirs.workspace, 'claude'), `#!/usr/bin/env node
+import('node:fs').then((fs) => {
+  const runtime = process.env.PENRO_RUNTIME_FILE;
+  const plugin = process.argv[3];
+  const { url } = JSON.parse(fs.readFileSync(runtime, 'utf8'));
+  const mcp = JSON.parse(fs.readFileSync(plugin + '/.mcp.json', 'utf8')).penro;
+  if (mcp.env.PENRO_RUNTIME_FILE !== runtime) process.exit(2);
+  console.log(JSON.stringify({ runtime, plugin, url }));
+  process.stdin.once('data', () => process.exit(0));
+});
+`, { mode: 0o700 });
+  function launch() {
+    const child = spawn(process.execPath, [
+      'integrations/claude-cli.ts', 'run', '--state-dir', dirs.stateDir, '--plugin-dir', dirs.pluginDir,
+      '--settings', dirs.settingsPath, '--upstream', 'https://upstream.invalid',
+    ], { env: { PATH: [dirs.workspace, dirname(process.execPath)].join(delimiter) } });
+    const closed = once(child, 'close');
+    const lines = createInterface({ input: child.stdout });
+    let error = '';
+    child.stderr.on('data', (chunk) => { error += chunk; });
+    async function ready() {
+      const { value } = await lines[Symbol.asyncIterator]().next();
+      assert.ok(value, error || 'Claude exited before reporting its runtime');
+      const info = JSON.parse(value);
+      const dir = dirname(info.runtime);
+      assert.equal(dirname(dir), runs);
+      assert.equal(mode(dir), 0o700);
+      assert.equal(info.plugin, join(dir, 'plugin'));
+      assert.equal(readRuntimeFile(info.runtime).pid, child.pid);
+      assert.equal((await fetch(info.url + '/_penro/health')).status, 200);
+      return { dir, url: info.url };
+    }
+    function release() {
+      if (!child.stdin.writableEnded && !child.stdin.destroyed) child.stdin.end('exit\n');
+    }
+    return { ready, release, closed };
+  }
+  const first = launch();
+  const second = launch();
+  try {
+    const [a, b] = await Promise.all([first.ready(), second.ready()]);
+    assert.notEqual(a.dir, b.dir);
+    assert.notEqual(a.url, b.url);
+    assert.ok(!existsSync(dirs.runtimeFile));
+    first.release();
+    assert.equal((await first.closed)[0], 0);
+    assert.ok(!existsSync(a.dir));
+    assert.ok(existsSync(b.dir));
+    assert.equal((await fetch(b.url + '/_penro/health')).status, 200);
+    second.release();
+    assert.equal((await second.closed)[0], 0);
+    assert.deepEqual(readdirSync(runs), []);
+    assert.ok(!existsSync(dirs.runtimeFile));
+  } finally {
+    first.release();
+    second.release();
+    await Promise.all([first.closed, second.closed]);
+  }
+});
+
 test('run passes literal arguments and settings to Claude and releases only its own proxy', async (t) => {
   const dirs = directories(t);
   const record = join(dirs.workspace, 'args.json');
-  const env = { PATH: [dirs.workspace, dirname(process.execPath)].join(delimiter), RECORD: record, RUNTIME: dirs.runtimeFile };
+  const env = { PATH: [dirs.workspace, dirname(process.execPath)].join(delimiter), RECORD: record };
   writeFileSync(join(dirs.workspace, 'claude'), `#!/usr/bin/env node
 import('node:fs').then((fs) => {
-  const { url } = JSON.parse(fs.readFileSync(process.env.RUNTIME, 'utf8'));
-  fs.writeFileSync(process.env.RECORD, JSON.stringify({ url, args: process.argv.slice(2) }));
+  const runtime = process.env.PENRO_RUNTIME_FILE;
+  const { url } = JSON.parse(fs.readFileSync(runtime, 'utf8'));
+  fs.writeFileSync(process.env.RECORD, JSON.stringify({ runtime, url, args: process.argv.slice(2) }));
   process.exitCode = 7;
 });
 `, { mode: 0o700 });
@@ -986,9 +1118,12 @@ import('node:fs').then((fs) => {
   const forwarded = ['--print', 'literal $argument with spaces', '--help'];
   const result = await invoke('run', '--upstream', 'https://upstream.invalid', '--', ...forwarded);
   assert.equal(result.code, 7, result.error);
-  const { url, args } = JSON.parse(read(record));
+  const { runtime, url, args } = JSON.parse(read(record));
+  const runDir = dirname(runtime);
+  assert.equal(dirname(runDir), join(dirs.stateDir, 'runs'));
+  assert.ok(!existsSync(runDir));
   assert.deepEqual(args, [
-    '--plugin-dir', dirs.pluginDir, '--settings', JSON.stringify({ env: { ANTHROPIC_BASE_URL: url } }), ...forwarded,
+    '--plugin-dir', join(runDir, 'plugin'), '--settings', JSON.stringify({ env: { ANTHROPIC_BASE_URL: url } }), ...forwarded,
   ]);
   assert.ok(!existsSync(dirs.runtimeFile));
   for (const name of paths) assert.ok(existsSync(join(dirs.pluginDir, name)));
@@ -997,8 +1132,11 @@ import('node:fs').then((fs) => {
   const active = await proxy.start();
   writeRuntimeFile(dirs.runtimeFile, { url: active.url, token: proxy.controlToken, pid: process.pid });
   assert.equal((await invoke('run')).code, 7);
-  assert.equal(JSON.parse(read(record)).url, active.url);
-  // The proxy becomes healthy between the initial probe and locked publication.
+  const reusedRun = JSON.parse(read(record));
+  assert.equal(reusedRun.url, active.url);
+  assert.equal(reusedRun.runtime, dirs.runtimeFile);
+  assert.equal(reusedRun.args[1], dirs.pluginDir);
+  // The persistent proxy becomes healthy on the final check before a temporary launch.
   let probes = 0;
   const race = cli(dirs, env, {
     async fetchImpl(input, init) {
