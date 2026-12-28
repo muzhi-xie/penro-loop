@@ -81,6 +81,15 @@ export function groupMessages(
   let block: Message[] = [];
   const open = new Set<string>();
   for (const message of messages) {
+    if (message.replacement) {
+      if (block.length) {
+        groups.push(block);
+        block = [];
+        open.clear();
+      }
+      groups.push([message]);
+      continue;
+    }
     if (!block.length && !message.calls?.length) {
       groups.push([message]);
       continue;
@@ -138,14 +147,137 @@ export function applyEdit(current: string[], edit: Edit): string[] {
   return remaining;
 }
 
-/** Replay accepted replacements on the supplied host list. */
-export function currentIds(state: State): string[] {
-  return state.edits.reduce(applyEdit, [...state.base]);
+interface ReplayNode {
+  id: string;
+  rank: number;
+  prev: ReplayNode | null;
+  next: ReplayNode | null;
+  alive: boolean;
 }
 
-export function selectRange(current: string[], start: string, end: string): string[] {
-  const first = current.indexOf(start);
-  const last = end === '@end' ? current.length - 1 : current.indexOf(end);
+/** Replay accepted edits in O(|base| + sum(|sources|)) while preserving applyEdit semantics. */
+export function replayEdits(base: string[], edits: Edit[]): { current: string[]; applied: Edit[] } {
+  let head: ReplayNode | null = null;
+  let tail: ReplayNode | null = null;
+  const byId = new Map<string, ReplayNode[]>();
+  const addNode = (node: ReplayNode) => {
+    const list = byId.get(node.id);
+    if (list) list.push(node);
+    else byId.set(node.id, [node]);
+  };
+  const liveNodes = (id: string): ReplayNode[] => {
+    const list = byId.get(id);
+    if (!list) return [];
+    let write = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].alive) list[write++] = list[i];
+    }
+    list.length = write;
+    if (!write) byId.delete(id);
+    return list;
+  };
+  const unlink = (node: ReplayNode) => {
+    node.alive = false;
+    if (node.prev) node.prev.next = node.next;
+    else head = node.next;
+    if (node.next) node.next.prev = node.prev;
+    else tail = node.prev;
+    node.prev = null;
+    node.next = null;
+  };
+  const renumber = () => {
+    let rank = 0;
+    for (let cur = head; cur; cur = cur.next) cur.rank = rank++;
+  };
+
+  for (let i = 0; i < base.length; i++) {
+    const node: ReplayNode = { id: base[i], rank: i, prev: tail, next: null, alive: true };
+    if (tail) tail.next = node;
+    else head = node;
+    tail = node;
+    addNode(node);
+  }
+
+  const applied: Edit[] = [];
+  for (const edit of edits) {
+    if (edit.insertAfter) {
+      if (!edit.replacement || !edit.sources.length) continue;
+      const anchors = liveNodes(edit.sources[0]);
+      if (!anchors.length) continue;
+      let anchor = anchors[0];
+      for (let i = 1; i < anchors.length; i++) {
+        if (anchors[i].rank < anchor.rank) anchor = anchors[i];
+      }
+      const next = anchor.next;
+      let rank = next ? (anchor.rank + next.rank) / 2 : anchor.rank + 1;
+      if (rank <= anchor.rank || (next && rank >= next.rank)) {
+        renumber();
+        rank = next ? (anchor.rank + next.rank) / 2 : anchor.rank + 1;
+      }
+      const inserted: ReplayNode = { id: edit.replacement, rank, prev: anchor, next, alive: true };
+      anchor.next = inserted;
+      if (next) next.prev = inserted;
+      else tail = inserted;
+      addNode(inserted);
+      applied.push(edit);
+      continue;
+    }
+
+    const matched: ReplayNode[] = [];
+    const seenSources = edit.sources.length > 1 ? new Set<string>() : undefined;
+    for (const id of edit.sources) {
+      if (seenSources) {
+        if (seenSources.has(id)) continue;
+        seenSources.add(id);
+      }
+      for (const node of liveNodes(id)) matched.push(node);
+    }
+    if (!matched.length) continue;
+
+    let earliest = matched[0];
+    for (let i = 1; i < matched.length; i++) {
+      if (matched[i].rank < earliest.rank) earliest = matched[i];
+    }
+
+    if (edit.replacement) {
+      const replacement: ReplayNode = {
+        id: edit.replacement,
+        rank: earliest.rank,
+        prev: earliest.prev,
+        next: earliest.next,
+        alive: true,
+      };
+      if (earliest.prev) earliest.prev.next = replacement;
+      else head = replacement;
+      if (earliest.next) earliest.next.prev = replacement;
+      else tail = replacement;
+      earliest.alive = false;
+      earliest.prev = null;
+      earliest.next = null;
+      for (const node of matched) {
+        if (node !== earliest) unlink(node);
+      }
+      addNode(replacement);
+    } else {
+      for (const node of matched) unlink(node);
+    }
+    applied.push(edit);
+  }
+
+  const current: string[] = [];
+  for (let cur = head; cur; cur = cur.next) current.push(cur.id);
+  return { current, applied };
+}
+
+/** Replay accepted replacements on the supplied host list. */
+export function currentIds(state: State): string[] {
+  return replayEdits(state.base, state.edits).current;
+}
+
+export function selectRange(current: string[], start: string, end: string, indexById?: ReadonlyMap<string, number>): string[] {
+  const position = (id: string) => indexById ? indexById.get(id) ?? -1 : current.indexOf(id);
+  const first = position(start);
+  const last = end === '@end' ? current.length - 1 : position(end);
   const missing = [
     ...(first < 0 ? [`start_id=${JSON.stringify(start)}`] : []),
     ...(last < 0 && end !== '@end' ? [`end_id=${JSON.stringify(end)}`] : []),
@@ -164,8 +296,56 @@ export function selectRange(current: string[], start: string, end: string): stri
 }
 
 /** Resolve source references for readers without changing the current list. */
-export function sourceMessages(state: State, id: string): Message[] {
-  const node = state.nodes[id];
-  if (!node) throw new Error(`Unknown message node: ${id}`);
-  return node.messages ?? node.sources.flatMap((source) => sourceMessages(state, source));
+export function sourceMessages(state: State, id: string, original?: (id: string) => Node | undefined): Message[] {
+  const out: Message[] = [];
+  const stack = [id];
+  while (stack.length) {
+    const current = stack.pop()!;
+    const node = state.nodes[current];
+    if (!node) throw new Error(`Unknown message node: ${current}`);
+    if (node.messages) {
+      const messages = original?.(current)?.messages ?? node.messages;
+      for (const message of messages) out.push(message);
+    } else {
+      for (let i = node.sources.length - 1; i >= 0; i--) stack.push(node.sources[i]);
+    }
+  }
+  return out;
+}
+
+/** Internal comparison key. JSON handles array order and omitted properties. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const prototype = Object.getPrototypeOf(item);
+    if (prototype !== Object.prototype && prototype !== null) return item;
+    const record = item as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+  });
+}
+
+function canonicalJsonString(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return canonicalJson(parsed);
+  } catch {
+    // Plain text and malformed JSON retain their exact spelling.
+  }
+  return raw;
+}
+
+export function normalizeMessageForKey(message: Message): Message {
+  const normalized: Message = { ...message };
+  if (message.bodyContent !== undefined) normalized.bodyContent = canonicalJsonString(message.bodyContent);
+  if (message.callContents) {
+    normalized.callContents = Object.fromEntries(Object.entries(message.callContents).map(([id, raw]) => {
+      const offset = raw.indexOf(' ') + 1;
+      return [id, raw.slice(0, offset) + canonicalJsonString(raw.slice(offset))];
+    }));
+  }
+  return normalized;
+}
+
+export function messageSemanticFingerprint(message: Message): string {
+  return canonicalJson(normalizeMessageForKey(message));
 }
