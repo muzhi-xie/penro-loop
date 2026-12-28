@@ -2,6 +2,7 @@ import { fidelityContract, policySettings, type PolicyOptions, type PresetInput 
 export { lightModel, resolvePreset, type Preset, type PresetInput, type RentCost } from './presets.ts';
 import { resolve } from 'node:path';
 import { Runtime } from './runtime.ts';
+import { hostInternals, runtimeInternals, type HostInternals, type PendingPolicyCommit, type StageReplaceOptions } from './host-internals.ts';
 import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
@@ -11,7 +12,7 @@ import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
-import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
+import { resolvePriceRates, resolvePricingCliff, type CompactionCommitEvent, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
 export type { ContentBlock, Message, MessageContent, Node, Replacement, ToolOutput, HistoryPoint, TokenEstimator };
@@ -81,6 +82,20 @@ export class PenroLoop {
     this.options = { ...options, preset: policySettings(options).preset };
     const settings = modelSettings(options);
     this.runtime = new Runtime(options.session, options.directory, options.workspace);
+    hostInternals.set(this, {
+      sync: (messages, downgradeIds) => this.syncMessages(messages, downgradeIds),
+      prepareReplace: (changes, callId, options) => this.replaceWithPolicy(changes, callId, false, options),
+      adoptPrepared: (commit) => this.measured(() => {
+        refreshOrganization(this.runtime);
+        this.runtime.adopt(commit);
+      }),
+      confirmReplace: (commit) => this.confirmReplace(commit, true),
+      discardPending: (callId, commit) => this.runtime.discardPending(callId, commit),
+      alignPublished: (callId, commit, published) => this.runtime.alignPublished(callId, commit, published),
+      pendingEditSources: (callId, commit) => this.runtime.pendingEditSources(callId, commit),
+      isActiveReplacement: (id) => this.runtime.isActiveReplacement(id),
+      knownFallbackMessages: () => this.runtime.knownFallbackMessages(),
+    });
     this.archive = bindArchive(this.runtime.storage.directory, options.workspace, options.workspaceLink);
     this.engine = new UnifiedExpectedValueEngine({
       model: options.model,
@@ -114,9 +129,14 @@ export class PenroLoop {
   }
   /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
   sync(messages: Message[]) {
+    return this.syncMessages(messages);
+  }
+  private syncMessages(messages: Message[], downgradeIds?: ReadonlySet<string>) {
     if (new Set(messages.map((m) => m.id)).size !== messages.length || messages.some((m) => !m.id))
       throw Error('Expected unique stable message IDs');
-    const nodes = this.runtime.sync(messages);
+    const nodes = downgradeIds?.size
+      ? runtimeInternals.get(this.runtime)!.sync(messages, downgradeIds)
+      : this.runtime.sync(messages);
     this.measured(() => refreshOrganization(this.runtime));
     return nodes;
   }
@@ -126,44 +146,76 @@ export class PenroLoop {
   }
   /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
   replace(changes: Replacement[], callId?: string) {
+    const staged = this.replaceWithPolicy(changes, callId, true);
+    this.confirmReplace(staged.policyCommit);
+    return staged.result;
+  }
+  private confirmReplace(commit?: PendingPolicyCommit, deferred = false) {
+    if (!commit) return;
+    if (deferred && commit.preset !== undefined && commit.preset !== this.preset) return;
+    this.compactionSavedTokens += commit.savedTokens;
+    if (deferred) {
+      this.engine.compacted(commit.event, {
+        stagedObservation: true,
+        observedOutput: commit.observedOutput ?? null,
+        preserveLastOutput: true,
+      });
+    } else {
+      this.engine.compacted(commit.event);
+    }
+  }
+  private replaceWithPolicy(
+    changes: Replacement[], callId: string | undefined, adopt: boolean, options?: StageReplaceOptions,
+  ): ReturnType<HostInternals['prepareReplace']> {
     const snapshot = snapshotChangeInputs(changes) as Replacement[];
     return this.measured(() => {
+      const compactionOutputTokens = this.engine.observedOutputTokens();
       const before = this.view();
       const newSummaryTokens: number[] = [];
       const sizes = new Map<string, number>();
-      const result = replaceRanges(this.runtime, this.archive, snapshot, callId, (chosen, text) => {
+      const { cleanupCatalog, ...result } = replaceRanges(this.runtime, this.archive, snapshot, callId, (chosen, text) => {
         for (const node of chosen) sizes.set(node.id, Math.max(1, estimateNodeTokens(node)));
         if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
-      }, this.preset);
+      }, this.preset, adopt);
+      const cleanup = cleanupCatalog ?? (() => {});
+      if (adopt) refreshOrganization(this.runtime);
+      const receipt = callId ? this.runtime.storage.versionMeta(result.commit)?.receipts?.[callId] : undefined;
       if (this.preset === 'experimental' && Object.hasOwn(snapshot[0], 'correction') && snapshot[0].correction === true) {
-        refreshOrganization(this.runtime);
-        return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + snapshot[0].start_id };
+        return { result: { ...result, receipt: receipt ?? 'Appended correction to ' + snapshot[0].start_id }, cleanup };
       }
       const after = new Set(result.messages.map((n) => n.id));
       const removed = before.filter((n) => n.complete && !after.has(n.id));
-      const removedSummaryCount = removed.filter((n) => n.text !== undefined).length;
+      const retained = this.preset === 'paper-v1' ? undefined : options?.retainedNodeIds;
+      const physicallyRemoved = retained?.size ? removed.filter((n) => !retained.has(n.id)) : removed;
+      const removedSummaryCount = physicallyRemoved.filter((n) => n.text !== undefined).length;
       const latest = before.findLastIndex((n) =>
         n.messages?.some((m) => m.role === 'user' && !isReceiptContent(m.content)),
       );
-      const active = before
-        .slice(latest + 1)
-        .some((n) => removed.includes(n) && n.messages?.some((m) => !isReceiptContent(m.content)));
+      const removedSet = new Set(physicallyRemoved);
+      const active = before.some((n, i) => i > latest && removedSet.has(n) &&
+        n.messages?.some((m) => !isReceiptContent(m.content)));
 
-      const removedTokens = removed.reduce((sum, n) => sum + sizes.get(n.id)!, 0);
+      const removedTokens = physicallyRemoved.reduce((sum, n) => sum + sizes.get(n.id)!, 0);
       const summaryTokens = newSummaryTokens.reduce((sum, n) => sum + n, 0);
-      this.compactionSavedTokens += Math.max(0, removedTokens - summaryTokens);
-
-      this.engine.compacted({
+      const event: CompactionCommitEvent = {
         kind: !newSummaryTokens.length ? 'delete' : removedSummaryCount ? 'fold' : 'append',
-        pool: removedSummaryCount === removed.length ? 'fold' : active ? 'active' : 'done',
+        pool: (this.preset === 'paper-v1' || removedSummaryCount > 0) &&
+            removedSummaryCount === physicallyRemoved.length ? 'fold' : active ? 'active' : 'done',
         newSummaryTokens,
         removedSummaryCount,
-        removedSummaryTokens: removed.reduce((sum, n) => sum + (n.text === undefined ? 0 : sizes.get(n.id)!), 0),
-        removedNodeCount: removed.length,
+        removedSummaryTokens: physicallyRemoved.reduce((sum, n) => sum + (n.text === undefined ? 0 : sizes.get(n.id)!), 0),
+        removedNodeCount: physicallyRemoved.length,
         removedTokens,
-      });
-      refreshOrganization(this.runtime);
-      return { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) };
+      };
+      return {
+        cleanup,
+        result: { ...result, receipt: receipt ?? replacementReceipt(result.changes) },
+        policyCommit: {
+          savedTokens: Math.max(0, removedTokens - summaryTokens),
+          event,
+          ...(adopt ? {} : { observedOutput: compactionOutputTokens ?? null, preset: this.preset }),
+        },
+      };
     });
   }
   /** Report exactly once per completed inference, before executing any requested tools. */
@@ -211,10 +263,17 @@ export class PenroLoop {
           id,
           role: 'user',
           content: '',
-          replacement: this.runtime.replacementFor(id),
+          replacement: this.runtime.replacementFor(id) ?? (this.runtime.isActiveReplacement(id) ? id : undefined),
         })),
       );
       if (selected.length) {
+        const view = this.runtime.view();
+        const indexById = new Map(view.map((node, i) => [node.id, i]));
+        const positions = selected.map((node) => indexById.get(node.id)!);
+        const contiguous = positions.every((pos, i) => i === 0 || pos === positions[i - 1] + 1);
+        if (!contiguous) {
+          throw new Error('Host compaction boundary is not contiguous in current context.');
+        }
         const candidate = this.runtime.prepare(
           [{ start_id: selected[0].id, end_id: selected.at(-1)!.id, replacement_markdown: saved.summary }],
           saved.key,
@@ -286,16 +345,28 @@ export function renderMessages<T>(
   summary: (node: Node) => T,
   slice: (original: T, selected: Message[], first: boolean) => T = (original) => original,
 ): T[] {
+  const order = new Map<string, number>();
+  let index = 0;
+  for (const id of originals.keys()) order.set(id, index++);
   const output: T[] = [];
   const emitted = new Set<string>();
   let selected = new Map<string, Message[]>();
   function flush() {
-    for (const [id, original] of originals) {
-      const parts = selected.get(id);
-      if (parts) {
-        output.push(slice(original, parts, !emitted.has(id)));
-        emitted.add(id);
-      }
+    if (!selected.size) return;
+    const entries: [number, string, Message[]][] = [];
+    let sorted = true;
+    let prev = -1;
+    for (const [id, parts] of selected) {
+      const pos = order.get(id);
+      if (pos === undefined) continue;
+      if (pos < prev) sorted = false;
+      prev = pos;
+      entries.push([pos, id, parts]);
+    }
+    if (!sorted) entries.sort((a, b) => a[0] - b[0]);
+    for (const [, id, parts] of entries) {
+      output.push(slice(originals.get(id)!, parts, !emitted.has(id)));
+      emitted.add(id);
     }
     selected = new Map();
   }

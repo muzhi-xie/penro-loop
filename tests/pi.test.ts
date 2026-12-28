@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
+import { hostInternals } from '../src/host-internals.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -445,6 +447,40 @@ test('fork uses stable entry boundaries and preserves a prior edit', async (t) =
   assert.equal(loop.recover(loop.view()[0].id)[0].content, 'a');
   assert.equal(loop.status().archive_miss_count, 1);
 });
+test('Pi forks at the original entry revision after a downgrade and a same-ID edit', async (t) => {
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let loop!: PenroLoop;
+  let sessionId = 'parent';
+  const messages = [{ role: 'user', content: 'Original entry' }];
+  const entries = [{ sourceEntry: { id: 'stable' }, messages }];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: { getSessionId: () => sessionId, buildSessionProjection: () => ({ entries, messages }) },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => (loop = c) })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    registerTool: () => {},
+  });
+  hooks.context({ messages }, ctx);
+  const [first] = loop.view();
+  hostInternals.get(loop)!.sync([{ ...first.messages![0], content: 'Pruned entry' }], new Set([first.messages![0].id]));
+  assert.equal(loop.view()[0].id, first.id);
+  messages[0].content = 'Corrected entry';
+  hooks.context({ messages }, ctx);
+  assert.notEqual(loop.view()[0].id, first.id);
+  const previousSessionFile = o.workspace + '/parent.jsonl';
+  writeFileSync(previousSessionFile, JSON.stringify({ type: 'session', id: sessionId }) + '\n');
+  sessionId = 'child';
+  messages[0].content = 'Original entry';
+  hooks.session_start({ reason: 'fork', previousSessionFile }, ctx);
+  assert.equal(loop.view()[0].messages?.[0].content, 'Original entry');
+  assert.equal(loop.sources(first.id)[0].content, 'Original entry');
+  for (const file of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(loop.archive + '/' + file, 'utf8'), /Pruned entry|Corrected entry/);
+});
+
 test('a persisted native compaction remains linked to the original groups', (t) => {
   const o = session(t),
     hooks: Record<string, Function> = {};
@@ -817,3 +853,316 @@ test('Pi penro_context accepts strict-schema empty placeholders and false/null o
   assert.equal(expRes.details.status, 'replaced');
   assert.equal(piCorrectionReads, 1);
 });
+
+test('Pi thinking redaction keeps a consumed replacement call out of the receipt projection', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop, tool: any;
+  const messages: any[] = [
+    { role: 'assistant', content: 'Evidence' },
+    { role: 'user', content: 'Continue' },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => o.session,
+      buildSessionProjection: () => ({
+        messages,
+        entries: messages.map((message, i) => ({ sourceEntry: { id: 'entry' + i }, messages: [message] })),
+      }),
+    },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => core = c })({
+    on: (name: string, handler: Function) => hooks[name] = handler,
+    registerTool: (value: unknown) => tool = value,
+  });
+  const project = () => hooks.context({ messages }, ctx).messages;
+  project();
+  const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: 'Saved' }] };
+  const call = { type: 'toolCall', name: tool.name, id: 'replace', arguments: args };
+  messages.push({ role: 'assistant', content: [{ type: 'thinking', thinking: 'Review' }, call] });
+  const result = await tool.execute(call.id, args, null, null, ctx);
+  messages.push({ role: 'toolResult', toolCallId: call.id, content: result.content });
+  const original = project();
+  assert.match(original.at(-1).content, /<penro_receipt>/);
+  messages[2] = { role: 'assistant', content: [call] };
+  const redacted = project();
+  assert.deepEqual(redacted, original);
+  assert.deepEqual(redacted.map((m: any) => m.role), ['user', 'user', 'user']);
+  assert.ok(core.view().every((node) => node.complete));
+});
+
+for (const mode of ['stored redaction', 'projection redaction', 'reordered keys']) {
+  test('M1 M3 Pi business pair and receipt survive ' + mode, async (t) => {
+    const o = session(t);
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop, tool: any;
+    const thinking = { type: 'thinking', thinking: 'Check evidence' };
+    const read = { type: 'toolCall', id: 'read', name: 'read', arguments: { path: 'file', offset: 2 } };
+    const messages: any[] = [
+      { role: 'assistant', content: [thinking, { type: 'text', text: 'Read' }, read] },
+      { role: 'toolResult', toolCallId: read.id, content: 'Evidence' },
+      { role: 'user', content: 'Continue' },
+    ];
+    const ctx = {
+      cwd: o.workspace,
+      sessionManager: {
+        getSessionId: () => o.session,
+        buildSessionProjection: () => ({
+          messages,
+          entries: messages.map((message, i) => ({ sourceEntry: { id: 'entry' + i }, messages: [message] })),
+        }),
+      },
+    };
+    createPiExtension({ agentDir: o.workspace, onCore: (c) => core = c })({
+      on: (name: string, handler: Function) => hooks[name] = handler,
+      registerTool: (value: unknown) => tool = value,
+    });
+    const project = (projection = messages) => hooks.context({ messages: projection }, ctx).messages;
+    project();
+    const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: 'Saved evidence' }] };
+    const replace = { type: 'toolCall', id: 'replace', name: tool.name, arguments: args };
+    messages.push({ role: 'assistant', content: [thinking, replace] });
+    const out = await tool.execute(replace.id, args, null, null, ctx);
+    messages.push({ role: 'toolResult', toolCallId: replace.id, content: out.content });
+    const before = project();
+    assert.match(before[0].content, /Saved evidence/);
+    assert.match(before.at(-1).content, /<penro_receipt>/);
+    const projection = structuredClone(messages);
+    if (mode === 'reordered keys') {
+      projection[0].content[1] = { text: 'Read', type: 'text' };
+      projection[0].content[2].arguments = { offset: 2, path: 'file' };
+    } else {
+      projection[0].content.shift();
+      projection[3].content.shift();
+      if (mode === 'stored redaction') messages.splice(0, messages.length, ...projection);
+    }
+    assert.deepEqual(project(projection), before);
+    assert.ok(core.view().every((node) => node.complete));
+    const changed = structuredClone(projection);
+    changed[0].content.at(-1).arguments.offset = 3;
+    assert.equal(project(changed)[0].role, 'assistant');
+  });
+}
+
+test('C1 legacy Pi fallback hash IDs stay compatible with upstream JSON.stringify ordering', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop;
+  const messages: any[] = [
+    { role: 'assistant', content: [{ type: 'text', text: 'Legacy evidence' }] },
+    { role: 'toolResult', toolCallId: 'c1', content: [{ type: 'text', text: 'Legacy tool output' }] },
+  ];
+  const expectedId = (m: any, occurrence = 0) =>
+    createHash('sha256')
+      .update(JSON.stringify({
+        role: m.role,
+        content: m.content,
+        toolCallId: 'toolCallId' in m ? m.toolCallId : undefined,
+      }))
+      .digest('hex') + ':' + occurrence;
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => o.session,
+      getBranch: () => messages.map((message) => ({ type: 'message', message })),
+    },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+    on: (name: string, handler: Function) => (hooks[name] = handler),
+    registerTool() {},
+    registerCommand() {},
+  });
+  hooks.context({ messages }, ctx);
+  const view = core.view();
+  assert.equal(view[0].messages?.[0].id, expectedId(messages[0]));
+  assert.equal(view[1].messages?.[0].id, expectedId(messages[1]));
+});
+
+for (const mode of ['projection redaction', 'stored redaction', 'stored redaction after restart'] as const) {
+  test('R4-B5 Pi getBranch fallback thinking redaction keeps summary and hides consumed call: ' + mode, async (t) => {
+    const o = session(t);
+    const messages: any[] = [
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'Review' }, { type: 'text', text: 'Evidence' }] },
+      { role: 'user', content: 'Continue' },
+    ];
+    const install = () => {
+      const hooks: Record<string, Function> = {};
+      let core!: PenroLoop;
+      let tool: any;
+      const ctx = {
+        cwd: o.workspace,
+        sessionManager: {
+          getSessionId: () => o.session,
+          getBranch: () => messages.map((message) => ({ type: 'message', message })),
+        },
+      };
+      createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+        on: (name: string, handler: Function) => (hooks[name] = handler),
+        registerTool: (value: unknown) => (tool = value),
+      });
+      return {
+        get core() { return core; },
+        get tool() { return tool; },
+        ctx,
+        project: (proj = messages) => hooks.context({ messages: proj }, ctx).messages,
+      };
+    };
+    let ext = install();
+    ext.project();
+    const args = { action: 'replace', changes: [{ start_id: ext.core.view()[0].id, text: 'Saved evidence' }] };
+    const replaceCall = { type: 'toolCall', id: 'pc_fallback', name: ext.tool.name, arguments: args };
+    messages.push({ role: 'assistant', content: [{ type: 'thinking', thinking: 'Plan' }, replaceCall] });
+    const out = await ext.tool.execute(replaceCall.id, args, null, null, ext.ctx);
+    messages.push({ role: 'toolResult', toolCallId: replaceCall.id, content: out.content });
+    const before = ext.project();
+    assert.match(before[0].content, /Saved evidence/);
+    assert.match(before.at(-1).content, /<penro_receipt>/);
+
+    const redacted = structuredClone(messages);
+    redacted[0].content.shift();
+    redacted[2].content.shift();
+    if (mode !== 'projection redaction') messages.splice(0, messages.length, ...redacted);
+    if (mode === 'stored redaction after restart') ext = install();
+    const after = ext.project(redacted);
+    assert.deepEqual(after, before);
+    assert.deepEqual(after.map((m: any) => m.role), ['user', 'user', 'user']);
+    assert.ok(ext.core.view().every((node) => node.complete));
+  });
+}
+
+test('R4-M2 Pi redacted earlier message cannot swap entry ID with later duplicate across user request', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop;
+  let tool: any;
+  const messages: any[] = [
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'First thought' }, { type: 'text', text: 'Done' }] },
+    { role: 'user', content: 'Next request' },
+    { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => o.session,
+      buildSessionProjection: () => ({
+        messages,
+        entries: messages.map((message, i) => ({ sourceEntry: { id: 'entry' + i }, messages: [message] })),
+      }),
+    },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+    on: (name: string, handler: Function) => (hooks[name] = handler),
+    registerTool: (value: unknown) => (tool = value),
+  });
+  const project = (proj = messages) => hooks.context({ messages: proj }, ctx).messages;
+  project();
+  const [first, , third] = core.view();
+  assert.equal(first.messages?.[0].id, 'entry0:0');
+  assert.equal(third.messages?.[0].id, 'entry2:0');
+  const args = { action: 'replace', changes: [{ start_id: first.id, text: 'Condensed first Done' }] };
+  const call = { type: 'toolCall', id: 'pc_dup', name: tool.name, arguments: args };
+  messages.push({ role: 'assistant', content: [call] });
+  const out = await tool.execute(call.id, args, null, null, ctx);
+  messages.push({ role: 'toolResult', toolCallId: call.id, content: out.content });
+  const before = project();
+  assert.match(before[0].content, /Condensed first Done/);
+  assert.equal(before[1].content, 'Next request');
+  assert.equal(before[2].role, 'assistant');
+
+  const redacted = structuredClone(messages);
+  redacted[0] = { role: 'assistant', content: [{ type: 'text', text: 'Done' }] };
+  const after = project(redacted);
+  assert.deepEqual(after, before);
+  assert.ok(core.view().some((n) => n.messages?.[0].id === 'entry2:0'));
+});
+
+test('R5-M1 Pi partial native compaction of A retains local A+B summary instead of dropping B', (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop;
+  const messages: any[] = [
+    { role: 'user', content: 'Work A' },
+    { role: 'assistant', content: 'Important B' },
+    { role: 'user', content: 'Latest C' },
+  ];
+  const entries: any[] = messages.map((message, i) => ({ sourceEntry: { id: 'id' + i }, messages: [message] }));
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ entries, messages }) },
+  };
+  createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+    on: (name: string, fn: Function) => (hooks[name] = fn),
+    registerTool: () => {},
+  });
+  hooks.context({ messages }, ctx);
+  const [nA, nB] = core.view();
+  const [localSummary] = core.replace([{ start_id: nA.id, end_id: nB.id, text: 'Summary of A+B' }]).messages;
+
+  hooks.session_before_compact({ reason: 'manual', preparation: { firstKeptEntryId: 'id1' } }, ctx);
+  const compactionEntry = { id: 'saved', firstKeptEntryId: 'id1', summary: 'Native summary of A' };
+  messages[0] = { role: 'compactionSummary', summary: compactionEntry.summary };
+  entries[0] = { sourceEntry: compactionEntry, messages: [messages[0]] };
+  hooks.session_compact({ compactionEntry }, ctx);
+
+  const projected = hooks.context({ messages }, ctx).messages;
+  assert.equal(projected.length, 3);
+  assert.equal(projected[0].summary, 'Native summary of A');
+  assert.match(projected[1].content, /Summary of A\+B/);
+  assert.equal(projected[2].content, 'Latest C');
+  assert.equal(core.sources(localSummary.id)[1].content, 'Important B');
+});
+
+for (const mode of ['projection redaction', 'stored redaction', 'stored redaction after restart'] as const) {
+  test('R5-M2 Pi getBranch fallback thinking redaction with duplicate replies keeps summary: ' + mode, async (t) => {
+    const o = session(t);
+    const messages: any[] = [
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'First thought' }, { type: 'text', text: 'Done' }] },
+      { role: 'user', content: 'Next request' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+    ];
+    const install = () => {
+      const hooks: Record<string, Function> = {};
+      let core!: PenroLoop;
+      let tool: any;
+      const ctx = {
+        cwd: o.workspace,
+        sessionManager: {
+          getSessionId: () => o.session,
+          getBranch: () => messages.map((message) => ({ type: 'message', message })),
+        },
+      };
+      createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+        on: (name: string, fn: Function) => (hooks[name] = fn),
+        registerTool: (value: unknown) => (tool = value),
+      });
+      return {
+        get core() { return core; },
+        get tool() { return tool; },
+        ctx,
+        project: (proj = messages) => hooks.context({ messages: proj }, ctx).messages,
+      };
+    };
+    let ext = install();
+    ext.project();
+    const [first, , third] = ext.core.view();
+    const thirdId = third.messages![0].id;
+    const args = { action: 'replace', changes: [{ start_id: first.id, text: 'Condensed first Done' }] };
+    const call = { type: 'toolCall', id: 'pc_dup_fb', name: ext.tool.name, arguments: args };
+    messages.push({ role: 'assistant', content: [call] });
+    const out = await ext.tool.execute(call.id, args, null, null, ext.ctx);
+    messages.push({ role: 'toolResult', toolCallId: call.id, content: out.content });
+    const before = ext.project();
+    assert.match(before[0].content, /Condensed first Done/);
+    assert.equal(before[1].content, 'Next request');
+    assert.equal(before[2].role, 'assistant');
+
+    const redacted = structuredClone(messages);
+    redacted[0] = { role: 'assistant', content: [{ type: 'text', text: 'Done' }] };
+    if (mode !== 'projection redaction') messages.splice(0, messages.length, ...redacted);
+    if (mode === 'stored redaction after restart') ext = install();
+    const after = ext.project(redacted);
+    assert.deepEqual(after, before);
+    assert.ok(ext.core.view().some((n) => n.messages?.[0].id === thirdId));
+  });
+}
