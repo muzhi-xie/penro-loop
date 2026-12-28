@@ -6,7 +6,7 @@ import * as http from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { textBlocks } from '../src/content.ts';
-import { validatePenroContextArgs } from '../src/tool.ts';
+import { parsePenroContextArgs } from '../src/tool.ts';
 import { formatHits } from '../src/lookup.ts';
 import {
   PenroLoop, resolvePreset, sessionDirectory, type HostOptions, type Message,
@@ -46,8 +46,8 @@ interface Selector {
 }
 export interface ToolCallInput extends Selector {
   action: 'find' | 'replace';
-  queries?: string[];
-  changes?: Replacement[];
+  queries?: string[] | null;
+  changes?: Replacement[] | null;
 }
 export type ToolCallResult =
   | { status: 'context_lookup'; text: string; self_id?: string }
@@ -79,6 +79,7 @@ interface Session extends Omit<SavedState, 'preset' | 'recordIds'> {
   primary: boolean;
   conflicted: boolean;
   lastProjected: boolean;
+  usageFresh: boolean;
   contextLimitError: boolean;
   lastActiveAt: number;
   expectNativeCompaction: boolean;
@@ -98,7 +99,7 @@ function writePrivate(path: string, data: unknown) {
   }
 }
 
-export interface RuntimeFile { url: string; token: string; pid: number }
+export interface RuntimeFile { url: string; token: string; pid: number; upstreamHash?: string }
 export function writeRuntimeFile(path: string, data: RuntimeFile) {
   writePrivate(path, data);
 }
@@ -383,11 +384,11 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
       ...settings, session: sessionKey, directory, workspace, usableWindow,
       model: model ?? settings.model, preset: saved?.preset ?? old?.core.preset ?? inherited?.preset ?? settings.preset,
     });
-    const lastRecordIds = saved?.recordIds ?? canonicalRecordIds(
-      core.view().flatMap((node) => node.messages ?? core.sources(node.id)), core.receipts);
+    const restoredRecords = core.view().flatMap((node) => node.messages ?? core.sources(node.id));
+    const lastRecordIds = saved?.recordIds ?? canonicalRecordIds(restoredRecords, core.receipts);
     const state: Session = {
-      sessionId, streamKey, sessionKey, core, model, file, records: [], lastRecordIds, profile: saved?.profile,
-      lastProjected: false, contextLimitError: false, lastActiveAt: Date.now(),
+      sessionId, streamKey, sessionKey, core, model, file, records: restoredRecords, lastRecordIds, profile: saved?.profile,
+      lastProjected: false, usageFresh: false, contextLimitError: false, lastActiveAt: Date.now(),
       primary: marker?.primarySessionKey === sessionKey, conflicted: false, expectNativeCompaction: from === sessionKey,
       frozen: saved?.frozen ?? old?.frozen ?? inherited?.frozen ?? false, telemetry: saved?.telemetry ?? { requests: 0 },
     };
@@ -422,8 +423,8 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
   function snapshot(state: Session) {
     const { sessionKey, sessionId, streamKey, frozen, core, telemetry } = state;
     return { sessionKey, sessionId, streamKey, primary: state.primary, conflicted: state.conflicted,
-      projectionActive: !frozen && !state.conflicted && state.lastProjected && !state.contextLimitError,
-      contextLimitError: state.contextLimitError, usableWindow, frozen, preset: core.preset,
+      projectionActive: !frozen && !state.conflicted && state.lastProjected && !state.contextLimitError && state.usageFresh,
+      contextLimitError: state.contextLimitError, usageFresh: state.usageFresh, usableWindow, frozen, preset: core.preset,
       telemetry: structuredClone(telemetry), requests: core.status().requests };
   }
   function status(sessionKey?: string) {
@@ -434,8 +435,7 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
   function handleToolCall(input: ToolCallInput): ToolCallResult {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Invalid penro_context arguments');
     const { callId, sessionId, sessionKey, ...args } = input;
-    const action = validatePenroContextArgs(args);
-    const { queries, changes } = args;
+    const parsed = parsePenroContextArgs(args);
     if (callId !== undefined) required(callId, 'callId');
     if (sessionKey !== undefined) required(sessionKey, 'sessionKey');
     if (sessionId !== undefined) required(sessionId, 'sessionId');
@@ -443,8 +443,8 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     requireUnambiguous(state);
     const { core } = state;
     const self = callId && core.view().find((node) => node.messages?.some((m) => m.calls?.includes(callId)));
-    if (action === 'find') {
-      const hits = formatHits(core.find(queries!)) || 'No matching current groups.';
+    if (parsed.action === 'find') {
+      const hits = formatHits(core.find(parsed.queries as string[])) || 'No matching current groups.';
       return { status: 'context_lookup', ...(self ? { self_id: self.id } : {}),
         text: 'self_id: ' + (self ? self.id : 'unavailable') + '\n' + hits };
     }
@@ -459,7 +459,7 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     const pending = callId !== undefined && !self;
     if (pending) {
       const toolName = binding?.toolName ?? 'penro_context';
-      const inputArgs = { action, changes };
+      const inputArgs = { action: parsed.action, changes: parsed.changes };
       const pendingRecord: Message = {
         id: 'a:pending:' + callId,
         role: 'assistant',
@@ -470,7 +470,7 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
       core.sync([...state.records, pendingRecord]);
     }
     try {
-      const { commit, receipt } = core.replace(changes!, callId);
+      const { commit, receipt } = core.replace(parsed.changes as Replacement[], callId);
       return { status: 'replaced', commit, text: receipt };
     } catch (error) {
       if (pending) core.sync(state.records);
@@ -580,7 +580,7 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     let pendingCommit: {
       state: Session; previousRecords: Message[]; records: Message[]; nextIds: string[];
       profile: string; lastUserHash: string; handoff: boolean; promoteAfter: boolean;
-      model?: string; projected: boolean;
+      model?: string; projected: boolean; synced: boolean; newTurn: boolean;
     } | undefined;
     if (method !== 'GET' && method !== 'HEAD') {
       const bytes = await readBody(req, maxBodyBytes);
@@ -610,16 +610,20 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
               }
               const previousRecords = state.records;
               const newTurn = !!lastUserHash && lastUserHash !== state.telemetry.lastUserHash;
+              const knownIds = new Set([...state.lastRecordIds.map((id) => id.split('#', 1)[0]),
+                ...previousRecords.map((message) => message.id)]);
+              // Cold and frozen sessions can wait for acceptance because they have no notice to send.
+              const deferSync = !readOnly && (state.frozen || state.core.status().requests === 0);
               const projection = projectAnthropicRequest(parsed, state.core, {
-                readOnly, frozen: state.frozen, newTurn, translation, previous: previousRecords,
+                readOnly, deferSync, frozen: state.frozen, newTurn, translation, knownIds,
               });
               if (projection.projected) body = JSON.stringify(projection.body);
-              if (!readOnly && projection.synced) {
+              if (!readOnly && (projection.synced || (deferSync && projection.fallbackReason !== 'Duplicate message IDs'))) {
                 const unchangedRetry = prevIds.length > 0 && continues && nextIds.length === prevIds.length;
                 pendingCommit = {
                   state, previousRecords, records, nextIds, profile, lastUserHash, handoff,
                   promoteAfter: handoff || (state.expectNativeCompaction && !unchangedRetry),
-                  model: parsed.model, projected: projection.projected,
+                  model: parsed.model, projected: projection.projected, synced: projection.synced, newTurn,
                 };
               }
             }
@@ -636,16 +640,16 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
     }
 
     function rollback() {
-      if (attempted) attempted.lastProjected = false;
-      if (!pendingCommit) return;
+      if (attempted) {
+        attempted.lastProjected = false;
+        attempted.usageFresh = false;
+      }
+      if (!pendingCommit?.synced) return;
       const { state, previousRecords } = pendingCommit;
-      // A fresh candidate has an empty baseline. A restored session may have only saved IDs.
-      if (previousRecords.length || !state.lastRecordIds.length) {
-        try {
-          state.core.sync(previousRecords);
-        } catch {
-          // Preserve the original upstream failure.
-        }
+      try {
+        state.core.sync(previousRecords);
+      } catch {
+        // Preserve the original upstream failure.
       }
     }
 
@@ -665,10 +669,24 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
       return;
     }
 
-    // Commit before consuming any response bytes. A streaming tool can call back immediately.
-    const state = pendingCommit?.state;
-    if (pendingCommit && state) {
-      const { model, records, nextIds, profile, lastUserHash, projected, handoff, promoteAfter } = pendingCommit;
+    function commitAccepted(commit: NonNullable<typeof pendingCommit>) {
+      const { state, model, records, nextIds, profile, lastUserHash, projected, handoff, promoteAfter } = commit;
+      state.usageFresh = false;
+      if (!commit.synced) {
+        try {
+          state.core.sync(records);
+        } catch {
+          state.lastProjected = false;
+          return;
+        }
+        if (!state.frozen) {
+          try {
+            state.core.buildTransientNotice(commit.newTurn);
+          } catch {
+            // A local notice error cannot suppress an accepted response.
+          }
+        }
+      }
       if (model && model !== state.model) {
         try {
           state.core.updateModel({ model, usableWindow });
@@ -682,7 +700,6 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
       state.profile = profile;
       state.telemetry.lastUserHash = lastUserHash;
       state.lastProjected = projected && !state.conflicted;
-      if (projected) state.contextLimitError = false;
       if (handoff || !sessions.has(state.sessionKey)) activate(state);
       else touch(state);
       if (promoteAfter || !loadPrimary(state.sessionId)) promote(state);
@@ -691,8 +708,14 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
       } catch {
         // The accepted transcript remains usable in memory.
       }
-    } else if (attempted) {
+      return state;
+    }
+
+    // Commit before consuming any response bytes. A streaming tool can call back immediately.
+    const state = pendingCommit && commitAccepted(pendingCommit);
+    if (!state && attempted) {
       attempted.lastProjected = false;
+      attempted.usageFresh = false;
     }
     const streaming = upstream.headers.get('content-type')?.toLowerCase().includes('text/event-stream') ?? false;
     const outgoing = responseHeaders(upstream.headers, streaming);
@@ -707,6 +730,8 @@ export function createAnthropicProxy(options: AnthropicProxyOptions = {}): Anthr
         state.core.recordUsage(usage);
         state.telemetry.requests++;
         state.telemetry.lastUsage = usage;
+        state.usageFresh = true;
+        if (state.lastProjected) state.contextLimitError = false;
         persist(state);
       } catch {
         // Local accounting cannot invalidate a completed upstream response.

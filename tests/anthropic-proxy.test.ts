@@ -168,7 +168,9 @@ test('chaining routes streaming find and JSON replace by call ID across two stre
   assert.ok(hit);
   assert.equal(hit, core.view()[0].id);
   assert.throws(() => f.proxy.handleToolCall({ action: 'find', queries: ['old'], sessionId }), /sessionKey/);
-  const invalid = await mcpCall(dispatch, 'lookup', { action: 'find', queries: ['old'], changes: [] });
+  const invalid = await mcpCall(dispatch, 'lookup', {
+    action: 'find', queries: ['old'], changes: [{ start_id: hit, text: null }],
+  });
   assert.ok(invalid.isError);
   assert.match(invalid.content[0].text, /omit "changes" when action is "find"/);
 
@@ -186,9 +188,9 @@ test('chaining routes streaming find and JSON replace by call ID across two stre
   assert.deepEqual(updates, [{ model: 'model-b', usableWindow: 200000 - 16000 }]);
   assert.deepEqual(f.turns, [true, true, false]);
   const changes = [{ start_id: hit, end_id: core.view()[1].id, text: 'folded state' }];
-  const rejected = await mcpCall(dispatch, 'fold', { action: 'replace', queries: [], changes });
+  const rejected = await mcpCall(dispatch, 'fold', { action: 'replace', queries: ['old'], changes });
   assert.match(rejected.content[0].text, /omit "queries" when action is "replace"/);
-  const reply = await mcpCall(dispatch, 'fold', { action: 'replace', changes });
+  const reply = await mcpCall(dispatch, 'fold', { action: 'replace', queries: [], changes });
   assert.ok(!reply.isError, reply.content[0].text);
   assert.equal(core.receipts.fold, reply.content[0].text);
   assert.match(reply.content[0].text, /Replaced/);
@@ -434,7 +436,8 @@ test('helpers, probes, unknown counts, errors and unrelated routes stay transpar
   assert.match(key, /^h_[0-9a-f]{64}\.[0-9a-f]{16}$/);
   assert.equal(core.archive, join(f.workspace, '.penro', key));
   assert.deepEqual(f.proxy.status(), { sessions: [] });
-  assert.ok(!existsSync(join(core.archive, 'proxy-state.json')));
+  for (const file of ['history.jsonl', 'history.txt', 'active.json', 'proxy-state.json'])
+    assert.ok(!existsSync(join(core.archive, file)));
   assert.equal(core.status().requests, 0);
 });
 
@@ -510,8 +513,9 @@ for (const failure of ['HTTP 500', 'network failure']) {
     assert.equal(primary.projectionActive, false);
     assert.throws(() => f.proxy.status(candidate), /Unknown sessionKey/);
     assert.ok(!existsSync(join(f.cores.get(candidate)!.archive, 'proxy-state.json')));
+    assert.deepEqual(f.turns, [true, true, true]);
     await (await f.send(rewritten)).text();
-    assert.deepEqual(f.turns.slice(-2), [true, true]);
+    assert.deepEqual(f.turns, [true, true, true, true]);
     assert.equal((await f.control('status?sessionId=' + sessionId)).sessionKey, candidate);
     assert.equal(f.proxy.status(key).primary, false);
     assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), { primarySessionKey: candidate });
@@ -653,6 +657,96 @@ test('projection status requires a live success after restart and after an unpro
   assert.equal(f.proxy.status(key).projectionActive, true);
 });
 
+for (const failure of [400, 500, 'network'] as const) {
+  test('a rejected turn after restart leaves no archive trace on ' + failure, async (t) => {
+    const f = await fixture(t);
+    const main = request();
+    const phrase = 'rejected after restart';
+    const rejected: AnthropicRequest = { ...main, messages: [...main.messages,
+      { role: 'assistant', content: phrase }, { role: 'user', content: 'another question' }] };
+    await (await f.send(main)).text();
+    const [key, core] = [...f.cores][0];
+    const deleted = failure === 400;
+    if (deleted) core.replace([{ start_id: core.view()[0].id, text: null }]);
+    const archive = () => ['history.jsonl', 'history.txt', 'active.json', 'proxy-state.json']
+      .map((file) => readFileSync(join(core.archive, file)));
+    const baseline = archive();
+    const visible = core.view();
+    const turns = f.turns.length;
+    function assertUnchanged() {
+      const restored = f.cores.get(key)!;
+      assert.equal(restored.status().requests, 0);
+      assert.deepEqual(restored.view(), visible);
+      assert.deepEqual(restored.find([phrase]), []);
+      assert.deepEqual(archive(), baseline);
+      assert.equal(f.turns.length, turns);
+      if (deleted) assert.deepEqual(restored.find(['old question']), []);
+    }
+
+    let atUpstream: Buffer[] | undefined;
+    f.reply((res, input) => {
+      if (input.url.endsWith('/count_tokens')) return res.end('{"input_tokens":7}');
+      atUpstream = archive();
+      if (failure === 'network') return res.destroy();
+      res.writeHead(failure);
+      res.end('Rejected by upstream');
+    });
+    async function reject(body: AnthropicRequest) {
+      const response = await f.send(body);
+      assert.equal(response.status, failure === 'network' ? 502 : failure);
+      await response.text();
+      assert.deepEqual(atUpstream, baseline);
+      assertUnchanged();
+    }
+
+    await f.restart();
+    if (deleted) {
+      // Restore the session through Messages while leaving the accepted baseline on disk.
+      await reject(main);
+      await (await f.send(main, path + '/count_tokens')).text();
+      const count = f.received.at(-1)!.raw;
+      assert.match(count, /Earlier context removed/);
+      assert.doesNotMatch(count, /old question/);
+      assertUnchanged();
+    }
+    await reject(rejected);
+    const sent = f.received.at(-1)!.raw;
+    assert.ok(sent.includes(phrase));
+    if (deleted) assert.doesNotMatch(sent, /old question/);
+
+    await f.restart();
+    await reject(main);
+  });
+}
+
+test('a deferred sync failure relays the accepted response without advancing the session', async (t) => {
+  const f = await fixture(t);
+  const main = request();
+  await (await f.send(main)).text();
+  await f.restart();
+  f.reply((res) => { res.writeHead(500); res.end(); });
+  await (await f.send(main)).text();
+  const [key, core] = [...f.cores][0];
+  const baseline = core.view();
+  const sync = t.mock.method(core, 'sync', () => { throw Error('Injected deferred sync failure'); });
+  const failed: AnthropicRequest = { ...main, messages: [...main.messages, { role: 'assistant', content: 'unsynced' }] };
+  const reply = JSON.stringify({ usage });
+  f.reply((res) => res.end(reply));
+  const response = await f.send(failed);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), reply);
+  assert.equal(sync.mock.callCount(), 1);
+  sync.mock.restore();
+  assert.deepEqual(core.view(), baseline);
+  assert.equal(core.status().requests, 0);
+  assert.equal(f.proxy.status(key).usageFresh, false);
+  assert.equal(f.proxy.status(key).projectionActive, false);
+
+  await (await f.send(main)).text();
+  assert.equal(f.proxy.status(key).conflicted, false);
+  assert.equal(f.proxy.status(key).projectionActive, true);
+});
+
 test('projection, usage and stream parser exceptions stay local', async (t) => {
   const f = await fixture(t);
   await (await f.send(request())).text();
@@ -749,7 +843,7 @@ test('freeze, preset and telemetry persist; explicit bindings and host controls 
   await (await f.send(body)).text();
   const [key, first] = [...f.cores][0];
   const file = join(first.archive, 'proxy-state.json');
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
   await f.control('preset', { sessionId, preset: 'experimental' });
   assert.equal((await f.control('freeze', { sessionKey: key })).frozen, true);
   await f.restart();
@@ -849,12 +943,13 @@ test('failed replacements restore the live transcript; parallel calls cannot con
 
 test('MCP uses the shared tool schema and metadata priorities and surfaces control errors', async () => {
   const requests: unknown[] = [];
+  let denied = true;
   const dispatch = createMcpDispatcher({
     proxyUrl: 'http://' + host + '/', controlToken: 'demo',
     async fetchImpl(input, init) {
       requests.push({ url: String(input), body: JSON.parse(String(init?.body)),
         authorization: new Headers(init?.headers).get('authorization') });
-      return Response.json({ error: 'denied' }, { status: 401 });
+      return denied ? Response.json({ error: 'denied' }, { status: 401 }) : Response.json({ text: 'accepted' });
     },
   });
   assert.deepEqual(await dispatch('initialize'), {
@@ -880,7 +975,9 @@ test('MCP uses the shared tool schema and metadata priorities and surfaces contr
     { ...expected, body: { ...args, callId: 'b', sessionId: 't' } },
     { ...expected, body: { ...args, callId: 'c' } },
   ]);
-  for (const invalid of [{ ...args, changes: [] }, { ...args, sessionKey: 'other' }, { action: 'invalid' }]) {
+  const replacement = { action: 'replace', changes: [{ start_id: 'r000001', text: null }] };
+  for (const invalid of [{ ...args, changes: replacement.changes }, { ...replacement, queries: ['old'] },
+    { ...args, sessionKey: 'other' }, { action: 'invalid' }]) {
     const reply = await mcpCall(dispatch, 'invalid', invalid);
     assert.equal(reply.isError, true);
     assert.match(reply.content[0].text, /Invalid penro_context/);
@@ -888,19 +985,34 @@ test('MCP uses the shared tool schema and metadata priorities and surfaces contr
   const unknown = await dispatch('tools/call', { name: 'other' }) as Reply;
   assert.equal(unknown.isError, true);
   assert.equal(requests.length, 3);
+  denied = false;
+  for (const empty of [[], null]) {
+    for (const [input, active] of [[{ ...args, changes: empty }, args], [{ ...replacement, queries: empty }, replacement]]) {
+      assert.deepEqual(await mcpCall(dispatch, 'valid', input), { content: [{ text: 'accepted', type: 'text' }] });
+      assert.deepEqual(requests.at(-1), { ...expected, body: { ...active, callId: 'valid' } });
+    }
+  }
 });
 
 test('proxy validates the shared envelope and every supplied selector before routing', async (t) => {
   const f = await fixture(t);
   await (await f.send(request())).text();
-  const [sessionKey] = f.cores.keys();
+  const [sessionKey, core] = [...f.cores][0];
   const args = { action: 'find', queries: ['old'], sessionKey, sessionId, callId: 'test' };
   assert.equal((await f.control('tool', args)).status, 'context_lookup');
-  for (const extra of [{ changes: [] }, { unknown: true }, { action: 'replace' }])
+  const changes = [{ start_id: core.view()[0].id, text: null }];
+  for (const extra of [{ changes }, { unknown: true }, { action: 'replace' }])
     assert.match((await f.control('tool', { ...args, ...extra }, 400)).error, /Invalid penro_context/);
+  assert.match((await f.control('tool', { action: 'replace', changes, queries: ['old'], sessionKey }, 400)).error,
+    /omit "queries" when action is "replace"/);
   for (const key of ['callId', 'sessionKey', 'sessionId']) {
     for (const invalid of [' ', null, 42])
       assert.equal((await f.control('tool', { ...args, [key]: invalid }, 400)).error, 'Expected ' + key);
+  }
+  for (const empty of [[], null]) {
+    assert.equal((await f.control('tool', { ...args, changes: empty })).status, 'context_lookup');
+    const changes = [{ start_id: core.view()[0].id, text: null }];
+    assert.equal((await f.control('tool', { action: 'replace', changes, queries: empty, sessionKey })).status, 'replaced');
   }
 });
 
@@ -984,7 +1096,7 @@ test('relative MCP launch reads the runtime file and ignores blank lines and not
   const file = join(f.workspace, 'runtime.json');
   const runtime = { url: f.url, token: f.proxy.controlToken, pid: process.pid };
   writeRuntimeFile(file, runtime);
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(readRuntimeFile(file), runtime);
   const env: NodeJS.ProcessEnv = { ...process.env, PENRO_RUNTIME_FILE: file };
   delete env.PENRO_PROXY_URL;
@@ -1007,7 +1119,13 @@ test('relative MCP launch reads the runtime file and ignores blank lines and not
 test('a symlink to the MCP entrypoint serves stdio', async (t) => {
   const { workspace } = session(t);
   const link = join(workspace, 'server.ts');
-  symlinkSync(join(root, 'integrations', 'mcp.ts'), link);
+  try {
+    symlinkSync(join(root, 'integrations', 'mcp.ts'), link);
+  } catch (error) {
+    if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM')
+      return t.skip('Windows denied symlink creation');
+    throw error;
+  }
   const env = { ...process.env, PENRO_PROXY_URL: 'http://' + host, PENRO_CONTROL_TOKEN: 'demo' };
   const replies = await runStdio([link], env, '{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
   assert.deepEqual(replies, [{ jsonrpc: '2.0', id: 1, result: {} }]);
@@ -1473,7 +1591,7 @@ test('primary role persists across proxy restart even when secondary stream arri
   assert.equal((await f.control('status?sessionKey=' + mainKey)).primary, true);
   assert.equal((await f.control('status?sessionKey=' + subKey)).primary, false);
   const marker = join(f.workspace, '.penro', '.primary', sessionId + '.json');
-  assert.equal(statSync(marker).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(marker).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), { primarySessionKey: mainKey });
   await f.restart();
   const sub2 = request('unseen stream');

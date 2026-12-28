@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { tool, validatePenroContextArgs } from '../src/tool.ts';
+import { tool, parsePenroContextArgs } from '../src/tool.ts';
 
 export interface McpServerOptions {
   proxyUrl: string;
@@ -38,15 +38,17 @@ export function createMcpDispatcher(options: McpServerOptions) {
         return { tools: [{ name: 'penro_context', description: tool.description, inputSchema: tool.schema }] };
       case 'tools/call': {
         if (params?.name !== 'penro_context') return failure('Expected penro_context');
-        const args = params.arguments;
+        let parsed: ReturnType<typeof parsePenroContextArgs>;
         try {
-          validatePenroContextArgs(args);
+          parsed = parsePenroContextArgs(params.arguments);
         } catch (error) {
           return failure(error instanceof Error ? error.message : 'Invalid penro_context arguments');
         }
         const meta = object(params._meta) ? params._meta : undefined;
         const callId = meta?.['claudecode/toolUseId'] ?? meta?.toolUseId ?? meta?.callId;
         const sessionId = meta?.sessionId ?? meta?.threadId;
+        const payload = parsed.action === 'find' ? { action: 'find', queries: parsed.queries, callId, sessionId }
+          : { action: 'replace', changes: parsed.changes, callId, sessionId };
         const controller = new AbortController();
         let timer: NodeJS.Timeout;
         const deadline = new Promise<never>((_, reject) => {
@@ -59,7 +61,7 @@ export function createMcpDispatcher(options: McpServerOptions) {
           const response = await Promise.race([deadline, fetchImpl(endpoint, {
             method: 'POST', redirect: 'error', signal: controller.signal,
             headers: { authorization: 'Bearer ' + controlToken, 'content-type': 'application/json' },
-            body: JSON.stringify({ ...args as Record<string, unknown>, callId, sessionId }),
+            body: JSON.stringify(payload),
           })]);
           const raw = await Promise.race([deadline, response.text()]);
           let data: unknown;
@@ -130,7 +132,9 @@ export async function serveStdioMcp(options: Partial<McpServerOptions> = {}) {
 function isEntrypoint() {
   if (!process.argv[1]) return false;
   try {
-    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+    const invoked = realpathSync(resolve(process.argv[1]));
+    const entry = realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32' ? invoked.toLowerCase() === entry.toLowerCase() : invoked === entry;
   } catch {
     return false;
   }

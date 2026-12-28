@@ -147,7 +147,7 @@ export async function handleClaudeHook(
         const ratio = options.compactBlockRatio ?? 0.85;
         if (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) break;
         if (data?.frozen !== true && data?.conflicted !== true && data?.contextLimitError !== true &&
-            data?.projectionActive !== false && isObject(usage) && typeof usage.input === 'number' &&
+            data?.projectionActive !== false && data?.usageFresh !== false && isObject(usage) && typeof usage.input === 'number' &&
             usage.input < Math.floor(window * ratio))
           return { decision: 'block', reason: 'Penro Loop projected context is still below the compaction threshold.' };
         break;
@@ -196,7 +196,9 @@ export async function runClaudeHookCli(
 function isEntrypoint() {
   if (!process.argv[1]) return false;
   try {
-    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+    const invoked = realpathSync(resolve(process.argv[1]));
+    const entry = realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32' ? invoked.toLowerCase() === entry.toLowerCase() : invoked === entry;
   } catch {
     return false;
   }

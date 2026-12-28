@@ -314,11 +314,10 @@ function mergeRoles(messages: AnthropicMessage[]) {
 
 type Translation = ReturnType<typeof toPenroMessages>;
 
-// Preserve new count-only messages, but do not resurrect deleted facts from the last sync.
-function readOnlyNodes(core: PenroLoop, view: Node[], records: Message[], previous?: Message[]) {
+// Merge new host records with the accepted view and preserve prior deletions.
+function readOnlyNodes(core: PenroLoop, view: Node[], records: Message[], knownIds?: ReadonlySet<string>) {
   const live = new Set<string>();
   const covered = new Map<string, Node>();
-  const known = new Set(previous?.map((m) => m.id));
   const corrections = new Map<string, Node[]>();
   let anchor: string | undefined;
   for (const node of view) {
@@ -342,7 +341,7 @@ function readOnlyNodes(core: PenroLoop, view: Node[], records: Message[], previo
     if (summary) {
       if (!emitted.has(summary.id)) nodes.push(summary, ...(corrections.get(summary.id) ?? []));
       emitted.add(summary.id);
-    } else if (live.has(record.id) || !known.has(record.id)) {
+    } else if (live.has(record.id) || !knownIds?.has(record.id)) {
       nodes.push({ id: record.id, sources: [], complete: true, messages: [record] });
       nodes.push(...(corrections.get(record.id) ?? []));
     }
@@ -395,17 +394,22 @@ function renderAnthropicNodes(
 
 export function projectAnthropicRequest(
   body: AnthropicRequest, core: PenroLoop,
-  opts: { readOnly?: boolean; frozen?: boolean; newTurn?: boolean; translation?: Translation; previous?: Message[] } = {},
+  opts: {
+    readOnly?: boolean; deferSync?: boolean; frozen?: boolean; newTurn?: boolean;
+    translation?: Translation; previous?: Message[]; knownIds?: ReadonlySet<string>;
+  } = {},
 ): ProjectionResult {
   const fallback = (synced: boolean, fallbackReason?: string): ProjectionResult => ({
     body, projected: false, synced, noticeKind: '', ...(fallbackReason ? { fallbackReason } : {}),
   });
-  const view = opts.readOnly ? core.view() : undefined;
-  if (view && !view.length) return fallback(false);
+  const view = opts.readOnly || opts.deferSync ? core.view() : undefined;
+  if (opts.readOnly && !view?.length) return fallback(false);
   const receipts = core.receipts;
   const { records, originals, consumed } = opts.translation ?? toPenroMessages(body.messages, receipts);
   if (new Set(records.map((m) => m.id)).size !== records.length) return fallback(false, 'Duplicate message IDs');
-  const nodes = view ? readOnlyNodes(core, view, records, opts.previous) : core.sync(records);
+  const nodes = view
+    ? readOnlyNodes(core, view, records, opts.knownIds ?? new Set(opts.previous?.map((m) => m.id)))
+    : core.sync(records);
   const synced = !view;
   const rendered = renderAnthropicNodes(
     nodes, originals,
@@ -422,7 +426,7 @@ export function projectAnthropicRequest(
     merged.unshift({ role: 'user', content: [{ type: 'text', text: receiptMessage('Earlier context removed.') }] });
   }
   let noticeKind: ProjectionResult['noticeKind'] = '';
-  if (!opts.readOnly && !opts.frozen) {
+  if (synced && !opts.frozen) {
     const notice = core.buildTransientNotice(Boolean(opts.newTurn));
     if (notice) {
       const block: Notice = { type: 'text', text: notice, [transient]: true };

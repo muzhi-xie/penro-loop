@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import {
   existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -156,15 +156,24 @@ function sameEndpoint(a: string | undefined, b: string | undefined): boolean {
   }
 }
 
+function canonicalUpstream(value: string): string {
+  const url = URL.parse(value);
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:'))
+    throw Error('Expected an HTTP or HTTPS URL');
+  return [url.origin, url.pathname.replace(/\/+$/, ''), url.search, url.username, url.password, url.hash].join('\0');
+}
+
+function hashUpstream(value: string): string {
+  return createHash('sha256').update(canonicalUpstream(value)).digest('hex');
+}
+
 function sameConfiguredUrl(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
-  const left = URL.parse(a);
-  const right = URL.parse(b);
-  if (!left || !right || !['http:', 'https:'].includes(left.protocol) ||
-      !['http:', 'https:'].includes(right.protocol)) return false;
-  return left.origin === right.origin && left.pathname.replace(/\/+$/, '') === right.pathname.replace(/\/+$/, '') &&
-    left.search === right.search && left.username === right.username && left.password === right.password &&
-    left.hash === right.hash;
+  try {
+    return canonicalUpstream(a) === canonicalUpstream(b);
+  } catch {
+    return false;
+  }
 }
 
 function settingsMatchProxy(configuredUrl: string | undefined, runtime: RuntimeFile | undefined) {
@@ -432,7 +441,8 @@ function runtimeAt(path: string) {
   try {
     const runtime = readRuntimeFile(path);
     if (typeof runtime.url === 'string' && typeof runtime.token === 'string' && runtime.token &&
-        Number.isSafeInteger(runtime.pid)) return runtime;
+        Number.isSafeInteger(runtime.pid) &&
+        (runtime.upstreamHash === undefined || typeof runtime.upstreamHash === 'string')) return runtime;
   } catch {
     // A missing or stale runtime can be replaced by start.
   }
@@ -457,7 +467,7 @@ function isVanished(error: unknown) {
 
 function statOrMissing(path: string) {
   try {
-    return statSync(path, { throwIfNoEntry: false });
+    return statSync(path, { bigint: true, throwIfNoEntry: false });
   } catch (error) {
     if (!isVanished(error)) throw error;
   }
@@ -465,7 +475,7 @@ function statOrMissing(path: string) {
 
 function unlinkQuiet(path: string) {
   try {
-    rmSync(path, { force: true });
+    rmSync(path, { force: true, maxRetries: 5, retryDelay: 10 });
   } catch (error) {
     if (!isVanished(error)) throw error;
   }
@@ -475,7 +485,8 @@ function lockContents(path: string) {
   try {
     return readFileSync(path, 'utf8');
   } catch (error) {
-    if (!isVanished(error)) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!isVanished(error) && !(process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY'))) throw error;
   }
 }
 
@@ -493,7 +504,7 @@ function staleLock(path: string, raw: string) {
   const holder = lockHolder(raw);
   if (!holder) {
     const stat = statOrMissing(path);
-    return stat && Date.now() - stat.mtimeMs > 1000;
+    return stat && Date.now() - Number(stat.mtimeMs) > 1000;
   }
   if (Date.now() - holder.at > 30_000) return true;
   try {
@@ -531,12 +542,12 @@ async function withLock<T>(lockPath: string, fn: () => T | Promise<T>, timeoutMs
   const lockId = randomBytes(16).toString('hex');
   const temp = lockPath + '.tmp.' + lockId;
   const deadline = Date.now() + timeoutMs;
-  let myIno: number;
+  let myIno: bigint;
   for (;;) {
     try {
       writeFileSync(temp, JSON.stringify({ pid: process.pid, id: lockId, at: Date.now() }) + '\n',
         { flag: 'wx', mode: 0o600 });
-      myIno = statSync(temp).ino;
+      myIno = statSync(temp, { bigint: true }).ino;
       try {
         linkSync(temp, lockPath);
         break;
@@ -593,7 +604,7 @@ async function launchProxy(
     const { url } = await proxy.start();
     try {
       if (originOf(url) === originOf(upstreamUrl)) throw Error('The upstream URL cannot point to this proxy');
-      writeRuntimeFile(runtimeFile, { url, pid, token: proxy.controlToken });
+      writeRuntimeFile(runtimeFile, { url, pid, token: proxy.controlToken, upstreamHash: hashUpstream(upstreamUrl) });
       const published = runtimeAt(runtimeFile);
       if (published?.pid !== pid || published.token !== proxy.controlToken)
         throw new ProxyAlreadyRunningError('Proxy is already running for this runtime file');
@@ -629,7 +640,7 @@ async function spawnDetached(
   }
   const child = spawn(process.execPath, [
     entry, 'proxy', 'serve', ...args, '--runtime-file', runtimeFile, '--state-dir', stateDir, '--settings', settingsPath,
-  ], { detached: true, stdio: 'ignore', env });
+  ], { detached: true, stdio: 'ignore', env, windowsHide: true });
   await once(child, 'spawn');
   child.unref();
   const deadline = Date.now() + 5000;
@@ -646,10 +657,34 @@ async function spawnDetached(
   throw Error('Proxy failed to start. Run penro-claude proxy serve to inspect the error.');
 }
 
+function quoteWindowsArg(arg: string): string {
+  // Double backslashes before a literal quote or the closing quote.
+  return '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"';
+}
+
+function spawnClaude(args: string[], env: NodeJS.ProcessEnv) {
+  const options = { stdio: 'inherit' as const, env };
+  if (process.platform === 'win32') {
+    const extensions = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';');
+    for (const directory of (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)) {
+      for (const extension of extensions) {
+        const type = extension.toLowerCase();
+        if (!['.com', '.exe', '.bat', '.cmd'].includes(type)) continue;
+        const found = resolve(directory.replace(/^"(.*)"$/, '$1'), 'claude' + extension);
+        if (!statSync(found, { throwIfNoEntry: false })?.isFile()) continue;
+        if (type === '.exe' || type === '.com') return spawn(found, args, options);
+        const command = '"' + [found, ...args].map(quoteWindowsArg).join(' ') + '"';
+        return spawn(env.COMSPEC || process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', command],
+          { ...options, windowsVerbatimArguments: true });
+      }
+    }
+  }
+  return spawn('claude', args, options);
+}
+
 async function runClaude(pluginDir: string, url: string, forwarded: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const settings = JSON.stringify({ env: { ANTHROPIC_BASE_URL: url } });
-  const child = spawn('claude', ['--plugin-dir', pluginDir, '--settings', settings, ...forwarded],
-    { stdio: 'inherit', env });
+  const child = spawnClaude(['--plugin-dir', pluginDir, '--settings', settings, ...forwarded], env);
   // Keep the wrapper alive through child exit so temporary runtime cleanup still runs.
   const interrupt = () => child.kill('SIGINT');
   const terminate = () => child.kill('SIGTERM');
@@ -724,10 +759,10 @@ export async function runClaudeCli(argv = process.argv.slice(2), deps: CliDepend
       return print(await uninstallClaudePlugin({ ...paths, fetchImpl, shutdownTimeoutMs: deps.shutdownTimeoutMs }));
     if (command !== 'proxy' && command !== 'run') throw Error('Unknown command. See penro-claude help.');
 
-    function upstream() {
+    function upstream(current = runtime) {
       // After stop, Claude settings may still point to the last installed proxy.
       const installed = state?.installedBaseUrl;
-      const currentProxyUrl = runtime?.url ?? installed;
+      const currentProxyUrl = current?.url ?? installed;
       const usePrevious = sameEndpoint(settingsUrl(settingsPath), installed);
       return resolveUpstreamUrl({
         upstreamUrl: flags.upstream, currentProxyUrl, env,
@@ -745,8 +780,14 @@ export async function runClaudeCli(argv = process.argv.slice(2), deps: CliDepend
         if (stale) installClaudePlugin(paths);
       });
       const running = runtime && await healthy(runtime, fetchImpl) ? runtime : runtimeAt(runtimeFile);
-      if (running && (running === runtime || await healthy(running, fetchImpl)))
-        return await runClaude(pluginDir, running.url, forwarded, { ...env, PENRO_RUNTIME_FILE: runtimeFile });
+      const explicitUpstream = flags.upstream !== undefined || env.PENRO_UPSTREAM_URL !== undefined ||
+        (env.ANTHROPIC_BASE_URL !== undefined && !sameEndpoint(env.ANTHROPIC_BASE_URL, running?.url));
+      let requested: string | undefined;
+      if (running && (running === runtime || await healthy(running, fetchImpl))) {
+        if (explicitUpstream) requested = upstream(running);
+        if (requested === undefined || running.upstreamHash === hashUpstream(requested))
+          return await runClaude(pluginDir, running.url, forwarded, { ...env, PENRO_RUNTIME_FILE: runtimeFile });
+      }
 
       const runDir = join(stateDir, 'runs', 'run-' + process.pid + '-' + randomBytes(6).toString('hex'));
       const tempRuntimeFile = join(runDir, 'runtime.json');
@@ -755,7 +796,7 @@ export async function runClaudeCli(argv = process.argv.slice(2), deps: CliDepend
       try {
         for (const [name, contents] of Object.entries(pluginFiles(tempRuntimeFile)))
           atomicWrite(join(tempPluginDir, name), contents);
-        const temporary = await launchProxy(flags, stateDir, tempRuntimeFile, upstream(), fetchImpl);
+        const temporary = await launchProxy(flags, stateDir, tempRuntimeFile, requested ?? upstream(), fetchImpl);
         try {
           return await runClaude(tempPluginDir, temporary.url, forwarded, { ...env, PENRO_RUNTIME_FILE: tempRuntimeFile });
         } finally {
@@ -819,7 +860,9 @@ export async function runClaudeCli(argv = process.argv.slice(2), deps: CliDepend
 function isEntrypoint() {
   if (!process.argv[1]) return false;
   try {
-    return realpathSync(resolve(process.argv[1])) === realpathSync(entry);
+    const invoked = realpathSync(resolve(process.argv[1]));
+    const target = realpathSync(entry);
+    return process.platform === 'win32' ? invoked.toLowerCase() === target.toLowerCase() : invoked === target;
   } catch {
     return false;
   }
