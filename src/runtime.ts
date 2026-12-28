@@ -16,6 +16,7 @@ import {
 } from './messages.ts';
 import { Storage } from './storage.ts';
 import { ownedReceipts, readPoint, retainedState, type HistoryPoint } from './history.ts';
+import { markOwnedNodes } from './measure.ts';
 
 // Keep the public call-ID snapshot unchanged. The Pi adapter also knows the
 // stable assistant message ID and can disambiguate repeated replacements.
@@ -23,6 +24,33 @@ const receiptOrigins = new WeakMap<Record<string, string>, Readonly<Record<strin
 export function receiptAt(receipts: Readonly<Record<string, string>>, messageId: string) {
   const origins = receiptOrigins.get(receipts);
   return origins && Object.hasOwn(origins, messageId) ? origins[messageId] : undefined;
+}
+
+// Internal read-only view for the policy engine. Avoids cloning the full history on every turn
+// while keeping public Runtime.view() completely detached.
+const policyReaders = new WeakMap<Runtime, () => readonly Node[]>();
+export function borrowPolicyView(runtime: Runtime): readonly Node[] {
+  return policyReaders.get(runtime)!();
+}
+
+// Fast sufficient check that two single-message groups serialize to identical JSON.
+// Any nested object/array, different key order, or toJSON method falls back to JSON.stringify.
+function equalFlatMessage(a: Message, b: Message): boolean {
+  if ('toJSON' in a || 'toJSON' in b) return false;
+  const keys = Object.keys(a) as (keyof Message)[];
+  const other = Object.keys(b);
+  if (keys.length !== other.length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k !== other[i]) return false;
+    const av = a[k];
+    const bv = b[k];
+    if (av !== bv) return false;
+    if ((av !== null && typeof av === 'object') || typeof av === 'symbol' || typeof av === 'function' || typeof av === 'bigint') {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface Change {
@@ -46,6 +74,7 @@ export class Runtime {
     // Resolve old call-keyed receipts before a retry can overwrite the key.
     if (this.state.receipts) this.state.receiptByMessage = ownedReceipts(this.state);
     this.workspace = workspace;
+    policyReaders.set(this, () => markOwnedNodes(currentIds(this.state).map((id) => this.state.nodes[id])));
   }
 
   /** Host supplies its current messages, with stable message identities. */
@@ -63,43 +92,48 @@ export class Runtime {
   }
 
   private reconcile(messages: Message[]): { nextState: State; added: Node[] } {
-    const excluded = new Set(this.state.origin?.excludedParts ?? []);
-    const pendingExcluded = new Set<string>();
-    messages = messages.flatMap(messageSlices).filter((message) => {
-      const call = message.calls?.[0];
-      if (call) {
-        if (excluded.has(messageIdentity(message))) {
-          pendingExcluded.add(call);
-          return false;
+    let slices = messages.flatMap(messageSlices);
+    const excludedParts = this.state.origin?.excludedParts;
+    if (excludedParts?.length) {
+      const excluded = new Set(excludedParts);
+      const pendingExcluded = new Set<string>();
+      slices = slices.filter((message) => {
+        const call = message.calls?.[0];
+        if (call) {
+          if (excluded.has(messageIdentity(message))) {
+            pendingExcluded.add(call);
+            return false;
+          }
+          pendingExcluded.delete(call);
         }
-        pendingExcluded.delete(call);
-      }
-      return !(message.resultFor && pendingExcluded.delete(message.resultFor));
-    });
-    const known = new Map(
-      Object.values(this.state.nodes)
-        .filter((node) => node.messages)
-        .map((node) => [JSON.stringify(node.messages), node.id]),
-    );
-    const hidden = new Set(
-      currentIds(this.state)
-        .map((id) => this.state.nodes[id])
-        .filter((node) => node.text !== undefined)
-        .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
-    );
-    this.state.edits
-      .filter((edit) => edit.replacement === null)
-      .forEach((edit) => {
-        edit.sources.forEach((id) =>
-          sourceMessages(this.state, id).forEach((message) => hidden.add(messageIdentity(message))),
-        );
+        return !(message.resultFor && pendingExcluded.delete(message.resultFor));
       });
-    const hiddenGroups = new Map(
-      Object.values(this.state.nodes)
-        .filter((node) => node.messages?.every((message) => hidden.has(messageIdentity(message))))
-        .map((node) => [JSON.stringify(node.messages!.map(messageIdentity)), node.id]),
-    );
-    const nextNodes: Record<string, Node> = { ...this.state.nodes };
+    }
+    const hidden = new Set<string>();
+    const hide = (id: string) => {
+      for (const message of sourceMessages(this.state, id)) hidden.add(messageIdentity(message));
+    };
+    for (const id of currentIds(this.state)) {
+      if (this.state.nodes[id]?.text !== undefined) hide(id);
+    }
+    for (const edit of this.state.edits) {
+      if (edit.replacement === null) edit.sources.forEach(hide);
+    }
+    // Index existing message nodes by their first message identity so unchanged turns avoid
+    // JSON.stringify over every historical payload in this.state.nodes.
+    const known = new Map<string, Node>();
+    const older = new Map<Node, Node>();
+    const hiddenGroups = new Map<string, string>();
+    for (const node of Object.values(this.state.nodes)) {
+      if (!node.messages?.length) continue;
+      const first = messageIdentity(node.messages[0]);
+      const prior = known.get(first);
+      if (prior) older.set(node, prior);
+      known.set(first, node);
+      if (hidden.size && node.messages.every((message) => hidden.has(messageIdentity(message)))) {
+        hiddenGroups.set(JSON.stringify(node.messages.map(messageIdentity)), node.id);
+      }
+    }
     let nextId = this.state.nextId;
     // A tool ID can be reused. Only the original self-consuming message was deleted.
     const consumed = new Set(Object.keys(this.state.receiptByMessage ?? {}));
@@ -108,46 +142,63 @@ export class Runtime {
     const pending = tail && this.storage.canExtend(tail) ? this.state.nodes[tail] : undefined;
     const base: string[] = [];
     const added: Node[] = [];
-    const covered = new Set(
-      messages
-        .filter((m) => m.replacement)
-        .flatMap((m) => sourceMessages(this.state, m.replacement!).map(messageIdentity)),
-    );
-    for (const group of groupMessages(
-      messages.flatMap(messageSlices).filter((m) => m.replacement || !covered.has(messageIdentity(m))),
-      consumed,
-    )) {
+    const covered = new Set<string>();
+    for (const m of slices) {
+      if (m.replacement) {
+        for (const source of sourceMessages(this.state, m.replacement)) covered.add(messageIdentity(source));
+      }
+    }
+    const filtered = covered.size
+      ? slices.filter((m) => m.replacement || !covered.has(messageIdentity(m)))
+      : slices;
+    for (const group of groupMessages(filtered, consumed)) {
       if (group[0].replacement) {
         base.push(group[0].replacement);
         continue;
       }
-      const key = JSON.stringify(group);
-      let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
+      let id: string | undefined;
+      let encoded: string | undefined;
+      for (let row = known.get(messageIdentity(group[0])); row; row = older.get(row)) {
+        const prior = row.messages!;
+        if (group.length !== prior.length) continue;
+        if (
+          (group.length === 1 && equalFlatMessage(group[0], prior[0])) ||
+          (encoded ??= JSON.stringify(group)) === JSON.stringify(prior)
+        ) {
+          id = row.id;
+          break;
+        }
+      }
+      id ??= hiddenGroups.size ? hiddenGroups.get(JSON.stringify(group.map(messageIdentity))) : undefined;
       if (!id) {
-        if (pending?.messages && !pending.complete && pending.messages.length < group.length &&
-            pending.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i]))) {
+        if (
+          pending?.messages &&
+          !pending.complete &&
+          pending.messages.length < group.length &&
+          pending.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i]))
+        ) {
           id = pending.id;
-          nextNodes[id] = {
+          added.push({
             id,
             messages: structuredClone(group),
             sources: [],
             complete: isComplete(group),
-          };
-          added.push(nextNodes[id]);
+          });
         }
       }
       if (!id) {
         id = `r${String(nextId++).padStart(6, '0')}`;
-        nextNodes[id] = {
+        added.push({
           id,
           messages: structuredClone(group),
           sources: [],
           complete: isComplete(group),
-        };
-        added.push(nextNodes[id]);
+        });
       }
       base.push(id);
     }
+    const nextNodes = added.length ? { ...this.state.nodes } : this.state.nodes;
+    for (const node of added) nextNodes[node.id] = node;
     const nextState: State = { ...this.state, nextId, base, nodes: nextNodes };
     return { nextState, added };
   }

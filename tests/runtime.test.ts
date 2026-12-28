@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { Runtime, PenroLoop, renderMessages, type Message } from '../src/index.ts';
+import { Runtime, PenroLoop, renderMessages, estimateNodeTokens, type Message, type Node } from '../src/index.ts';
 import { session } from './session.ts';
 import { stagedReplacements } from '../src/staging.ts';
 
@@ -424,4 +424,85 @@ test('PenroLoop.preview matches sync parity without mutating state, archive file
   }
   assert.ok(performance.now() - t0 < 2000, 'repeated preview over 200 unseen messages must stay fast');
   assert.deepEqual(snapshotFiles(oPerf.directory), perfFilesBefore);
+});
+
+test('projection and token memoization keep mutable nodes uncached, honor custom estimators, and avoid >1024 LRU thrashing', (t) => {
+  // 1. External mutable Node objects must never return stale cached token counts.
+  const external: Node = { id: 'r000001', sources: [], complete: true, text: 'hello' };
+  const tok1 = estimateNodeTokens(external);
+  external.text = 'hello world with many more distinct tokens for measurement';
+  const tok2 = estimateNodeTokens(external);
+  assert.ok(tok2 > tok1, 'external mutable node must not use WeakMap cache');
+
+  // 2. Custom tokenEstimator must always run and bypass default WeakMap cache.
+  let estimatorCalls = 0;
+  const oCustom = {
+    ...session(t),
+    tokenEstimator: (text: string) => {
+      estimatorCalls++;
+      return Math.max(1, Math.ceil(text.length / 4));
+    },
+  };
+  const customLoop = new PenroLoop(oCustom);
+  customLoop.sync([
+    { id: 'c1', role: 'user', content: 'alpha' },
+    { id: 'c2', role: 'assistant', content: 'beta' },
+  ]);
+  customLoop.recordUsage({ input: 5000, output: 100, cached: 4000 });
+  customLoop.buildTransientNotice(true);
+  const callsAfterFirst = estimatorCalls;
+  customLoop.recordUsage({ input: 5500, output: 100, cached: 4500 });
+  customLoop.buildTransientNotice(true);
+  assert.ok(estimatorCalls > callsAfterFirst, 'custom tokenEstimator must not be bypassed by default WeakMap cache');
+
+  // 3. Key-order differences and toJSON methods in messages preserve exact JSON equality semantics in reconcile().
+  const oEq = session(t);
+  const eqLoop = new PenroLoop(oEq);
+  const baseMsg: Message = { id: 'k1', role: 'user', content: 'same', isError: false };
+  const [nBase] = eqLoop.sync([baseMsg]);
+  // Reordered keys (content before role) serialize differently in JSON.stringify; ensure reconcile handles both cleanly.
+  const reordered = { id: 'k1', content: 'same', role: 'user', isError: false } as Message;
+  const [nReordered] = eqLoop.sync([reordered]);
+  assert.notEqual(nReordered.id, nBase.id, 'different JSON serialization must not alias via equalFlatMessage');
+  // Identical key order and primitive values reuse the existing node ID without re-adding.
+  const [nSame] = eqLoop.sync([{ id: 'k1', role: 'user', content: 'same', isError: false }]);
+  assert.equal(nSame.id, nBase.id);
+
+  // 4. Deep nested fold DAG (120 levels) resolves original messages iteratively in left-to-right order.
+  const oDeep = session(t);
+  const deepLoop = new PenroLoop(oDeep);
+  const deepMsgs: Message[] = [
+    ...Array.from({ length: 121 }, (_, i) => ({
+      id: `d${i}`,
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `step ${i}`,
+    })),
+    { id: 'd-tail', role: 'user', content: 'protected tail' },
+  ];
+  let view = deepLoop.sync(deepMsgs);
+  for (let i = 0; i < 120; i++) {
+    view = deepLoop.replace([{ start_id: view[0].id, end_id: view[1].id, text: `fold ${i}` }]).messages;
+  }
+  const recovered = deepLoop.recover(view[0].id);
+  assert.equal(recovered.length, 121);
+  assert.equal(recovered[0].id, 'd0');
+  assert.equal(recovered[120].id, 'd120');
+
+  // 5. >1024 nodes (exceeding the 1024-entry text LRU) must not thrash BPE on repeated buildTransientNotice calls.
+  const oBig = { ...session(t), usableWindow: 400000 };
+  const bigLoop = new PenroLoop(oBig);
+  const bigMsgs: Message[] = Array.from({ length: 1100 }, (_, i) => ({
+    id: `b${i}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `turn ${i}: alpha beta gamma delta ${i}`,
+  }));
+  bigLoop.sync(bigMsgs);
+  bigLoop.recordUsage({ input: 60000, output: 100, cached: 50000 });
+  bigLoop.buildTransientNotice(true); // warm node token cache once
+  const tStart = performance.now();
+  for (let r = 0; r < 5; r++) {
+    bigLoop.recordUsage({ input: 60500 + r * 100, output: 100, cached: 50000 });
+    bigLoop.buildTransientNotice(true);
+  }
+  assert.ok(performance.now() - tStart < 500, 'repeated notices past 1024 nodes must hit WeakMap without BPE thrash');
 });

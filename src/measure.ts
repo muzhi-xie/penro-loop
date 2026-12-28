@@ -10,6 +10,13 @@ export type TokenEstimator = (text: string) => number;
 export const estimators = new AsyncLocalStorage<TokenEstimator | undefined>();
 let encoder: Tiktoken;
 const estimates = new Map<string, number>();
+// Only Runtime-owned immutable nodes enter this weak cache. Caller-owned Node
+// objects remain mutable, and custom token estimators always bypass the cache.
+const ownedEstimates = new WeakMap<Node, number | undefined>();
+export function markOwnedNodes<T extends readonly Node[]>(nodes: T): T {
+  for (const node of nodes) if (!ownedEstimates.has(node)) ownedEstimates.set(node, undefined);
+  return nodes;
+}
 export const estimateMethod = 'o200k_base / visible text only / estimate';
 
 export function nodeText(node: Node): string {
@@ -70,7 +77,13 @@ export function estimateTextTokens(text: string): number {
 }
 
 export function estimateNodeTokens(node: Node): number {
-  return estimateTextTokens(nodeText(node));
+  if (estimators.getStore() || !ownedEstimates.has(node)) return estimateTextTokens(nodeText(node));
+  let value = ownedEstimates.get(node);
+  if (value === undefined) {
+    value = estimateTextTokens(nodeText(node));
+    ownedEstimates.set(node, value);
+  }
+  return value;
 }
 export function estimateNodesTokens(nodes: Node[]): number {
   return nodes.reduce((n, node) => n + estimateNodeTokens(node), 0);

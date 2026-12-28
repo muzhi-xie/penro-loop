@@ -196,7 +196,21 @@ export function selectRange(current: string[], start: string, end: string): stri
 
 /** Resolve source references for readers without changing the current list. */
 export function sourceMessages(state: State, id: string): Message[] {
-  const node = state.nodes[id];
-  if (!node) throw new Error(`Unknown message node: ${id}`);
-  return node.messages ?? node.sources.flatMap((source) => sourceMessages(state, source));
+  const original = state.nodes[id];
+  if (!original) throw new Error(`Unknown message node: ${id}`);
+  if (original.messages) return original.messages;
+  // Iterative left-to-right traversal avoids call-stack limits and per-level array allocations on deep fold DAGs.
+  const result: Message[] = [];
+  const stack = [id];
+  while (stack.length) {
+    const key = stack.pop()!;
+    const node = state.nodes[key];
+    if (!node) throw new Error(`Unknown message node: ${key}`);
+    if (node.messages) {
+      for (const message of node.messages) result.push(message);
+    } else {
+      for (let i = node.sources.length - 1; i >= 0; i--) stack.push(node.sources[i]);
+    }
+  }
+  return result;
 }

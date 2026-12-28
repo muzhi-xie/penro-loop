@@ -1,7 +1,7 @@
 import { fidelityContract, policySettings, type PolicyOptions, type PresetInput } from './presets.ts';
 export { lightModel, resolvePreset, type Preset, type PresetInput, type RentCost } from './presets.ts';
 import { resolve } from 'node:path';
-import { Runtime } from './runtime.ts';
+import { borrowPolicyView, Runtime } from './runtime.ts';
 import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
@@ -96,7 +96,7 @@ export class PenroLoop {
       archiveRoot: this.runtime.storage.directory,
       ...settings,
     });
-    this.engine.setActiveNodesProvider(() => this.view());
+    this.engine.setActiveNodesProvider(() => borrowPolicyView(this.runtime));
     learning.set(this, this.engine);
     stagedReplacements.set(this, {
       prepare: (changes, callId) => this.planReplacement(changes, callId, true),
