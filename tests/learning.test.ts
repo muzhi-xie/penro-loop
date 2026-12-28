@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createPiExtension } from '../integrations/pi.ts';
+import { loadPreferences, settings } from '../integrations/pi-settings.ts';
+import { learning } from '../src/learning.ts';
 import { SessionEstimators } from '../src/policy-estimators.ts';
 import type { PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
@@ -79,4 +81,67 @@ test('Pi learning is opt-in; warm starts skip previously observed reads', async 
   choices.push('Session learning: remember', 'Relearn — start fresh');
   await command.handler('settings', ctx);
   assert.equal(existsSync(file), false);
+});
+
+function prefsFile(workspace: string, learningMode: 'relearn' | 'remember') {
+  const file = join(workspace, 'penro-loop.json');
+  writeFileSync(file, JSON.stringify({ footer: ['preset', 'input'], tight: false, learning: learningMode }));
+  return file;
+}
+
+test('Restore footer defaults keeps the session learning choice', async t => {
+  const o = session(t);
+  const file = prefsFile(o.workspace, 'remember');
+  const choices = ['Footer', 'Restore footer defaults'];
+  await settings({ ui: { select: () => choices.shift() } } as any, file,
+    { preset: 'latest', setPreset() {} }, () => {});
+  const saved = loadPreferences(file);
+  assert.equal(saved.learning, 'remember');
+  assert.equal(saved.footer.length > 2, true);
+});
+
+test('Remember keeps estimates per /tree branch archive, never across incompatible branches', t => {
+  const o = session(t);
+  prefsFile(o.workspace, 'remember');
+  const common = { sourceEntry: { id: 'e0' }, messages: [{ role: 'user', content: 'common A' }] };
+  const branchA = [common,
+    { sourceEntry: { id: 'e1' }, messages: [{ role: 'assistant', content: 'old branch reply' }] },
+    { sourceEntry: { id: 'e2' }, messages: [{ role: 'user', content: 'old branch follow-up' }] }];
+  const branchB = [common, { sourceEntry: { id: 'e3' }, messages: [{ role: 'user', content: 'new branch D' }] }];
+  let entries = branchA;
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => 'tree-learning',
+      buildSessionProjection: () => ({ entries, messages: entries.flatMap(e => e.messages) }),
+    },
+  };
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop;
+  createPiExtension({ agentDir: o.workspace, onCore: c => core = c })({
+    on: (name: string, fn: Function) => hooks[name] = fn, registerTool() {}, registerCommand() {},
+  });
+  const send = () => hooks.context({ messages: entries.flatMap(e => e.messages) }, ctx);
+
+  hooks.session_start({}, ctx);
+  send();
+  const archiveA = core.archive;
+  const engine = learning.get(core)!;
+  const { preset, estimates } = engine.snapshot();
+  engine.restore({ preset, estimates: { ...estimates, tau: 30, baseTau: 30 } });
+  core.buildTransientNotice();
+  assert.equal(core.status().policy_tau, 30);
+  assert.ok(existsSync(join(archiveA, 'penro-learning.json')));
+
+  entries = branchB;
+  hooks.session_tree({}, ctx);
+  send();
+  assert.notEqual(core.archive, archiveA);
+  assert.equal(core.status().policy_tau, 10, 'an incompatible branch must start cold');
+
+  entries = branchA;
+  hooks.session_tree({}, ctx);
+  send();
+  assert.equal(core.archive, archiveA);
+  assert.equal(core.status().policy_tau, 30, 'returning restores the original branch estimates');
 });
