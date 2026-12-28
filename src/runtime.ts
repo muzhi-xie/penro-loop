@@ -183,8 +183,9 @@ export class Runtime {
     if (defer) {
       // A durable candidate can outlive its DSH step. Reserve its IDs (including
       // immutable catalog filenames), but leave the active version untouched.
-      this.state.nextId += changes.length;
-      this.storage.publish(this.state);
+      const reserved = { ...this.state, nextId: this.state.nextId + changes.length };
+      this.storage.publish(reserved);
+      this.state = reserved;
       return candidate;
     }
     this.adopt(candidate.commit);
