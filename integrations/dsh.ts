@@ -13,6 +13,7 @@ import {
   type Replacement,
 } from '../src/spi.ts';
 import { stagedReplacements, type PendingAdoption } from '../src/staging.ts';
+import { Storage } from '../src/storage.ts';
 import { separateToolBatches } from '../src/messages.ts';
 import type { Preset } from '../src/presets.ts';
 import { classifyNoticeKind, type NoticeKind } from '../src/context-map.ts';
@@ -244,6 +245,42 @@ function readPersistedState(directory: string): PersistedDshState {
   } catch {
     return { frozen: false };
   }
+}
+
+// Earlier releases activated replacements before DSH published the result.
+// Reconcile once, before constructing the core, so even an open call followed
+// by a retry after upgrade goes through the normal two-phase path.
+function upgradePendingCommit(directory: string, session: Host, persisted: PersistedDshState): void {
+  const pending = persisted.pendingCommit;
+  if (!pending || pending.adoption || pending.writes || typeof pending.receipt !== 'string') return;
+  const self = pending.edits.at(-1);
+  if (!self || self.endSeq !== -1 || self.insertAfter) return;
+  const messages: Host[] = session.deriveMessages?.() ?? [];
+  const snapshot = session.snapshotEvents?.();
+  const events: Host[] = Array.isArray(snapshot) ? snapshot : [];
+  const ownerEvent = session.eventAt?.(self.startSeq) ?? events.find(e => e.seq === self.startSeq);
+  const order: number[] = session.surface?.nodes ?? [];
+  const owner = ownerEvent ? extractMessageFromEvent(ownerEvent)
+    : order.length === messages.length ? messages[order.indexOf(self.startSeq)] : undefined;
+  // Clearing the old sidecar was best-effort. Never undo a summary or receipt
+  // already written, even if it has since left the visible surface.
+  const replacements = pending.edits.map(edit => edit.replacement);
+  const published = (msg: Host) =>
+    (isPenroSummary(msg) && replacements.includes(msg.source.replacementId)) ||
+    (msg?.source?.kind === PLUGIN_SOURCE_KIND && msg.source.isReceipt && textBlocks(msg.content) === receiptMessage(pending.receipt));
+  const written = events.some(e => e.seq > self.startSeq && e.type === 'user/message' && (
+    published(e.data) || (isPenroDeleted(e.data) && pending.edits.some(edit => e.sourceEventSeqs?.includes(edit.startSeq)))
+  ));
+  if (written || messages.some(published)) {
+    persisted.pendingCommit = undefined;
+  } else if (owner && callsPenro(owner, pending.callId)) {
+    const commit = new Storage(directory).restageLegacyEdit(
+      String(session.id), String(owner.id), pending.callId, pending.receipt, replacements,
+    );
+    if (commit) pending.adoption = { commit }; // Eager execution already counted this edit.
+    else persisted.pendingCommit = undefined; // A different version owns the archive now.
+  } else return;
+  writePersistedState(directory, persisted);
 }
 
 function writePersistedState(directory: string, data: PersistedDshState): void {
@@ -923,6 +960,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const workspace = session?.header?.cwd ?? process.cwd();
       const directory = resolveDirForSession(sessionId);
       const persisted = readPersistedState(directory);
+      upgradePendingCommit(directory, session, persisted);
       const effectivePreset = persisted.preset ?? baseOptions.preset;
       const core = new PenroLoop({
         ...baseOptions,

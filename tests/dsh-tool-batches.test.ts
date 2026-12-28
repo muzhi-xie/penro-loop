@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { createDshPlugin } from '../integrations/dsh.ts';
-import type { PenroLoop } from '../src/spi.ts';
+import { createDshPlugin, publicMessage } from '../integrations/dsh.ts';
+import { sessionDirectory, type PenroLoop } from '../src/spi.ts';
 import { session as tmpSession } from './session.ts';
 
 type Host = Record<string, any>;
@@ -80,13 +82,120 @@ function harness(t: TestContext) {
     assert.equal(out.status, 'replaced');
     return { seq, receipt: out.text };
   }
+  const archive = sessionDirectory(directory, session.id);
+  const sidecar = join(archive, 'dsh-state.json');
+  const active = () => JSON.parse(readFileSync(join(archive, 'active.json'), 'utf8')).adopted_version;
+  // The previous adapter called the synchronous SPI first, then saved only
+  // the mapped spans and receipt. Its journal had no message-keyed receipts.
+  function legacyReplace(text: string | null = 'Legacy findings') {
+    const changes = [{ start_id: core.view()[0].id, text }];
+    const seq = call(1, 3, 'x', 'penro_context', { action: 'replace', changes });
+    core.sync(session.deriveMessages().map(msg => publicMessage(msg, core)));
+    const { changes: edits, receipt, messages, commit } = core.replace(changes, 'x');
+    assert.equal(active(), commit);
+    const pendingCommit = { callId: 'x', receipt, edits: edits.map(({ replacement }, i) => ({
+      startSeq: i ? seq : nodes[0], endSeq: i ? -1 : nodes[0], replacement,
+      summaryNode: messages.find(node => node.id === replacement),
+    })) };
+    const legacy = JSON.stringify({ frozen: false, pendingCommit });
+    writeFileSync(sidecar, legacy);
+    const journal = join(archive, 'history.jsonl');
+    const lines = readFileSync(journal, 'utf8').trimEnd().split('\n').map(line => {
+      const event = JSON.parse(line);
+      if (event.kind === 'version') delete event.value.meta.receiptByMessage;
+      return JSON.stringify(event);
+    });
+    writeFileSync(journal, lines.join('\n') + '\n');
+    return { commit, receipt, restoreSidecar: () => writeFileSync(sidecar, legacy) };
+  }
   return {
+    active, legacyReplace,
     nodes, step, call, result, replace, reload, execute, anchor, messages: session.deriveMessages, core: () => core,
     interruptWrite: (ordinal: number) => { failAt = ordinal; },
     fact: () => assistant(1, 1, text('Old facts')),
     probe: () => listeners.get('agent/pre-step')!({ agent, turn: 1, step: 3 }, async () => ({ kind: 'stop' })),
   };
 }
+
+test('DSH upgrade undoes an eagerly adopted first deletion on error and keeps the live tail', async t => {
+  const h = harness(t);
+  h.fact();
+  await h.step(1, 3);
+  const before = h.core().view()[0].id;
+  h.legacyReplace(null);
+  h.reload();
+  h.result(1, 3, 'x', 'Aborted by user', true);
+  await h.step(1, 4);
+  assert.equal(h.active(), null);
+  assert.equal(h.core().receipts.x, undefined);
+  assert.equal(h.core().view()[0].id, before);
+  assert.equal(h.core().view().at(-1)?.messages?.at(-1)?.isError, true);
+  h.reload();
+  await h.step(1, 5);
+  assert.equal(h.core().view()[0].id, before);
+  assert.equal(h.core().receipts.x, undefined);
+});
+
+test('DSH upgrade preserves the published parent and its receipt when the next call is interrupted', async t => {
+  const h = harness(t);
+  h.fact();
+  await h.step(1, 2);
+  const published = await h.replace(1, 2, 'x');
+  h.result(1, 2, 'x', published.receipt);
+  await h.step(1, 3);
+  const prior = h.active();
+  const summary = h.messages()[0].source.replacementId;
+  h.legacyReplace();
+  h.reload();
+  await h.step(2, 1, 'Retry');
+  h.reload();
+  await h.step(2, 2);
+  assert.equal(h.active(), prior);
+  assert.equal(h.core().view()[0].id, summary);
+  assert.equal(h.core().receipts.x, published.receipt);
+  assert.equal(h.messages().filter(m => m.source?.isReceipt).length, 1);
+});
+
+test('DSH upgrade can finish the original legacy success and ignores a stale sidecar after publication', async t => {
+  const h = harness(t);
+  h.fact();
+  await h.step(1, 3);
+  const old = h.legacyReplace();
+  h.reload();
+  await h.probe();
+  assert.equal(h.active(), null);
+  old.restoreSidecar(); // Crash after restoring the parent but before writing the staged plan.
+  h.reload();
+  h.result(1, 3, 'x', old.receipt);
+  await h.step(1, 4);
+  const summary = h.messages()[0].source.replacementId;
+  assert.ok(summary);
+  old.restoreSidecar(); // The old best-effort clear could fail after both writes.
+  h.reload();
+  await h.step(1, 5);
+  assert.equal(h.active(), old.commit);
+  assert.equal(h.core().receipts.x, old.receipt);
+  assert.equal(h.core().view()[0].id, summary);
+  assert.equal(h.messages().filter(m => m.source?.isReceipt).length, 1);
+});
+
+for (const isError of [false, true]) test('DSH upgrade preserves a newer native checkpoint, error: ' + isError, async t => {
+  const h = harness(t);
+  h.fact();
+  h.fact();
+  await h.step(1, 3);
+  const old = h.legacyReplace();
+  h.core().nativeCompacted({ key: 'C', summary: 'Second fact', prefixIds: [h.messages()[1].id] });
+  const checkpoint = h.active();
+  assert.notEqual(checkpoint, old.commit);
+  h.reload();
+  h.result(1, 3, 'x', isError ? 'Aborted by user' : old.receipt, isError);
+  const before = h.nodes.slice();
+  await h.step(1, 4);
+  assert.deepEqual(h.nodes, before);
+  assert.equal(h.active(), checkpoint);
+  assert.ok(h.core().replacementFor('C'));
+});
 
 test('DSH interrupted replace cannot consume a retry and a later bash result with its ID', async t => {
   const h = harness(t);
