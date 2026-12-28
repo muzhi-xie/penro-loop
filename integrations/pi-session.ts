@@ -1,5 +1,5 @@
 import { PenroLoop, type ContextOptions } from '../src/spi.ts';
-import { learning } from '../src/engine.ts';
+import { learning } from '../src/learning.ts';
 import { piPricing, piTiersEnabled } from './pi-pricing.ts';
 import type { Preferences } from './pi-settings.ts';
 import { SessionCache } from './pi-cache.ts';

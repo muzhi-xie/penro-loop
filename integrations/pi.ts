@@ -493,7 +493,7 @@ export function createPiExtension(options: PiOptions = {}) {
       workspace: string,
       settings: Host,
       checkRawNodes = false,
-    ): PenroLoop {
+    ): PiSession {
       const baseDir = dirFor(baseSession);
       if (identity !== baseDir && existsSync(join(baseDir, 'history.jsonl'))) {
         try {

@@ -48,9 +48,6 @@ function toPolicyNodes(nodes: readonly Node[]): PolicyNode[] {
   return out;
 }
 
-// Internal adapter access only; keep the public host contract unchanged.
-export const learning = new WeakMap<object, Pick<UnifiedExpectedValueEngine, 'snapshot' | 'restore'>>();
-
 export class UnifiedExpectedValueEngine {
   private readonly options: EngineOptions & { unified: { tierSchedule?: TierSchedule } };
   private settings: ReturnType<typeof policySettings>;
