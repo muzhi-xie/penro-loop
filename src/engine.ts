@@ -3,6 +3,7 @@ import { policySettings, type PresetInput } from './presets.ts';
 import type { Node } from './messages.ts';
 import type { EngineOptions, CompactionCommitEvent, SafetyValveState } from './policy-types.ts';
 import { resolveDefaultActiveWorkHysteresis, resolveDefaultLambda, resolvePriceRates } from './policy-types.ts';
+import { tierPricing, type TierSchedule } from './tier-pricing.ts';
 import { estimateNodeTokens } from './measure.ts';
 import { isReceiptContent } from './context-map.ts';
 import { buildNaturalContextMap, renderContextNotice } from './context-map.ts';
@@ -10,6 +11,7 @@ import {
   PolicyController,
   computeBashIngressThreshold,
   shouldOffloadMeasuredIngress,
+  type PolicyDecision,
   type PolicyNode,
 } from './context-policy.ts';
 import { POLICY_PRIORS } from './policy-estimators.ts';
@@ -47,7 +49,7 @@ function toPolicyNodes(nodes: readonly Node[]): PolicyNode[] {
 }
 
 export class UnifiedExpectedValueEngine {
-  private readonly options: EngineOptions;
+  private readonly options: EngineOptions & { unified: { tierSchedule?: TierSchedule } };
   private settings: ReturnType<typeof policySettings>;
   private nodesProvider?: () => readonly Node[];
   private policy?: PolicyController;
@@ -111,14 +113,18 @@ export class UnifiedExpectedValueEngine {
     for (const node of this.nodesProvider?.() ?? [])
       if (node.complete && node.id.startsWith('r')) this.seenNodeIds.add(node.id);
   }
-  private policyConfig() {
-    return {
-      ...this.settings,
-      usableWindow: this.options.window,
-      cliff: this.options.unified.pricingCliffTokens,
-      rates: resolvePriceRates(this.model, this.options.unified.priceRates),
-      cacheWriteMultiplier: this.options.unified.cacheWriteMultiplier ?? 1,
+  private pricing() {
+    const u = this.options.unified;
+    const tier = u.tierSchedule && tierPricing(u.tierSchedule, this.preset, this.latest ?? 0);
+    return tier ?? {
+      cliff: u.pricingCliffTokens,
+      accountingRates: undefined,
+      rates: resolvePriceRates(this.model, u.priceRates),
+      cacheWriteMultiplier: u.cacheWriteMultiplier ?? 1,
     };
+  }
+  private policyConfig() {
+    return { ...this.settings, model: this.model, usableWindow: this.options.window, ...this.pricing() };
   }
   updateModel(model: string | undefined, settings: Pick<EngineOptions, 'window' | 'unified'>) {
     this.model = model;
@@ -256,6 +262,7 @@ export class UnifiedExpectedValueEngine {
     if (!Number.isFinite(n) || n < 0) return;
     this.baseline ??= n;
     this.latest = n;
+    if (this.options.unified.tierSchedule) this.policy?.updateConfig(this.policyConfig());
     if (request !== undefined) this.request = request;
   }
   compacted(event?: number | CompactionCommitEvent) {
@@ -329,11 +336,11 @@ export class UnifiedExpectedValueEngine {
 
   getBashIngressThresholdTokens(qPrior?: number) {
     const policy = this.ensurePolicy();
-    const rates = resolvePriceRates(this.model, this.options.unified.priceRates);
+    const { rates, accountingRates, cacheWriteMultiplier } = this.pricing();
     const carry = policy.getCarrySteps();
     return computeBashIngressThreshold(
-      rates,
-      this.options.unified.cacheWriteMultiplier ?? 1,
+      accountingRates ?? rates,
+      cacheWriteMultiplier,
       this.latest ?? 0,
       carry,
       POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS,
@@ -342,9 +349,10 @@ export class UnifiedExpectedValueEngine {
   }
   shouldOffloadBashIngress(totalTokens: number, actualPreviewTokens: number, contentPreviewTokens?: number) {
     const policy = this.ensurePolicy();
+    const { rates, accountingRates, cacheWriteMultiplier } = this.pricing();
     return shouldOffloadMeasuredIngress(
-      resolvePriceRates(this.model, this.options.unified.priceRates),
-      this.options.unified.cacheWriteMultiplier ?? 1,
+      accountingRates ?? rates,
+      cacheWriteMultiplier,
       this.latest ?? 0,
       policy.getCarrySteps(),
       totalTokens,
@@ -407,7 +415,7 @@ export class UnifiedExpectedValueEngine {
     if (!nodes || this.baseline === undefined || this.latest === undefined) return;
     const policyNodes = toPolicyNodes(nodes);
     this.lastVisibleTokens = policyNodes.reduce((s, n) => s + n.tokens, 0);
-    const decision = policy.decide(policyNodes, this.latest);
+    const decision: PolicyDecision & { pricingBoundary?: number } = policy.decide(policyNodes, this.latest);
     this.lastPools.clear();
     for (const node of decision.inventory.activeWorkNodes) this.lastPools.set(node.id, 'active');
     for (const node of decision.inventory.completedNodes) this.lastPools.set(node.id, 'done');
@@ -424,9 +432,10 @@ export class UnifiedExpectedValueEngine {
       decision.protectedTailStartId,
       true,
     );
+    const cliff = decision.pricingBoundary ?? this.options.unified.pricingCliffTokens;
     const headroom =
-      this.options.unified.pricingCliffTokens !== undefined && decision.mode === 'cliff'
-        ? this.options.unified.pricingCliffTokens - this.latest
+      cliff !== undefined && decision.mode === 'cliff'
+        ? cliff - this.latest
         : this.options.window - this.latest;
     const noticeDecision = {
       urgent: decision.urgent || decision.mode === 'cliff',

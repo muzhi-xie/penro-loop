@@ -44,6 +44,8 @@ export type PiOptions = HostOptions & {
   agentDir?: string;
   storageRoot?: string;
   reserveTokens?: number;
+  /** Follow Pi model.cost.tiers. Defaults on for experimental; ignored by paper-v1. */
+  useModelCostTiers?: boolean;
   onCore?: (core: PenroLoop) => void;
 };
 function blocks(m: AgentMessage): Host[] {
