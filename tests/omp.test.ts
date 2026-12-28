@@ -106,6 +106,30 @@ test('linear OMP calls consume just the successful replace, persist the edit and
   assert.equal((await h.view()).at(-1)!.role, 'toolResult');
 });
 
+test('OMP uses only the requested action when a model supplies both arrays', async t => {
+  const h = await host(t), start_id = h.core().view()[1].id;
+  const args = { queries: ['one old fact', 'previous', 'missing'],
+    changes: [{ start_id, text: 'blue sample', correction: false, override: false }] };
+  const found = await h.call(Object.freeze({ action: 'find', ...args }));
+  assert.equal(found.details.status, 'context_lookup');
+  assert.ok(found.content[0].text.includes(`\n${start_id} | `));
+  assert.equal(h.core().history().length, 0);
+  const edited = await h.call(Object.freeze({ action: 'replace', ...args }));
+  assert.equal(edited.details.status, 'replaced');
+  await h.open();
+  assert.ok(hasSummary(await h.view()));
+  assert.deepEqual(h.core().history(), [edited.details.commit]);
+});
+
+test('mixed OMP arguments still reject unknown fields and protect the latest request', async t => {
+  const h = await host(t), start_id = h.core().view().at(-1)!.id;
+  const args = { action: 'replace', queries: ['previous'], changes: [{ start_id, text: null }] };
+  await assert.rejects(h.call({ ...args, extra: true }), /unexpected field/);
+  h.push('toolResult', 'unexpected field', { toolCallId: 'wire', toolName: 'penro_context', isError: true });
+  await assert.rejects(h.call(args), /Latest user request is protected/);
+  assert.equal(h.core().history().length, 0);
+});
+
 test('explicit false experimental flags allow replace with recorded public text, not expanded secrets', async t => {
   const h = await host(t), start_id = h.core().view()[1].id;
   const args = (text: string) => ({ action: 'replace', changes: [{ start_id, text, correction: false, override: false }] });

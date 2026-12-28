@@ -269,6 +269,11 @@ export function createOmpExtension(options: PiOptions = {}) {
       name: 'penro_context', label: 'Penro Loop', description: tool.description, parameters: tool.schema,
       loadMode: 'essential', approval: 'write', strict: true,
       async execute(id: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
+        // Some OMP models fill both arrays. Honor only the requested action without changing the recorded call.
+        if (Array.isArray(args?.queries) && Array.isArray(args.changes)) {
+          args = { ...args };
+          delete args[args.action === 'replace' ? 'queries' : 'changes'];
+        }
         const action = validatePenroContextArgs(args);
         if (!active || !current(ctx) || !enabled(ctx)) throw Error('penro_context is unavailable in this session.');
         const { core } = active;
