@@ -1,4 +1,4 @@
-<!-- Please open this pull request against `ai-preview`, not `main`. Community contributions land on `ai-preview` first and are promoted to `main` after they have soaked. -->
+<!-- For community contributions, please open this pull request against `ai-preview`, not `main`. (Maintainer promotion PRs from `ai-preview` to `main` are the exception.) Community contributions land on `ai-preview` first and are promoted to `main` after they have soaked. -->
 
 ## What and why
 
@@ -6,7 +6,7 @@
 
 ## Checklist
 
-- [ ] The base branch is `ai-preview`.
+- [ ] The base branch is `ai-preview` (community contributions).
 - [ ] `npm run verify:all` passes (including the publication audit with `0` hits).
 - [ ] A bug fix comes with a deterministic offline regression test.
 - [ ] No secrets, local paths, or internal planning files are committed.
