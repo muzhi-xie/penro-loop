@@ -104,6 +104,39 @@ export function ownedReceipts(state: State): Record<string, string> {
 
 const directorySuffix = /\n<penro_directory>\n[\s\S]*\n<\/penro_directory>$/;
 
+// A thin fork can coalesce several transactions into one seed. Keep the
+// recipient on retained deletions so a descendant need not guess it again.
+type ForkEdit = Edit & { directoryRecipient?: string | null };
+
+function directoryRecipients(state: State, storage?: Storage) {
+  const batches = storage?.editBatches(state);
+  // Older thin forks can lack the original transactions. Where the version
+  // chain has a gap (or no storage), conservatively keep all possible targets.
+  const ambiguous = new Set<string | undefined>([undefined]);
+  if (state.origin && storage) {
+    let previous = 0;
+    for (const version of storage.versions()) {
+      const number = Number(version.slice(1));
+      if (number !== previous + 1) ambiguous.add(version);
+      previous = number;
+    }
+  }
+  // replaceRanges appends all deleted entries to the first non-null change
+  // in request order, not necessarily the first summary in the kept prefix.
+  const primary = new Map<string | undefined, string[]>();
+  for (const edit of state.edits) {
+    if (!edit.replacement || edit.insertAfter) continue;
+    const batch = batches?.get(edit.order);
+    const ids = primary.get(batch);
+    if (!ids) primary.set(batch, [edit.replacement]);
+    else if (ambiguous.has(batch)) ids.push(edit.replacement);
+  }
+  return (edit: ForkEdit) => {
+    if (edit.directoryRecipient !== undefined) return edit.directoryRecipient ? [edit.directoryRecipient] : [];
+    return primary.get(batches?.get(edit.order)) ?? [];
+  };
+}
+
 /** Copy only the selected past and its sources; the parent's future stays there. */
 export function retainedState(state: State, storage?: Storage): State {
   const keep = new Set<string>();
@@ -114,8 +147,8 @@ export function retainedState(state: State, storage?: Storage): State {
   }
   state.base.forEach(include);
   let flow = [...state.base];
-  const edits: Edit[] = [];
-  const clipped: number[] = [];
+  const edits: ForkEdit[] = [];
+  const clipped = new Set<number>();
   for (const edit of state.edits) {
     const next = applyEdit(flow, edit);
     if (next === flow) {
@@ -128,7 +161,7 @@ export function retainedState(state: State, storage?: Storage): State {
           edits.push(edit);
       }
       // A consumed tool call was never part of the archived directory.
-      if (!edit.replacement && edit.sources.some(id => state.nodes[id].complete)) clipped.push(edit.order);
+      if (!edit.replacement && edit.sources.some(id => state.nodes[id].complete)) clipped.add(edit.order);
       continue;
     }
     // A branch may contain only part of an earlier deletion. Never copy the
@@ -137,24 +170,32 @@ export function retainedState(state: State, storage?: Storage): State {
     const sources = edit.sources.filter(id => present.has(id));
     if (sources.length !== edit.sources.length && edit.replacement)
       throw new Error('Cannot isolate a replacement spanning the historical boundary.');
-    if (sources.length !== edit.sources.length) clipped.push(edit.order);
+    if (sources.length !== edit.sources.length) clipped.add(edit.order);
     edits.push({ ...edit, sources });
     if (edit.replacement) include(edit.replacement);
     flow = next;
   }
   const affected = new Set<string>();
-  if (clipped.length) {
-    const batches = storage?.editBatches(state);
-    const unsafe = new Set(clipped.map(order => batches?.get(order)));
-    // Deleting a summary can transfer its entries to another summary in
-    // the same transaction, even when the recipient precedes that deletion.
-    const origins = new Map<string, string | undefined>();
+  if (clipped.size || edits.some(edit => !edit.replacement)) {
+    const recipients = directoryRecipients(state, storage);
     for (const edit of edits) {
-      const batch = batches?.get(edit.order);
-      if (edit.sources.some(id => origins.has(id) && unsafe.has(origins.get(id)))) unsafe.add(batch);
-      if (edit.replacement) origins.set(edit.replacement, batch);
+      if (edit.replacement) continue;
+      const ids = recipients(edit);
+      if (ids.length <= 1) edit.directoryRecipient = keep.has(ids[0]) ? ids[0] : null;
     }
-    for (const [id, batch] of origins) if (unsafe.has(batch)) affected.add(id);
+    // A later fold inherits its own sources' directories. Deleting a folded
+    // summary instead transfers those entries to the deletion's recipient.
+    const visited = new Set<string[]>();
+    for (const edit of state.edits) {
+      if (!clipped.has(edit.order) && !edit.sources.some(id => affected.has(id))) continue;
+      if (edit.replacement) affected.add(edit.replacement);
+      else {
+        const ids = recipients(edit);
+        if (visited.has(ids)) continue;
+        visited.add(ids);
+        for (const id of ids) affected.add(id);
+      }
+    }
   }
   const nodes = Object.fromEntries([...keep].map((id) => {
     const node = state.nodes[id];
