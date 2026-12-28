@@ -5,8 +5,6 @@
 
 [English](README.md) · **简体中文**
 
-> 本文是 [README.md](README.md) 的中文版本。两份文档内容对应；如有出入，以英文版为准。
-
 Penro Loop 让长时间运行的 Agent 会话始终保持在有限的上下文窗口之内。它会估算“把旧工作总结掉”什么时候划算，让当前请求始终可见，并把原始消息和体积较大的工具输出存到磁盘上，供之后恢复。宿主继续保留自己的有序消息列表，并掌控模型调用。
 
 控制器会把服务商的分层 KV 缓存定价和前缀失效的经济账一并算进去：复用已缓存的前缀，可能比处理全新输入更便宜；而改写靠前的消息会让后面已缓存的部分失效。因此 Penro Loop 会把这笔重写成本，与今后每次请求少带 token 所省下的费用放在一起权衡。
@@ -44,7 +42,7 @@ pi install git:github.com/muzhi-xie/penro-loop
 | 摘要折叠 | 分别预测纯摘要折叠和混合折叠，计入保留的目录 token 和增长 | 单一的有界保留比例 | 与 `latest` 相同 |
 | 大范围搜索 | 返回前 20 条匹配，并给出缩小范围的提示 | 超过 20 条匹配即报错 | 与 `latest` 相同 |
 | 首次触发“活跃工作”压缩与调参 | 可配置（`activeWorkHysteresis` 默认 `2.0×`，`lambda` 默认 `1`，可选 `rentCost` / `lightModel`） | 固定为 `2.0×`，`lambda = 1` | 与 `latest` 相同 |
-| 归档反馈 | 主线累计命中率，分母有上限 | 主线累计命中率，分母有上限 | 随时间衰减，每个用户轮次只更新一次，安静轮次中 `tau` 会恢复 |
+| 归档反馈 | 主线累计未命中率，分母有上限 | 主线累计未命中率，分母有上限 | 随时间衰减，每个用户轮次只更新一次，安静轮次中 `tau` 会恢复 |
 | 工具输出过期与延续 | 主线的复用视野（`tau`）与按轮次过期 | 主线的复用视野（`tau`）与按轮次过期 | 按压缩间隔延续，并使用实时会话中 256 条记录的窗口 |
 | 摘要修正 | 主线的原位替换 | 主线的原位替换 | 在末尾追加（`correction: true`），或显式的不收缩改写 `override: true` |
 
@@ -101,7 +99,7 @@ loop.recordUsage(reply.usage);
 
 ### latest 与 experimental 的可选调参
 
-- 把 `activeWorkHysteresis` 设为正的有限数（默认 `2.0`）。它会放大“估算的压缩成本”，累计节省的量必须覆盖这个成本，才会触发第一次活跃工作压缩。想更早收到提醒可以试 `1.5`，想等得更久可以试 `3.0`。紧急的窗口保护不受影响。冻结预设会忽略这个选项。
+- 把 `activeWorkHysteresis` 设为正的有限数（默认 `2.0`）。它会把“估算的压缩成本”乘以该系数，累计节省的量必须覆盖这个成本，才会触发第一次活跃工作压缩。想更早收到提醒可以试 `1.5`，想等得更久可以试 `3.0`。紧急的窗口保护不受影响。冻结预设会忽略这个选项。
 
 - 从 `penro-loop/spi` 展开 `lightModel` 传给构造函数，即可得到 `lambda: 2` 和一份五行的保真约定。默认倍数是 `1`（在 `latest`/`experimental` 上，DeepSeek Flash 模型默认是 `2`；在 `paper-v1` 上固定为 `1`）。更高的 `conservatism`（别名 `lambda`）会提高经济上采取动作的成本，同时保留紧急的窗口保护。只想启用这些说明时，使用 `fidelityContract: true`。配置后，Pi 会自动带上它们；其他宿主在 `loop.fidelityContract` 有定义时，可以把它追加到系统指令中。
 - 本地推理时，请传入 `rentCost` 回调，返回每一步以“缓存 token 等价量”为单位的、有限且非负的节省量。例如：`rentCost: ({ inputTokens, savedTokens }) => savedTokens + ttftSavings(inputTokens, savedTokens) + kvSavings(savedTokens)`。请自行提供实测的首 token 延迟和 KV 缓存内存成本，并换算成这些单位。这会改变压缩的经济账，但不会改动已上报的计费。
@@ -128,7 +126,7 @@ loop.recordUsage(reply.usage);
 ## 发布分支（`main` 与 `ai-preview`）
 
 - **`main`（稳定）**：经维护者审阅的正式版本（`v1.x.y` 标签和 npm `latest`）。生产环境和需要可复现的基准测试请使用 `main`。
-- **`ai-preview`（快速预览）**：在维护者审阅并晋升到 `main` 之前，先通过离线测试套件（`npm run verify:all`）验证的早期预览版本。所有改动都先合入这里，在真实使用中观察一段时间，再定期晋升到 `main`。
+- **`ai-preview`（快速预览）**：在维护者审阅并晋升到 `main` 之前，先通过离线测试套件（`npm run verify:all`）验证的早期预览版本。社区贡献先合入这里，在真实使用中观察一段时间，经审阅后再定期晋升到 `main`。
   - 在 Pi 上试用 `ai-preview`：`pi install npm:penro-loop@ai-preview`（或 `pi install git:github.com/muzhi-xie/penro-loop@ai-preview`）
   - 在 DSH 上试用 `ai-preview`：`dsh plugin add penro-loop@ai-preview`（或 `dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git#ai-preview`）
 
