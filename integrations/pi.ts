@@ -23,6 +23,8 @@ import {
   type MessageContent,
   type Replacement,
 } from '../src/spi.ts';
+import { receiptAt } from '../src/runtime.ts';
+import { separateToolBatches } from '../src/messages.ts';
 import { activeContextInstructions, summaryMessage, receiptMessage, withContextInstructions } from '../src/prompts.ts';
 import { PiSession } from './pi-session.ts';
 import { parsePenroContextArgs, tool } from '../src/tool.ts';
@@ -105,13 +107,28 @@ export function publicMessage(message: AgentMessage, id: string): Message {
   };
 }
 
+// Tool IDs can recur on a different turn. Require a matching replacement and
+// its successful result; never turn an unrelated tool's output into a receipt.
+function matchedReceipt(call: Host, result: Host, receipts: Readonly<Record<string, string>>, owner?: string) {
+  if (call?.name !== 'penro_context' || call.arguments?.action !== 'replace' ||
+      result.isError || !Object.hasOwn(receipts, call.id)) return;
+  const scoped = owner && receiptAt(receipts, owner);
+  if (scoped) return scoped;
+  const text = blocks(result)[0]?.text;
+  if (typeof text === 'string' && (result.details?.status === 'replaced' || text === receipts[call.id])) return text;
+}
+
 export function deferStaleThreshold(event: Host, receipts: Readonly<Record<string, string>>) {
   if (event.reason !== 'threshold') return false;
+  const results = new Map<string, Host>();
   for (const entry of [...(event.branchEntries ?? [])].reverse()) {
     if (entry.type === 'compaction') return false;
     const m = entry.message;
-    if (m?.role !== 'assistant' || !m.usage || ['error', 'aborted'].includes(m.stopReason)) continue;
-    return blocks(m).some((b) => b.type === 'toolCall' && Object.hasOwn(receipts, b.id));
+    if (m?.role === 'toolResult') results.set(m.toolCallId, m);
+    if (m?.role !== 'assistant') continue;
+    if (!m.usage || ['error', 'aborted'].includes(m.stopReason)) return false;
+    return blocks(m).some(b => b.type === 'toolCall' && results.has(b.id) &&
+      !!matchedReceipt(b, results.get(b.id)!, receipts, entry.id && entry.id + ':0'));
   }
   return false;
 }
@@ -302,6 +319,8 @@ function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
     counts = new Map<string, number>();
   const receipts = core.receipts;
   const records: Message[] = [];
+  const calls = new Map<string, Host>();
+  let owner: string | undefined;
   for (const original of messages) {
     if (original.role === 'system' && !records.length) {
       prefix.push(original);
@@ -311,19 +330,24 @@ function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
       count = counts.get(key) ?? 0;
     counts.set(key, count + 1);
     const id = ids.get(key)?.shift() ?? key + ':' + count;
-    const message =
-      original.role === 'toolResult' && !original.isError && Object.hasOwn(receipts, original.toolCallId)
-        ? {
-            role: 'user',
-            content: receiptMessage(receipts[original.toolCallId]),
-            timestamp: original.timestamp,
-          }
-        : original;
+    let message = original;
+    if (original.role === 'assistant') {
+      owner = id;
+      calls.clear();
+      for (const block of blocks(original)) if (block.type === 'toolCall') calls.set(block.id, block);
+    } else if (original.role === 'toolResult') {
+      const call = calls.get(original.toolCallId);
+      calls.delete(original.toolCallId);
+      const receipt = call && matchedReceipt(call, original, receipts, owner);
+      if (receipt) message = { role: 'user', content: receiptMessage(receipt), timestamp: original.timestamp };
+    }
     originals.set(id, message);
     const record = publicMessage(message, id);
     if (original.role === 'compactionSummary') record.replacement = core.replacementFor(id);
     records.push(record);
   }
+  // Pi completes a batch before starting another assistant turn.
+  separateToolBatches(records);
   const nodes = core.sync(records);
   return [
     ...prefix,

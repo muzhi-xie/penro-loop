@@ -5,6 +5,7 @@ import { Runtime } from './runtime.ts';
 import type { ContentBlock, Message, MessageContent, Node } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
 import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
+import { stagedReplacements, type PendingAdoption } from './staging.ts';
 import { snapshotChangeInputs } from './tool.ts';
 import { refreshOrganization, currentRows } from './readable.ts';
 import { searchCurrent } from './lookup.ts';
@@ -97,6 +98,14 @@ export class PenroLoop {
     });
     this.engine.setActiveNodesProvider(() => this.view());
     learning.set(this, this.engine);
+    stagedReplacements.set(this, {
+      prepare: (changes, callId) => this.planReplacement(changes, callId, true),
+      canAdopt: commit => this.runtime.storage.canAdopt(commit),
+      adopt: ({ commit, event }) => this.measured(() => {
+        this.runtime.adopt(commit);
+        this.recordReplacement(event);
+      }),
+    });
   }
   get preset() { return this.engine.preset; }
   setPreset(preset: PresetInput) {
@@ -137,6 +146,10 @@ export class PenroLoop {
   }
   /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
   replace(changes: Replacement[], callId?: string) {
+    const { messages, commit, changes: edits, receipt } = this.planReplacement(changes, callId, false);
+    return { messages, commit, changes: edits, receipt };
+  }
+  private planReplacement(changes: Replacement[], callId: string | undefined, defer: boolean) {
     const snapshot = snapshotChangeInputs(changes) as Replacement[];
     return this.measured(() => {
       const before = this.view();
@@ -145,14 +158,14 @@ export class PenroLoop {
       const result = replaceRanges(this.runtime, this.archive, snapshot, callId, (chosen, text) => {
         for (const node of chosen) sizes.set(node.id, Math.max(1, estimateNodeTokens(node)));
         if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
-      }, this.preset);
-      if (this.preset === 'experimental' && Object.hasOwn(snapshot[0], 'correction') && snapshot[0].correction === true) {
-        try {
-          refreshOrganization(this.runtime);
-        } catch {
-          // Derived history.txt refreshes on the next sync/find; do not fail an already-committed edit.
-        }
-        return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + snapshot[0].start_id };
+      }, this.preset, defer);
+      const correction = this.preset === 'experimental' && Object.hasOwn(snapshot[0], 'correction') && snapshot[0].correction === true;
+      const receipt = callId
+        ? (defer ? this.runtime.storage.readVersion(result.commit).receipts! : this.receipts)[callId]
+        : correction ? 'Appended correction to ' + snapshot[0].start_id : replacementReceipt(result.changes);
+      if (correction) {
+        if (!defer) this.recordReplacement();
+        return { ...result, receipt };
       }
       const after = new Set(result.messages.map((n) => n.id));
       const removed = before.filter((n) => n.complete && !after.has(n.id));
@@ -165,10 +178,7 @@ export class PenroLoop {
         .some((n) => removed.includes(n) && n.messages?.some((m) => !isReceiptContent(m.content)));
 
       const removedTokens = removed.reduce((sum, n) => sum + sizes.get(n.id)!, 0);
-      const summaryTokens = newSummaryTokens.reduce((sum, n) => sum + n, 0);
-      this.compactionSavedTokens += Math.max(0, removedTokens - summaryTokens);
-
-      this.engine.compacted({
+      const event: PendingAdoption['event'] = {
         kind: !newSummaryTokens.length ? 'delete' : removedSummaryCount ? 'fold' : 'append',
         pool: removedSummaryCount === removed.length ? 'fold' : active ? 'active' : 'done',
         newSummaryTokens,
@@ -176,14 +186,22 @@ export class PenroLoop {
         removedSummaryTokens: removed.reduce((sum, n) => sum + (n.text === undefined ? 0 : sizes.get(n.id)!), 0),
         removedNodeCount: removed.length,
         removedTokens,
-      });
-      try {
-        refreshOrganization(this.runtime);
-      } catch {
-        // Derived history.txt refreshes on the next sync/find; do not fail an already-committed edit.
-      }
-      return { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) };
+      };
+      if (!defer) this.recordReplacement(event);
+      return { ...result, receipt, event };
     });
+  }
+  private recordReplacement(event?: PendingAdoption['event']) {
+    if (event) {
+      const summaryTokens = event.newSummaryTokens.reduce((sum, n) => sum + n, 0);
+      this.compactionSavedTokens += Math.max(0, event.removedTokens! - summaryTokens);
+      this.engine.compacted(event);
+    }
+    try {
+      refreshOrganization(this.runtime);
+    } catch {
+      // Derived history refreshes on the next sync/find; never fail an already committed edit.
+    }
   }
   /** Report exactly once per completed inference, before executing any requested tools. */
   recordUsage(usage: Usage) {
@@ -252,7 +270,7 @@ export class PenroLoop {
     };
   }
   get receipts() {
-    return { ...this.runtime.receipts };
+    return this.runtime.receipts as Record<string, string>;
   }
   view() {
     return this.runtime.view();

@@ -15,7 +15,15 @@ import {
   type State,
 } from './messages.ts';
 import { Storage } from './storage.ts';
-import { readPoint, retainedState, type HistoryPoint } from './history.ts';
+import { ownedReceipts, readPoint, retainedState, type HistoryPoint } from './history.ts';
+
+// Keep the public call-ID snapshot unchanged. The Pi adapter also knows the
+// stable assistant message ID and can disambiguate repeated replacements.
+const receiptOrigins = new WeakMap<Record<string, string>, Readonly<Record<string, string>>>();
+export function receiptAt(receipts: Readonly<Record<string, string>>, messageId: string) {
+  const origins = receiptOrigins.get(receipts);
+  return origins && Object.hasOwn(origins, messageId) ? origins[messageId] : undefined;
+}
 
 export interface Change {
   start_id: string;
@@ -35,6 +43,8 @@ export class Runtime {
   constructor(session: string, directory: string, workspace: string) {
     this.storage = new Storage(directory);
     this.state = this.storage.load(session);
+    // Resolve old call-keyed receipts before a retry can overwrite the key.
+    if (this.state.receipts) this.state.receiptByMessage = ownedReceipts(this.state);
     this.workspace = workspace;
   }
 
@@ -77,6 +87,11 @@ export class Runtime {
     );
     const nextNodes: Record<string, Node> = { ...this.state.nodes };
     let nextId = this.state.nextId;
+    // A tool ID can be reused. Only the original self-consuming message was deleted.
+    const consumed = new Set(Object.keys(this.state.receiptByMessage ?? {}));
+    // Only the live tail can grow in place. Historical predecessors are immutable.
+    const tail = this.state.base.at(-1);
+    const pending = tail && this.storage.canExtend(tail) ? this.state.nodes[tail] : undefined;
     const base: string[] = [];
     const added: Node[] = [];
     const covered = new Set(
@@ -86,7 +101,7 @@ export class Runtime {
     );
     for (const group of groupMessages(
       messages.flatMap(messageSlices).filter((m) => m.replacement || !covered.has(messageIdentity(m))),
-      new Set(Object.keys(this.state.receipts ?? {})),
+      consumed,
     )) {
       if (group[0].replacement) {
         base.push(group[0].replacement);
@@ -95,17 +110,9 @@ export class Runtime {
       const key = JSON.stringify(group);
       let id = known.get(key) ?? hiddenGroups.get(JSON.stringify(group.map(messageIdentity)));
       if (!id) {
-        const prefix = this.state.base
-          .map((key) => this.state.nodes[key])
-          .find(
-            (node) =>
-              node.messages &&
-              !node.complete &&
-              node.messages.length < group.length &&
-              node.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i])),
-          );
-        if (prefix) {
-          id = prefix.id;
+        if (pending?.messages && !pending.complete && pending.messages.length < group.length &&
+            pending.messages.every((m, i) => messageIdentity(m) === messageIdentity(group[i]))) {
+          id = pending.id;
           nextNodes[id] = {
             id,
             messages: structuredClone(group),
@@ -135,14 +142,14 @@ export class Runtime {
   }
 
   /** Anchor the correction at the current tail, leaving earlier summaries byte-for-byte intact. */
-  appendCorrection(target: string, text: string, callId?: string) {
+  appendCorrection(target: string, text: string, callId?: string, defer = false) {
     const tail = this.view().at(-1);
     if (!tail) throw Error('No correction anchor');
     const body = `Correction to ${target}: ${text}`;
     // A hosted correction consumes only its own pending call.
     if (callId) return this.replace([
       { start_id: tail.id, end_id: '@end', replacement_markdown: body },
-    ], undefined, callId);
+    ], undefined, callId, '', false, undefined, defer);
     if (!tail.complete) throw Error('Finish pending tools before correcting a summary');
     const candidate = structuredClone(this.state);
     const id = this.nextSummaryId(0);
@@ -162,6 +169,7 @@ export class Runtime {
     receiptSuffix = '',
     rejectIdenticalSummary = false,
     explicitPreparation?: boolean,
+    defer = false,
   ): { messages: Node[]; commit: string; changes: Edit[] } {
     const candidate = this.prepare(
       changes,
@@ -172,6 +180,13 @@ export class Runtime {
       rejectIdenticalSummary,
       explicitPreparation,
     );
+    if (defer) {
+      // A durable candidate can outlive its DSH step. Reserve its IDs (including
+      // immutable catalog filenames), but leave the active version untouched.
+      this.state.nextId += changes.length;
+      this.storage.publish(this.state);
+      return candidate;
+    }
     this.adopt(candidate.commit);
     return { messages: this.view(), commit: candidate.commit, changes: candidate.changes };
   }
@@ -300,7 +315,7 @@ export class Runtime {
       }
       candidate.edits.push({ sources, replacement, order });
     }
-    if (activeCall)
+    if (activeCall) {
       candidate.receipts = {
         ...candidate.receipts,
         [activeCall]:
@@ -310,6 +325,9 @@ export class Runtime {
             explicitPreparation === true,
           ) + receiptSuffix,
       };
+      const owner = candidate.nodes[tail!].messages![0].id;
+      candidate.receiptByMessage = { ...candidate.receiptByMessage, [owner]: candidate.receipts[activeCall] };
+    }
     const commit = this.storage.commit(candidate, summaries);
     const saved = this.storage.readVersion(commit);
     return {
@@ -333,10 +351,13 @@ export class Runtime {
       throw error;
     }
     this.state = saved;
+    if (saved.receipts) saved.receiptByMessage = ownedReceipts(saved);
   }
 
   get receipts(): Readonly<Record<string, string>> {
-    return this.state.receipts ?? {};
+    const snapshot = { ...this.state.receipts };
+    if (this.state.receiptByMessage) receiptOrigins.set(snapshot, this.state.receiptByMessage);
+    return snapshot;
   }
 
   get omittedCalls(): readonly string[] {
@@ -474,7 +495,7 @@ export class Runtime {
   }
 
   fork(options: { session: string; directory: string; point: HistoryPoint }): void {
-    const selected = retainedState(readPoint(this.state, this.storage, options.point));
+    const selected = retainedState(readPoint(this.state, this.storage, options.point), this.storage);
     const retained = Object.values(selected.nodes).flatMap((node) => node.messages ?? []);
     const sharedEnvelopes = new Set(retained.map((message) => message.id));
     const retainedParts = new Set(retained.map(messageIdentity));

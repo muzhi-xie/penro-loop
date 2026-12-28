@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { publicMessage } from '../integrations/dsh.ts';
+import { PenroLoop, type Node } from '../src/spi.ts';
+import { session } from './session.ts';
+
+function published(core: PenroLoop, summary: Node) {
+  const message = publicMessage({
+    id: `published-${summary.id}`,
+    role: 'user',
+    content: [{ type: 'text', text: summary.text }],
+    source: { kind: 'penro-loop', replacementId: summary.id },
+  }, core);
+  assert.equal(message.replacement, summary.id);
+  return message;
+}
+
+function fixture(t: TestContext) {
+  const o = session(t);
+  const core = new PenroLoop(o);
+  const raw = ['independent', 'original', 'private-cue', 'later'].map((content, i) => ({
+    id: `raw-${i}`, role: 'assistant', content,
+  }));
+  const [first, a, b, later] = core.sync(raw);
+  const [, mixed] = core.replace([
+    { start_id: a.id, text: 'summary' },
+    { start_id: b.id, text: null },
+  ]).messages;
+  assert.match(mixed.text!, /private-cue/);
+  const child = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  return { core, raw, first, b, later, mixed, child };
+}
+
+test('a prefix through a published summary drops the absent deletion cue but keeps an independent directory', t => {
+  const { core, raw, first, b, later, mixed, child } = fixture(t);
+  const [safe] = core.replace([{ start_id: first.id, text: 'safe' }]).messages;
+  core.sync([published(core, safe), published(core, mixed), raw[3]]);
+  const { commit } = core.replace([{ start_id: later.id, text: 'next' }]);
+  const point = { commit, through: mixed.id };
+  assert.equal(core.at(point)[1].text, 'summary');
+  const fork = core.fork({ ...child, point });
+  assert.match(safe.text!, /independent/);
+  assert.equal(fork.view()[0].text, safe.text);
+  assert.equal(fork.view()[1].text, 'summary');
+  assert.equal(fork.historicalNode(b.id), undefined);
+  assert.doesNotMatch(readFileSync(join(child.directory, 'history.jsonl'), 'utf8'), /private-cue/);
+  assert.match(core.view()[1].text!, /private-cue/);
+});
+
+test('a published fold cannot transfer a clipped directory through a later mixed deletion', t => {
+  const { core, raw, first, later, mixed, child } = fixture(t);
+  core.sync([raw[0], published(core, mixed), raw[3]]);
+  const [, folded] = core.replace([{ start_id: mixed.id, text: 'folded' }]).messages;
+  core.sync([raw[0], published(core, folded), raw[3]]);
+  const { commit, messages: [combined] } = core.replace([
+    { start_id: first.id, text: 'combined' },
+    { start_id: folded.id, text: null },
+  ]);
+  assert.match(combined.text!, /private-cue/);
+  const fork = core.fork({ ...child, point: { commit, through: later.id } });
+  assert.equal(fork.historicalNode(mixed.id)?.text, 'summary');
+  assert.equal(fork.historicalNode(folded.id)?.text, 'folded');
+  assert.equal(fork.historicalNode(combined.id)?.text, 'combined');
+  assert.doesNotMatch(readFileSync(join(child.directory, 'history.jsonl'), 'utf8'), /private-cue/);
+});
+
+test('a retained deletion keeps its cue until a descendant prefix clips it', t => {
+  const { core, raw, b, later, mixed, child } = fixture(t);
+  core.sync([raw[0], published(core, mixed), raw[2], raw[3]]);
+  const { commit, messages: [, , next] } = core.replace([{ start_id: later.id, text: 'next' }]);
+  const fork = core.fork({ ...child, point: { commit, through: next.id } });
+  assert.equal(fork.view()[1].text, mixed.text);
+  assert.equal(fork.historicalNode(b.id)?.messages?.[0].content, 'private-cue');
+  const directory = join(child.workspace, 'descendant');
+  const descendant = fork.fork({
+    ...child, session: 'descendant', directory,
+    point: { commit: fork.history().at(-1)!, through: mixed.id },
+  });
+  assert.equal(descendant.view()[1].text, 'summary');
+  assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-cue/);
+});

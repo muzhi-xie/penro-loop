@@ -30,6 +30,7 @@ export class Storage {
   private saved = new Map<string, Version>();
   private live: Live | undefined;
   private liveHistory: Live[] = [];
+  private readonly historicalPrefixes = new Set<string>();
   private active: string | undefined;
   private sequence = 0;
   private lastVersion = 0;
@@ -50,8 +51,12 @@ export class Storage {
 
   private accept(event: Event): void {
     this.sequence++;
-    if (event.kind === 'fact') this.facts.set(event.key, event.node);
-    else if (event.kind === 'original') this.originals.set(event.id, event.key);
+    if (event.kind === 'fact') {
+      this.facts.set(event.key, event.node);
+      // A native checkpoint can seal a still-pending tail before any later
+      // live message. Replaying facts must pin it on reload and on fork too.
+      if (event.node.hostKey) for (const id of event.node.sources) this.historicalPrefixes.add(id);
+    } else if (event.kind === 'original') this.originals.set(event.id, event.key);
     else if (event.kind === 'version') {
       this.saved.set(event.value.id, event.value);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
@@ -59,6 +64,10 @@ export class Storage {
     else {
       this.live = event.value;
       this.liveHistory.push(event.value);
+      // Once a later group has followed this fact, upgrading it in place would
+      // also change the past reconstructed by baseThrough() on another branch.
+      const base = event.value.base;
+      for (let i = 0; i + 1 < base.length; i++) this.historicalPrefixes.add(base[i]);
     }
   }
 
@@ -163,6 +172,11 @@ export class Storage {
     return id;
   }
 
+  canAdopt(commit: string): boolean {
+    const version = this.saved.get(commit);
+    return !!version && version.parent === this.active;
+  }
+
   activate(commit: string): void {
     const value = this.saved.get(commit);
     if (!value) throw new Error(`Unknown saved version: ${commit}`);
@@ -203,6 +217,23 @@ export class Storage {
       prior = version;
     }
     return prior;
+  }
+
+  /** Associate edits with their original transaction, including legacy logs.
+   * A thin fork may only know that several edits arrived in the same seed. */
+  editBatches(state: State): Map<number, string> {
+    const batches = new Map<number, string>();
+    let i = 0;
+    for (const id of this.chain(state.commit)) {
+      const { nextId } = this.saved.get(id)!.meta;
+      while (i < state.edits.length && state.edits[i].order < nextId)
+        batches.set(state.edits[i++].order, id);
+    }
+    return batches;
+  }
+
+  canExtend(id: string): boolean {
+    return !this.historicalPrefixes.has(id);
   }
 
   baseThrough(id: string): string[] {

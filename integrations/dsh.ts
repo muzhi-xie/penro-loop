@@ -12,6 +12,8 @@ import {
   type Node,
   type Replacement,
 } from '../src/spi.ts';
+import { stagedReplacements, type PendingAdoption } from '../src/staging.ts';
+import { separateToolBatches } from '../src/messages.ts';
 import type { Preset } from '../src/presets.ts';
 import { classifyNoticeKind, type NoticeKind } from '../src/context-map.ts';
 import { activeContextInstructions, summaryMessage, receiptMessage } from '../src/prompts.ts';
@@ -42,7 +44,11 @@ interface PendingEdit {
   summaryNode?: Node;
 }
 
+interface SurfaceWrite { message: Host; segment?: number[] }
+
 interface PendingSurfaceCommit {
+  writes?: SurfaceWrite[];
+  adoption?: PendingAdoption; // Older persisted plans were already adopted by execute().
   callId: string;
   edits: PendingEdit[];
   receipt: string;
@@ -82,6 +88,7 @@ interface SessionState {
   persistedTelemetry: PersistedTelemetry;
   seqByMessageId: Map<string, number>;
   messageIdBySeq: Map<number, string>;
+  stepBySeq: Map<number, string>;
   pendingCommit?: PendingSurfaceCommit;
   lastNoticeSeq?: number;
   lastObservedUsageSeq: number;
@@ -163,7 +170,7 @@ const PROTECTED_HOST_FORMS = new Set(['instructions', 'catalog', 'snapshot']);
  * Host-managed durable context messages (system/developer updates, AGENTS.md,
  * runtime-context, skill catalog) that must stay out of replaceable spans.
  */
-function isProtectedHostContext(message: Host): boolean {
+function isProtectedHostContext(message: Host | undefined): boolean {
   if (!message || typeof message !== 'object') return false;
   if (message.role === 'system' || message.role === 'developer') return true;
   if (message.role !== 'user') return false;
@@ -296,6 +303,10 @@ function recordEventIndex(state: SessionState, event: Host): void {
     const id = String(msg.id);
     state.seqByMessageId.set(id, event.seq);
     state.messageIdBySeq.set(event.seq, id);
+    if (event.type === 'assistant/message' || event.type === 'tool/result') {
+      const { turn, step } = event.data;
+      if (Number.isSafeInteger(turn) && Number.isSafeInteger(step)) state.stepBySeq.set(event.seq, `${turn}:${step}`);
+    }
   }
 }
 
@@ -530,6 +541,8 @@ function syncSessionMessages(session: Host, state: SessionState): Node[] {
     if (isPenroNotice(msg) || isPenroDeleted(msg) || isProtectedHostContext(msg)) continue;
     records.push(publicMessage(msg, state.core));
   }
+  // DSH surfaces group a step's calls in one assistant message, followed by tool results.
+  separateToolBatches(records);
   const nodes = state.core.sync(records);
   updateNodeCounts(state, nodes);
   return nodes;
@@ -538,7 +551,8 @@ function syncSessionMessages(session: Host, state: SessionState): Node[] {
 interface SurfaceIndex {
   order: number[];
   posBySeq: Map<number, number>;
-  msgs: Host[];
+  ownerPosByResult: Map<number, number>;
+  lastResultPosByOwner: Map<number, number>;
   msgBySeq: Map<number, Host>;
   summarySeqByReplacement: Map<string, number>;
 }
@@ -563,7 +577,29 @@ function buildSurfaceIndex(session: Host, state: SessionState): SurfaceIndex {
       if (repl) summarySeqByReplacement.set(repl, seq!);
     }
   }
-  return { order, posBySeq, msgs, msgBySeq, summarySeqByReplacement };
+  // IDs are local to an assistant batch. Use surface order, not log order: DSH's
+  // result pruner can replace an earlier result with a much higher sequence.
+  const ownerPosByResult = new Map<number, number>();
+  const lastResultPosByOwner = new Map<number, number>();
+  let ownerPos = -1;
+  const calls = new Set<string>();
+  for (const [pos, seq] of order.entries()) {
+    const msg = msgBySeq.get(seq);
+    if (msg?.role === 'assistant') {
+      ownerPos = pos;
+      calls.clear();
+      for (const block of dshBlocks(msg)) {
+        if (block.type === 'tool-call') calls.add(String(block.id));
+      }
+    } else if (msg?.role === 'user' && (!msg.source?.kind || msg.source.kind === 'user')) {
+      calls.clear();
+    } else if (msg?.role === 'tool' && calls.has(String(msg.toolCallId)) &&
+        state.stepBySeq.get(order[ownerPos]) === state.stepBySeq.get(seq)) {
+      ownerPosByResult.set(pos, ownerPos);
+      lastResultPosByOwner.set(ownerPos, pos);
+    }
+  }
+  return { order, posBySeq, ownerPosByResult, lastResultPosByOwner, msgBySeq, summarySeqByReplacement };
 }
 
 function nodeSurfacePositions(node: Node, state: SessionState, index: SurfaceIndex): number[] {
@@ -591,39 +627,22 @@ function nodeSurfacePositions(node: Node, state: SessionState, index: SurfaceInd
   return pos === undefined ? [] : [pos];
 }
 
-function validateToolClosure(
-  index: SurfaceIndex,
-  minPos: number,
-  maxPos: number,
-  activeCallId?: string,
-): void {
-  const callsInside = new Set<string>();
-  const resultsInside = new Set<string>();
-  for (let p = minPos; p <= maxPos; p++) {
-    const msg = index.msgBySeq.get(index.order[p]);
-    if (!msg) continue;
-    if (msg.role === 'assistant') {
-      for (const b of dshBlocks(msg)) {
-        if (b.type === 'tool-call' && b.id !== undefined) callsInside.add(String(b.id));
-      }
-    } else if (msg.role === 'tool' && msg.toolCallId !== undefined) {
-      resultsInside.add(String(msg.toolCallId));
+function callsPenro(msg: Host | undefined, callId: string): boolean {
+  return msg?.role === 'assistant' && dshBlocks(msg).some(
+    block => block.type === 'tool-call' && block.name === 'penro_context' && String(block.id) === callId,
+  );
+}
+
+function validateToolClosure(index: SurfaceIndex, minPos: number, maxPos: number): void {
+  for (let pos = minPos; pos <= maxPos; pos++) {
+    const msg = index.msgBySeq.get(index.order[pos]);
+    if (msg?.role === 'tool' && (index.ownerPosByResult.get(pos) ?? -1) < minPos) {
+      throw Error(`Cannot replace partial tool pair: result ${msg.toolCallId} has its call outside the selected span.`);
     }
-  }
-  // Ensure no tool/result inside the span loses its owning assistant call outside, and no call inside strands a result outside.
-  for (const callId of resultsInside) {
-    if (!callsInside.has(callId)) {
-      throw Error(`Cannot replace partial tool pair: result ${callId} has its call outside the selected span.`);
-    }
-  }
-  for (let p = 0; p < index.order.length; p++) {
-    if (p >= minPos && p <= maxPos) continue;
-    const msg = index.msgBySeq.get(index.order[p]);
-    if (msg?.role === 'tool' && msg.toolCallId !== undefined) {
-      const cid = String(msg.toolCallId);
-      if (callsInside.has(cid) && cid !== activeCallId) {
-        throw Error(`Cannot replace partial tool pair: call ${cid} has a surviving result outside the selected span.`);
-      }
+    const last = index.lastResultPosByOwner.get(pos);
+    if (last !== undefined && last > maxPos) {
+      const callId = index.msgBySeq.get(index.order[last])!.toolCallId;
+      throw Error(`Cannot replace partial tool pair: call ${callId} has a surviving result outside the selected span.`);
     }
   }
 }
@@ -631,13 +650,10 @@ function validateToolClosure(
 function mapSurfaceSpanForSources(
   sources: readonly string[],
   beforeNodes: readonly Node[],
-  session: Host,
   state: SessionState,
-  activeCallId?: string,
-  precomputedIndex?: SurfaceIndex,
+  index: SurfaceIndex,
 ): { startSeq: number; endSeq: number } {
   const byId = new Map(beforeNodes.map((n) => [n.id, n]));
-  const index = precomputedIndex ?? buildSurfaceIndex(session, state);
 
   let minPos = Infinity;
   let maxPos = -1;
@@ -655,29 +671,18 @@ function mapSurfaceSpanForSources(
     throw Error('Selected replacement range resolved to an empty DSH surface span.');
   }
 
-  validateToolClosure(index, minPos, maxPos, activeCallId);
-
-  // If the range includes the executing penro_context call, its tool/result will land immediately after.
-  if (activeCallId) {
-    const tailMsg = index.msgBySeq.get(index.order[maxPos]);
-    const callsSelf = dshBlocks(tailMsg).some((b) => b.type === 'tool-call' && String(b.id) === activeCallId);
-    if (callsSelf) {
-      return { startSeq: index.order[minPos], endSeq: -1 };
-    }
-  }
+  validateToolClosure(index, minPos, maxPos);
   return { startSeq: index.order[minPos], endSeq: index.order[maxPos] };
 }
 
 function preflightRequestedChanges(
   changes: unknown,
   beforeNodes: readonly Node[],
-  session: Host,
   state: SessionState,
-  activeCallId: string,
+  index: SurfaceIndex,
 ): void {
   if (!Array.isArray(changes)) return;
   const ids = beforeNodes.map((n) => n.id);
-  const index = buildSurfaceIndex(session, state);
   for (const change of changes) {
     if (!change || typeof change !== 'object' || Array.isArray(change)) continue;
     const record = change as Record<string, unknown>;
@@ -689,35 +694,45 @@ function preflightRequestedChanges(
     const eIdx = ids.indexOf(endId);
     if (sIdx < 0 || eIdx < sIdx) continue; // Let core.replace report its canonical range error.
     const sources = ids.slice(sIdx, eIdx + 1);
-    mapSurfaceSpanForSources(sources, beforeNodes, session, state, activeCallId, index);
+    mapSurfaceSpanForSources(sources, beforeNodes, state, index);
   }
 }
 
-/** Flush queued DSH surfaceOp replacements safely at agent/pre-step (after tool/result settles). */
-export function flushPendingSurfaceCommit(
-  session: Host,
-  state: SessionState,
-  _position: { turn: number; step: number } = { turn: 0, step: 0 },
-): boolean {
-  const pending = state.pendingCommit;
-  if (!pending) return false;
+/** Hosted replacements (including corrections) consume exactly one standalone
+ * assistant call. Its persisted startSeq, not the provider ID, identifies it
+ * across reloads. Log-only tool/call events do not occupy surface positions. */
+function pendingResultSeq(index: SurfaceIndex, pending: PendingSurfaceCommit): number | undefined {
+  const self = pending.edits.filter(edit => !edit.insertAfter && edit.endSeq === -1);
+  if (self.length !== 1 || !callsPenro(index.msgBySeq.get(self[0].startSeq), pending.callId)) return;
+  const ownerPos = index.posBySeq.get(self[0].startSeq);
+  if (ownerPos === undefined) return;
 
-  const initialIndex = buildSurfaceIndex(session, state);
-  const resultMsg = initialIndex.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
-  const resultSeq = resultMsg ? state.seqByMessageId.get(String(resultMsg.id)) : undefined;
+  // Only protected anchors can intervene: they stay on the surface when the
+  // span is partitioned below. Never search past another prompt or batch.
+  for (let pos = ownerPos + 1; pos < index.order.length; pos++) {
+    const seq = index.order[pos];
+    const msg = index.msgBySeq.get(seq);
+    if (isProtectedHostContext(msg)) continue;
+    if (index.ownerPosByResult.get(pos) === ownerPos && String(msg?.toolCallId) === pending.callId && msg?.isError !== true)
+      return seq;
+    return;
+  }
+  // Still at the live tail: keep the pending edits for the result or a retry.
+  throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
+}
 
-  // Preflight every edit BEFORE mutating DSH surface or clearing pendingCommit so a stale/partial plan cannot corrupt state.
+function planSurfaceWrites(index: SurfaceIndex, pending: PendingSurfaceCommit, resultSeq: number): SurfaceWrite[] {
+  const writes: SurfaceWrite[] = [];
+  // Preflight every edit before mutating DSH, including the resolved self span.
   for (const edit of pending.edits) {
     if (edit.insertAfter && edit.summaryNode) continue;
     const endSeq = edit.endSeq === -1 ? resultSeq : edit.endSeq;
-    if (!Number.isSafeInteger(endSeq)) {
-      throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
-    }
-    const sIdx = initialIndex.posBySeq.get(edit.startSeq);
-    const eIdx = initialIndex.posBySeq.get(endSeq!);
+    const sIdx = index.posBySeq.get(edit.startSeq);
+    const eIdx = index.posBySeq.get(endSeq);
     if (sIdx === undefined || eIdx === undefined || eIdx < sIdx) {
       throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
     }
+    validateToolClosure(index, sIdx, eIdx);
   }
 
   let receiptEmitted = false;
@@ -727,16 +742,14 @@ export function flushPendingSurfaceCommit(
         kind: PLUGIN_SOURCE_KIND,
         replacementId: edit.summaryNode.id,
       });
-      const committed = session.append('user/message', msg, { surfaceOp: 'append' });
-      recordEventIndex(state, committed);
+      writes.push({ message: msg });
       continue;
     }
 
-    const index = buildSurfaceIndex(session, state);
     const isSelfEnd = edit.endSeq === -1;
     const endSeq = isSelfEnd ? resultSeq : edit.endSeq;
     let startIdx = index.posBySeq.get(edit.startSeq) ?? -1;
-    const endIdx = index.posBySeq.get(endSeq!) ?? -1;
+    const endIdx = index.posBySeq.get(endSeq) ?? -1;
     if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
       throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
     }
@@ -779,20 +792,14 @@ export function flushPendingSurfaceCommit(
       // so the entire downstream bootstrap KV prefix stays warm (PenroLoop still treats it as covered).
       if (!isLastSeg && seg.length === 1) {
         const msg = index.msgBySeq.get(seg[0]);
-        const len = msg ? textBlocks(msg.content).length : 0;
-        if (len <= 2000) continue;
+        if (msg?.role === 'user' && textBlocks(msg.content).length <= 2000) continue;
       }
-      const surfaceIntent = {
-        surfaceOp: { op: 'replace' as const, startSeq: seg[0], endSeq: seg.at(-1)! },
-        sourceEventSeqs: seg,
-      };
       if (isLastSeg && edit.summaryNode) {
         const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
           kind: PLUGIN_SOURCE_KIND,
           replacementId: edit.summaryNode.id,
         });
-        const committed = session.append('user/message', msg, surfaceIntent);
-        recordEventIndex(state, committed);
+        writes.push({ message: msg, segment: seg });
       } else if (isLastSeg && isSelfEnd && pending.receipt) {
         // Replace the self-consuming penro_context call+result directly with the user/message receipt.
         // Using user/message (never developer/message) keeps agent/pre-step commits 100% valid in DSH v4 logs.
@@ -802,12 +809,10 @@ export function flushPendingSurfaceCommit(
           summary: pending.receipt.slice(0, 120),
           isReceipt: true,
         });
-        const committed = session.append('user/message', receiptMsg, surfaceIntent);
-        recordEventIndex(state, committed);
+        writes.push({ message: receiptMsg, segment: seg });
         receiptEmitted = true;
       } else {
-        const committed = session.append('user/message', makeDeletedTombstone(), surfaceIntent);
-        recordEventIndex(state, committed);
+        writes.push({ message: makeDeletedTombstone(), segment: seg });
       }
     }
   }
@@ -819,9 +824,55 @@ export function flushPendingSurfaceCommit(
       summary: pending.receipt.slice(0, 120),
       isReceipt: true,
     });
-    const committed = session.append('user/message', receiptMsg, { surfaceOp: 'append' });
-    recordEventIndex(state, committed);
+    writes.push({ message: receiptMsg });
   }
+  return writes;
+}
+
+/** Flush queued DSH surfaceOp replacements safely at agent/pre-step (after tool/result settles). */
+export function flushPendingSurfaceCommit(
+  session: Host,
+  state: SessionState,
+  _position: { turn: number; step: number } = { turn: 0, step: 0 },
+): boolean {
+  const pending = state.pendingCommit;
+  if (!pending) return false;
+
+  const index = buildSurfaceIndex(session, state);
+  const stale = pending.adoption && !stagedReplacements.get(state.core)!.canAdopt(pending.adoption.commit);
+  const resultSeq = !stale && !pending.writes ? pendingResultSeq(index, pending) : undefined;
+  if (stale || (!pending.writes && resultSeq === undefined)) {
+    // No result from this batch, or a newer host checkpoint superseded it.
+    state.pendingCommit = undefined;
+    persistStateBestEffort(state);
+    return false;
+  }
+  if (!pending.writes) {
+    // Persist the exact outgoing message IDs before the first append. On a
+    // partial write even the owning call may have disappeared from the surface.
+    const writes = planSurfaceWrites(index, pending, resultSeq!);
+    writePersistedState(state.directory, { ...buildPersistedPayload(state), pendingCommit: { ...pending, writes } });
+    pending.writes = writes;
+  }
+  const published = new Set([...index.msgBySeq.values()].map(m => m.id));
+  for (const { message, segment } of pending.writes) {
+    if (published.has(message.id)) continue;
+    if (segment) {
+      const start = index.posBySeq.get(segment[0]);
+      if (start === undefined || segment.some((seq, i) => index.order[start + i] !== seq))
+        throw Error('DSH surface changed while publishing a replacement.');
+    }
+    const intent = segment ? {
+      surfaceOp: { op: 'replace', startSeq: segment[0], endSeq: segment.at(-1)! }, sourceEventSeqs: segment,
+    } : { surfaceOp: 'append' };
+    recordEventIndex(state, session.append('user/message', message, intent));
+  }
+  if (pending.adoption) {
+    stagedReplacements.get(state.core)!.adopt(pending.adoption);
+    updateNodeCounts(state, state.core.view());
+  }
+  state.noticeKind = '';
+  state.lastAction = pending.receipt.replace(/\s+/g, ' ').slice(0, 48);
   state.pendingCommit = undefined;
   state.lastNoticeSeq = undefined;
   persistStateBestEffort(state);
@@ -897,6 +948,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         persistedTelemetry: persisted.telemetry ?? emptyTelemetry(),
         seqByMessageId: new Map(),
         messageIdBySeq: new Map(),
+        stepBySeq: new Map(),
         pendingCommit: persisted.pendingCommit,
         lastObservedUsageSeq: -1,
         hydrated: false,
@@ -1076,7 +1128,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       if (hasUserPrompt) state.newTurn = true;
 
       // Short-circuit frozen sessions before running full sync/archive I/O.
-      if (state.frozen) {
+      if (state.frozen || state.pendingCommit?.writes) {
+        // Never import a partially published summary as a new raw message.
         return decision;
       }
 
@@ -1187,8 +1240,16 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         flushPendingSurfaceCommit(session, state);
         const before = syncSessionMessages(session, state);
 
+        const callId = String(exec.callId);
+        const surfaceIndex = buildSurfaceIndex(session, state);
+        const tail = exec.parent === undefined ? findOpenCallNode(before, callId) : undefined;
+        const ownerId = tail?.messages?.[0]?.id;
+        const ownerSeq = ownerId === undefined ? undefined : state.seqByMessageId.get(ownerId);
+        const activeSeq = ownerSeq !== undefined && callsPenro(surfaceIndex.msgBySeq.get(ownerSeq), callId)
+          ? ownerSeq : undefined;
+
         if (parsed.action === 'find') {
-          const self = findOpenCallNode(before, String(exec.callId));
+          const self = activeSeq === undefined ? undefined : tail;
           const text = formatLookupText(self?.id, state.core.find(parsed.queries as string[]));
           return {
             status: 'context_lookup',
@@ -1203,24 +1264,22 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           );
         }
 
-        const callId = String(exec.callId);
+        if (!Array.isArray(parsed.changes) || !parsed.changes.length) throw Error('No selected changes');
+        if (activeSeq === undefined) throw Error('Run replace alone as a direct penro_context call in the current DSH step.');
         const changes = parsed.changes as Replacement[];
-        // Preflight DSH surface spans & tool-pair closure BEFORE committing to Penro disk storage.
-        preflightRequestedChanges(changes, before, session, state, callId);
+        preflightRequestedChanges(changes, before, state, surfaceIndex);
 
-        const result = state.core.replace(changes, callId);
-        updateNodeCounts(state, result.messages);
+        const result = stagedReplacements.get(state.core)!.prepare(changes, callId);
         const afterById = new Map(result.messages.map((n) => [n.id, n]));
-        const surfaceIndex = buildSurfaceIndex(session, state);
         const mappedEdits: PendingEdit[] = result.changes.map((edit) => {
           const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
           if (edit.insertAfter) {
             return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
           }
-          const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
+          const span = mapSurfaceSpanForSources(edit.sources, before, state, surfaceIndex);
           return {
             startSeq: span.startSeq,
-            endSeq: span.endSeq,
+            endSeq: span.endSeq === activeSeq ? -1 : span.endSeq,
             replacement: edit.replacement,
             summaryNode,
           };
@@ -1230,10 +1289,14 @@ export function createDshPlugin(defaults: DshOptions = {}) {
           callId,
           edits: mappedEdits,
           receipt: result.receipt,
+          adoption: { commit: result.commit, event: result.event },
         };
-        state.noticeKind = '';
-        state.lastAction = result.receipt.replace(/\s+/g, ' ').slice(0, 48);
-        persistStateBestEffort(state);
+        try {
+          writePersistedState(state.directory, buildPersistedPayload(state));
+        } catch (error) {
+          state.pendingCommit = undefined;
+          throw error;
+        }
         return {
           status: 'replaced',
           commit: result.commit,
