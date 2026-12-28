@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { qualifyModelId } from '../src/policy-types.ts';
 import { PenroLoop, sessionDirectory, type Message } from '../src/spi.ts';
-import { blocks, canonical, projection, type Host } from './omp-messages.ts';
+import { blocks, canonical, isPenroTool, projection, type Host } from './omp-messages.ts';
 import { PiSession } from './pi-session.ts';
 import type { PiOptions } from './pi.ts';
 
@@ -93,7 +93,7 @@ function aligned(sdk: Host, ctx: Host, state: LinearSession) {
   const index = branch.findLastIndex(row => row.type === 'message');
   const message = branch[index]?.message;
   if (message?.role !== 'assistant') return false;
-  const call = blocks(message).find(b => b.type === 'toolCall' && b.name === 'penro_context');
+  const call = blocks(message).find(b => b.type === 'toolCall' && isPenroTool(b.name));
   if (!call) return false;
   const { records, callId } = batch(sdk, ctx, state.core, call.id);
   if (callId !== failed.resultFor || records.length !== state.records.length - 1 ||
@@ -163,13 +163,15 @@ export function sync(sdk: Host, ctx: Host, state: LinearSession, options: PiOpti
   return Object.assign(state, publish(state, ctx, data));
 }
 
-export function pending(sdk: Host, ctx: Host, state: LinearSession, id: string) {
+export function pending(sdk: Host, ctx: Host, state: LinearSession, id: string, name: 'penro_find' | 'penro_replace') {
   const branch: Host[] = ctx.sessionManager.getModelBranchView();
   const index = branch.findLastIndex(row => row.type === 'message' && row.message.role === 'assistant');
-  if (!aligned(sdk, ctx, state) || index < state.openedAt) throw Error('Stale Penro call. Run find again.');
+  const call = index >= 0 && blocks(branch[index].message).find(b => b.type === 'toolCall' && b.id === id);
+  if (!call || !isPenroTool(call.name) || call.name === 'penro_context' || call.name !== name)
+    throw Error(`Run ${name} as a recorded tool call.`);
+  if (!aligned(sdk, ctx, state) || index < state.openedAt) throw Error('Stale Penro call. Run penro_find again.');
   const data = batch(sdk, ctx, state.core, id);
-  const call = branch[index].message.content.find((b: Host) => b.type === 'toolCall' && b.id === id && b.name === 'penro_context');
-  if (!data.callId || !call) throw Error('Run penro_context as a recorded tool call.');
+  if (!data.callId) throw Error(`Run ${name} as a recorded tool call.`);
   state.core.sync(data.records);
   return { key: data.callId, wire: call.arguments, message: branch[index].message };
 }

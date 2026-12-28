@@ -10,10 +10,14 @@ import type { PiOptions } from '../integrations/pi.ts';
 import type { PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
 
+type ToolName = 'penro_find' | 'penro_replace';
+const edit = (id: string, text: string | null = 'blue sample') => ({ start_id: id, end_id: id, text });
+
 async function host(t: TestContext, options: PiOptions = {}) {
   const { workspace } = session(t);
-  let core!: PenroLoop, tool!: Host, command!: Host, serial = 0;
-  const hooks: Record<string, Function> = {}, branch: Host[] = [], tools = ['penro_context'];
+  let core!: PenroLoop, command!: Host, serial = 0;
+  const hooks: Record<string, Function> = {}, branch: Host[] = [], tools = ['penro_find', 'penro_replace'];
+  const registered: Record<string, Host> = {};
   const header: Host = { id: 'one', timestamp: 'initial' };
   const sm = {
     bodyRevision: 0,
@@ -41,7 +45,7 @@ async function host(t: TestContext, options: PiOptions = {}) {
       pi: { getAgentDir: () => workspace, isUserWrittenPrompt: (m: Host) => m.attribution === 'user' },
       on: (name: string, fn: Function) => { hooks[name] = fn; },
       getActiveTools: () => tools,
-      registerTool: (definition: Host) => { tool = definition; },
+      registerTool: (definition: Host) => { registered[definition.name] = definition; },
       registerCommand: (_name: string, definition: Host) => { command = definition; },
     });
     await fire('session_start');
@@ -55,29 +59,33 @@ async function host(t: TestContext, options: PiOptions = {}) {
     const event = structuredClone(sm.buildSessionContext());
     return ((await fire('context', event)) ?? event).messages as Host[];
   };
-  const execute = (args: Host) => tool.execute('wire', args, null, null, ctx);
-  const call = async (args: Host, siblings: Host[] = [], wire = args) => {
-    const message = push('assistant', [{ type: 'toolCall', name: tool.name, id: 'wire', arguments: wire }, ...siblings], {
+  const execute = (name: ToolName, args: Host) => registered[name].execute('wire', args, null, null, ctx);
+  const call = async (name: ToolName, args: Host, wire = args, siblings: Host[] = []) => {
+    const message = push('assistant', [{ type: 'toolCall', name, id: 'wire', arguments: wire }, ...siblings], {
       stopReason: 'toolUse', usage: { input: 200, cacheRead: 50, cacheWrite: 10, output: 30, cost: { total: 0.01 } },
     });
     fire('assistant_message', { message });
     fire('message_end', { message: structuredClone(message) });
-    const result = await execute(args);
-    const receipt = push('toolResult', result.content, { toolCallId: 'wire', toolName: tool.name, details: result.details });
+    const result = await execute(name, args);
+    const receipt = push('toolResult', result.content, { toolCallId: 'wire', toolName: name, details: result.details });
     await fire('turn_end', { message, toolResults: [receipt] });
     return result;
   };
+  const reject = async (name: ToolName, args: Host) => {
+    await assert.rejects(call(name, args));
+    push('toolResult', 'rejected', { toolCallId: 'wire', toolName: name, isError: true });
+  };
   const replace = async () => {
-    const result = await call({ action: 'find', queries: ['one old fact'] });
-    const start_id = result.content[0].text.split('\n')[1].split(' | ')[0];
-    return call({ action: 'replace', changes: [{ start_id, text: 'blue sample' }] });
+    const result = await call('penro_find', { queries: ['one old fact'] });
+    const id = result.content[0].text.split('\n')[1].split(' | ')[0];
+    return call('penro_replace', { changes: [edit(id)] });
   };
   await open();
   push('user', 'previous');
   push('assistant', 'one old fact ' + 'source '.repeat(50) + 'original-only marker ' + 'source '.repeat(50));
   push('user', 'current');
   await fire('agent_end');
-  return { branch, ctx, sm, tools, header, push, call, execute, view, replace, fire, open,
+  return { branch, ctx, sm, tools, registered, header, push, call, reject, execute, view, replace, fire, open,
     core: () => core, run: (s: string) => command.handler(s, ctx),
     history: () => readFileSync(join(core.archive, 'history.txt'), 'utf8') };
 }
@@ -101,56 +109,103 @@ test('linear OMP calls consume just the successful replace, persist the edit and
   assert.equal(h.core().status().local_compaction_count, 1);
   assert.match(h.history(), /one old fact/);
   assert.match(h.core().recover(h.core().view()[1].id)[0].content as string, /one old fact/);
-  const reused = await h.call({ action: 'find', queries: ['blue sample'] });
+  const reused = await h.call('penro_find', { queries: ['blue sample'] });
   assert.match(reused.content[0].text, /self_id: r\d+/);
   assert.equal((await h.view()).at(-1)!.role, 'toolResult');
 });
 
-test('OMP uses only the requested action when a model supplies both arrays', async t => {
-  const h = await host(t), start_id = h.core().view()[1].id;
-  const args = { queries: ['one old fact', 'previous', 'missing'],
-    changes: [{ start_id, text: 'blue sample', correction: false, override: false }] };
-  const found = await h.call(Object.freeze({ action: 'find', ...args }));
+test('find accepts one to eight queries and cannot submit changes', async t => {
+  const h = await host(t), id = h.core().view()[1].id;
+  const queries = ['one old fact', 'previous', 'a', 'b', 'c', 'd', 'e', 'f'];
+  const found = await h.call('penro_find', { queries });
   assert.equal(found.details.status, 'context_lookup');
-  assert.ok(found.content[0].text.includes(`\n${start_id} | `));
+  assert.ok(found.content[0].text.includes(`\n${id} | `));
+  for (const args of [{ queries: [] }, { queries: [...queries, 'g'] }, { queries: [123] },
+    { queries, changes: [edit(id, null)] }, { queries, action: 'find' }]) {
+    await h.reject('penro_find', args);
+  }
   assert.equal(h.core().history().length, 0);
-  const edited = await h.call(Object.freeze({ action: 'replace', ...args }));
-  assert.equal(edited.details.status, 'replaced');
+});
+
+test('replace requires explicit boundaries and text, rejects extras and protects the latest request', async t => {
+  const h = await host(t), start_id = h.core().view()[1].id, latest = h.core().view().at(-1)!.id;
+  const change = edit(start_id, null);
+  for (const invalid of [{ start_id, text: null }, { start_id, end_id: start_id },
+    { ...change, extra: true }, { ...change, override: false }, { ...change, correction: false }]) {
+    await h.reject('penro_replace', { changes: [invalid] });
+  }
+  await h.reject('penro_replace', { changes: [change], queries: ['previous'] });
+  await h.reject('penro_replace', { changes: [change], action: 'replace' });
+  await assert.rejects(h.call('penro_replace', { changes: [edit(latest, null)] }), /Latest user request is protected/);
+  assert.equal(h.core().history().length, 0);
+});
+
+test('explicit null deletes only the selected group and preserves the original on reopen', async t => {
+  const h = await host(t);
+  await h.call('penro_replace', { changes: [edit(h.core().view()[1].id, null)] });
   await h.open();
-  assert.ok(hasSummary(await h.view()));
-  assert.deepEqual(h.core().history(), [edited.details.commit]);
+  const messages = await h.view();
+  assert.deepEqual(messages.slice(0, 2).map(m => m.content), ['previous', 'current']);
+  assert.doesNotMatch(JSON.stringify(messages), /original-only marker/);
+  assert.match(h.history(), /original-only marker/);
 });
 
-test('mixed OMP arguments still reject unknown fields and protect the latest request', async t => {
-  const h = await host(t), start_id = h.core().view().at(-1)!.id;
-  const args = { action: 'replace', queries: ['previous'], changes: [{ start_id, text: null }] };
-  await assert.rejects(h.call({ ...args, extra: true }), /unexpected field/);
-  h.push('toolResult', 'unexpected field', { toolCallId: 'wire', toolName: 'penro_context', isError: true });
-  await assert.rejects(h.call(args), /Latest user request is protected/);
-  assert.equal(h.core().history().length, 0);
-});
-
-test('explicit false experimental flags allow replace with recorded public text, not expanded secrets', async t => {
-  const h = await host(t), start_id = h.core().view()[1].id;
-  const args = (text: string) => ({ action: 'replace', changes: [{ start_id, text, correction: false, override: false }] });
-  await h.call(args('private expansion'), [], args('public token'));
+test('replace uses recorded public text, not expanded secrets', async t => {
+  const h = await host(t), id = h.core().view()[1].id;
+  await h.call('penro_replace', { changes: [edit(id, 'private expansion')] }, { changes: [edit(id, 'public token')] });
   assert.match((await h.view())[1].content, /<penro_summary[^>]*>.*public token/s);
   assert.doesNotMatch(h.history(), /private expansion/);
 });
 
-test('the default preset rejects an enabled override without writing', async t => {
-  const h = await host(t), start_id = h.core().view()[1].id;
-  const change = { start_id, text: 'blue sample', correction: false, override: true };
-  await assert.rejects(h.call({ action: 'replace', changes: [change] }), /Invalid range/);
+test('a recorded find cannot authorize replace even with matching ID and arguments', async t => {
+  const h = await host(t), args = { changes: [edit(h.core().view()[1].id)] };
+  h.push('assistant', [{ type: 'toolCall', name: 'penro_find', id: 'wire', arguments: args }], { stopReason: 'toolUse' });
+  await assert.rejects(h.execute('penro_replace', args), /recorded/i);
   assert.equal(h.core().history().length, 0);
+});
+
+test('switching presets changes the available rewrite modes', async t => {
+  const h = await host(t), id = h.core().view()[1].id;
+  const write = (change: Host) => h.call('penro_replace', { changes: [change] });
+  const expectFields = (schema: Host, ...names: string[]) => {
+    const expected = new Set(names);
+    assert.deepEqual(new Set(Object.keys(schema.properties)), expected);
+    assert.deepEqual(new Set(schema.required), expected);
+    assert.equal(schema.additionalProperties, false);
+  };
+  const item = () => h.registered.penro_replace.parameters.properties.changes.items;
+  expectFields(h.registered.penro_find.parameters, 'queries');
+  expectFields(h.registered.penro_replace.parameters, 'changes');
+  expectFields(item(), 'start_id', 'end_id', 'text');
+  await h.reject('penro_replace', { changes: [{ ...edit(id), mode: 'replace' }] });
+  await h.run('preset experimental');
+  expectFields(item(), 'start_id', 'end_id', 'text', 'mode');
+  await h.reject('penro_replace', { changes: [edit(id)] });
+  await write({ ...edit(id), mode: 'replace' });
+  const summary = h.core().view()[1];
+  const revision = edit(summary.id, 'corrected blue sample with additional detail');
+  await h.reject('penro_replace', { changes: [{ ...revision, mode: 'replace' }] });
+  await write({ ...revision, mode: 'correction' });
+  assert.equal(h.core().view()[1].text, summary.text);
+  const projected = await h.view();
+  assert.match(projected.at(-2)!.content, /Correction.*corrected blue sample/);
+  assert.match(projected.at(-1)!.content, /penro_receipt/);
+  await write({ ...revision, mode: 'override' });
+  assert.match(h.core().view()[1].text!, /^corrected blue sample/);
+  await h.run('preset paper-v1');
+  expectFields(item(), 'start_id', 'end_id', 'text');
+  const deletion = edit(h.core().view()[1].id, null);
+  await h.reject('penro_replace', { changes: [{ ...deletion, mode: 'replace' }] });
+  await write(deletion);
+  assert.ok(!h.core().view().some(node => node.id === deletion.start_id));
 });
 
 test('a parallel call cannot consume a pending sibling, nor replay on reopen', async t => {
   const h = await host(t);
-  const args = { action: 'replace', changes: [{ start_id: h.core().view()[1].id, text: 'hidden' }] };
-  await assert.rejects(h.call(args, [{ type: 'toolCall', name: 'bash', id: 'also', arguments: {} }]), /alone/);
+  const args = { changes: [edit(h.core().view()[1].id, 'hidden')] };
+  await assert.rejects(h.call('penro_replace', args, args, [{ type: 'toolCall', name: 'bash', id: 'also', arguments: {} }]), /alone/);
   await h.open();
-  await assert.rejects(h.execute(args), /Stale/);
+  await assert.rejects(h.execute('penro_replace', args), /Stale/);
   assert.match((await h.view())[1].content, /one old fact/);
   assert.equal(h.core().history().length, 0);
 });
@@ -158,25 +213,24 @@ test('a parallel call cannot consume a pending sibling, nor replay on reopen', a
 for (const first of ['agent_start', 'execute', 'changed prefix', 'changed call', 'successful result']) {
   test(`OMP retry only reopens the exact failed solo Penro call: ${first}`, async t => {
     const h = await host(t);
-    const args = { action: 'replace', changes: [{ start_id: h.core().view()[1].id, text: 'blue sample',
-      correction: false, override: false }] };
-    const call: Host = { type: 'toolCall', name: 'penro_context', id: 'wire', arguments: args };
+    const args = { changes: [edit(h.core().view()[1].id)] };
+    const call: Host = { type: 'toolCall', name: 'penro_replace', id: 'wire', arguments: args };
     h.push('assistant', [call], { stopReason: 'toolUse', usage: { input: 200, output: 30 } });
-    h.push('toolResult', 'prior result', { toolCallId: 'wire', toolName: 'penro_context', isError: first !== 'successful result' });
+    h.push('toolResult', 'prior result', { toolCallId: 'wire', toolName: 'penro_replace', isError: first !== 'successful result' });
     await h.fire('agent_end');
     const prior = h.core().archive;
     await h.open();
     h.branch.pop();
     if (first === 'changed prefix') h.branch[1].message.content = 'unrelated source';
-    if (first === 'changed call') call.arguments = { ...args, changes: [{ start_id: 'r000001', text: null }] };
+    if (first === 'changed call') call.arguments = { changes: [edit('r000001', null)] };
     if (first === 'agent_start') await h.fire('agent_start');
     if (first !== 'agent_start' && first !== 'execute') {
-      await assert.rejects(h.execute(call.arguments), /Stale/);
+      await assert.rejects(h.execute('penro_replace', call.arguments), /Stale/);
       assert.equal(h.core().history().length, 0);
       return;
     }
-    const result = await h.execute(args);
-    h.push('toolResult', result.content, { toolCallId: 'wire', toolName: 'penro_context', details: result.details });
+    const result = await h.execute('penro_replace', args);
+    h.push('toolResult', result.content, { toolCallId: 'wire', toolName: 'penro_replace', details: result.details });
     assert.ok(hasSummary(await h.view()));
     assert.equal(h.core().status().requests, 0);
     await h.open();
@@ -268,6 +322,7 @@ test('native compaction preserves the provider envelope and links the original p
   const native = h.core().view()[0];
   assert.equal(native.text, saved.summary);
   assert.deepEqual(h.core().sources(native.id).map(m => m.id), ['m1:0', 'm2:0']);
+  await assert.rejects(h.call('penro_replace', { changes: [edit(native.id, null)] }), /native summary/);
 });
 
 for (const kind of ['aside', 'btw']) {
@@ -306,6 +361,27 @@ test('restored raw history over the budget stops before replay, not during an id
   assert.equal((await h.view()).at(-1)!.content, 'current');
 });
 
+function checkGuidance(text: string) {
+  assert.match(text, /\bpenro_find\b/);
+  assert.match(text, /\bpenro_replace\b/);
+  assert.doesNotMatch(text, /penro_context/);
+}
+
+test('find alone reads history without advertising or authorizing compaction', async t => {
+  const h = await host(t);
+  h.tools.pop();
+  const prompt = await h.fire('before_agent_start', { systemPrompt: [] });
+  assert.doesNotMatch(prompt?.systemPrompt.join(' ') ?? '', /penro_replace/);
+  h.push('assistant', 'evidence '.repeat(12000));
+  h.push('user', 'next');
+  h.fire('assistant_message', { message: { role: 'assistant', usage: { input: 108000, output: 1 }, timestamp: 9 } });
+  assert.equal((await h.view()).at(-1)!.content, 'next');
+  const found = await h.call('penro_find', { queries: ['one old fact'] });
+  assert.equal(found.details.status, 'context_lookup');
+  await assert.rejects(h.call('penro_replace', { changes: [edit(h.core().view()[1].id)] }), /unavailable/);
+  assert.equal(h.core().history().length, 0);
+});
+
 test('pressure and authorization follow the active model; retry the same notice, not a side request', async t => {
   const h = await host(t);
   Object.assign(h.ctx.model, { provider: 'openai', id: 'gpt-6.2-sol' });
@@ -325,15 +401,18 @@ test('pressure and authorization follow the active model; retry the same notice,
   const first = await send();
   assert.match(first.instructions, /Context space is low/);
   assert.doesNotMatch(first.instructions, /hidden-hint/);
+  checkGuidance(first.instructions);
   assert.deepEqual(await send(), first);
   h.tools.length = 0;
   assert.equal(await send(), undefined);
   assert.equal(await h.fire('before_agent_start', { systemPrompt: [] }), undefined);
-  await assert.rejects(h.execute({ action: 'find', queries: ['thing'] }), /unavailable/);
-  h.tools.push('penro_context');
+  await assert.rejects(h.execute('penro_find', { queries: ['thing'] }), /unavailable/);
+  h.tools.push('penro_find', 'penro_replace');
   h.ctx.model.api = 'cursor-agent';
   assert.equal(await h.fire('before_agent_start', { systemPrompt: [] }), undefined);
-  assert.deepEqual(h.tools, ['penro_context']);
+  assert.deepEqual(h.tools, ['penro_find', 'penro_replace']);
+  await assert.rejects(h.execute('penro_find', { queries: ['thing'] }), /unavailable/);
+  await assert.rejects(h.execute('penro_replace', { changes: [edit(h.core().view()[1].id)] }), /unavailable/);
 });
 
 for (const delivery of ['context', 'Codex instructions', 'declined Codex instructions']) {
@@ -348,8 +427,6 @@ for (const delivery of ['context', 'Codex instructions', 'declined Codex instruc
     h.fire('assistant_message', { message: { role: 'assistant', usage: { input: 108000, output: 1 }, timestamp: 9 } });
     await h.fire('before_agent_start', { systemPrompt: [] });
     const tail = (await h.view()).at(-1)!;
-    const replace = (start_id: string) => h.call({ action: 'replace',
-      changes: [{ start_id, text: 'blue sample', correction: false, override: false }] });
     const declined = delivery === 'declined Codex instructions';
     let sent;
     if (delivery !== 'context') {
@@ -361,16 +438,17 @@ for (const delivery of ['context', 'Codex instructions', 'declined Codex instruc
     } else assert.equal(tail.role, 'user');
     if (declined) {
       assert.equal(sent, undefined);
-      await assert.rejects(replace(stale), /History changed/);
+      await assert.rejects(h.call('penro_replace', { changes: [edit(stale)] }), /History changed/);
       assert.equal(h.core().history().length, 0);
-      h.push('toolResult', 'History changed', { toolCallId: 'wire', toolName: 'penro_context', isError: true });
+      h.push('toolResult', 'History changed', { toolCallId: 'wire', toolName: 'penro_replace', isError: true });
       await h.replace();
     } else {
       const notice = delivery === 'context' ? tail.content : sent.instructions;
       assert.match(notice, /<penro_notice>[\s\S]*Current context map/);
       const work = /^(r\d+)  work  /m.exec(notice);
+      checkGuidance(notice);
       assert.ok(work);
-      await replace(work[1]);
+      await h.call('penro_replace', { changes: [edit(work[1])] });
     }
     assert.ok(hasSummary(await h.view()));
     await h.open();
@@ -404,6 +482,7 @@ test('Pi options, presets, native settings, footer and panel apply in the active
   const { systemPrompt } = await h.fire('before_agent_start', { systemPrompt: ['main', 'project'] });
   assert.deepEqual(systemPrompt.slice(0, 2), ['main', 'project']);
   assert.ok(systemPrompt[2].includes(h.core().fidelityContract));
+  checkGuidance(systemPrompt[2]);
   await h.run('preset experimental');
   assert.equal(h.core().preset, 'experimental');
   let footer = '', widget: string[] | undefined;

@@ -5,6 +5,10 @@ import { ompArguments, replacesPrefix, retainedBudget } from './omp-compat.ts';
 import { publicMessage } from './pi.ts';
 
 export type Host = Record<string, any>;
+export function isPenroTool(name: string) {
+  return name === 'penro_find' || name === 'penro_replace' || name === 'penro_context';
+}
+
 export function blocks(m: Host): Host[] {
   return Array.isArray(m.content) ? m.content : [];
 }
@@ -150,16 +154,17 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
         if (rows[j] && r.role === 'toolResult' && !transient(r)) local.set(r.toolCallId, r);
       }
       const all = calls(row.message);
-      const solo = all.length === 1 && all[0].name === 'penro_context' ? all[0] : undefined;
+      const solo = all.length === 1 && (all[0].name === 'penro_replace' || all[0].name === 'penro_context') ? all[0] : undefined;
       const result = solo && local.get(solo.id), args = solo?.arguments;
       if (row === pending) {
         scoped = callKey(id, callId!);
         frame = row.message;
       }
       if (solo && result && !result.isError && (!result.details?.status || result.details.status === 'replaced')) {
-        const collapsed = args && !Object.keys(args).length;
+        const collapsed = solo.name === 'penro_context' && args && !Object.keys(args).length;
         const saved = Object.hasOwn(receipts, callKey(id, solo.id));
-        if (args?.action === 'replace' || (collapsed && (saved || result.details?.status === 'replaced'))) {
+        if (solo.name === 'penro_replace' || args?.action === 'replace' ||
+            (collapsed && (saved || result.details?.status === 'replaced'))) {
           if (saved) verified = result;
           else stale = result;
         }
@@ -180,8 +185,15 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
       record.calls = calls(frame).map(b => {
         const key = callKey(id, b.id), output = local.get(b.id);
         if (output) results.set(output, key);
-        const args = ompArguments(b.name, b.arguments, output?.details);
-        record.callContents![key] = args === b.arguments ? contents[b.id] : `${b.name} ${JSON.stringify(args)}`;
+        // Only core metadata uses the old dialect. Keep the wire name and arguments in the digest.
+        if (isPenroTool(b.name) && b.name !== 'penro_context') {
+          const { action: _, ...args } = b.arguments ?? {};
+          const action = b.name === 'penro_find' ? 'find' : 'replace';
+          record.callContents![key] = `penro_context ${JSON.stringify({ action, ...args })}`;
+        } else {
+          const args = ompArguments(b.name, b.arguments, output?.details);
+          record.callContents![key] = args === b.arguments ? contents[b.id] : `${b.name} ${JSON.stringify(args)}`;
+        }
         return key;
       });
       records.push(record);
@@ -209,13 +221,15 @@ function key(m: Host) {
   return `${m.timestamp}:${m.role}:${m.customType ?? m.toolCallId ?? m.fromId ?? ''}`;
 }
 function matches(m: Host, original: Host, change?: Crop) {
-  if (m === original || m.role === 'toolResult') return true;
+  if (m === original) return true;
+  if (m.role === 'toolResult') return m.toolName === original.toolName;
   if (m.role === 'assistant') {
     const wire = calls(m);
     if (wire.length) {
-      const ids = calls(change?.before ?? original);
-      if (!change) return wire.length === ids.length && wire.every((b, i) => b.id === ids[i].id);
-      return wire.every(b => ids.some(c => c.id === b.id)) && calls(change.after).every(c => wire.some(b => b.id === c.id));
+      const recorded = calls(change?.before ?? original);
+      const same = (a: Host, b: Host) => a.id === b.id && a.name === b.name;
+      if (!change) return wire.length === recorded.length && wire.every((b, i) => same(b, recorded[i]));
+      return wire.every(b => recorded.some(c => same(b, c))) && calls(change.after).every(c => wire.some(b => same(b, c)));
     }
     if (change) return isDeepStrictEqual(crop(m, change.keep).content, change.after.content);
   }

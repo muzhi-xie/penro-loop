@@ -14,6 +14,8 @@ function unexpectedSource(id: string): never {
   throw Error(`Unexpected summary ${id}`);
 }
 const edit = { type: 'toolCall', id: 'wire', name: 'penro_context', arguments: { action: 'replace', text: 'old edit' } };
+const replace = { ...edit, name: 'penro_replace', arguments: { changes: [{ start_id: 'r1', end_id: 'r1', text: null }] } };
+const find = { ...edit, name: 'penro_find', arguments: { queries: ['earlier'] } };
 const read = { type: 'toolCall', id: 'wire', name: 'read', arguments: { path: 'src/index.ts:10-20' } };
 const success = { role: 'toolResult', toolCallId: 'wire', content: 'done', timestamp: 40 };
 
@@ -58,7 +60,7 @@ test('OMP resolves rebuilt custom envelopes, keeps native and interrupted contro
 test('OMP uses the scoped retained window and the complete pending batch, namespacing reused wire IDs', () => {
   const failure = { ...success, isError: true, timestamp: 20 };
   const messages = [{ role: 'user', content: 'expired' }, { role: 'assistant', content: [read] }, failure,
-    { role: 'assistant', content: [edit] }, success, { role: 'assistant', content: [edit, { ...read, id: 'other' }] }];
+    { role: 'assistant', content: [edit] }, success, { role: 'assistant', content: [find, { ...read, id: 'other' }] }];
   const scoped = { ...sdk, findScopedSettings: () => ({ rawValue: () => 2048 }) };
   const { sessionManager } = context(messages);
   const model = { id: 'model' };
@@ -72,15 +74,53 @@ test('OMP uses the scoped retained window and the complete pending batch, namesp
   assert.equal(matched, 1);
   assert.deepEqual(records[4].calls, ['m5:0:wire', 'm5:0:other']);
   assert.equal(records[0].callContents?.['m1:0:wire'], 'read {"path":"src/index.ts"}');
+  assert.equal(records[4].callContents?.['m5:0:wire'], 'penro_context {"action":"find","queries":["earlier"]}');
   assert.equal(read.arguments.path, 'src/index.ts:10-20');
   assert.equal(records[1].resultFor, 'm1:0:wire');
   assert.equal(records[3].content, '<penro_receipt>edited</penro_receipt>');
   assert.equal(originals.get(records[3].id), success);
 });
 
+test('OMP normalizes only core call metadata, keeping split and legacy calls distinct for replay', () => {
+  const legacy = { ...edit, arguments: { action: 'replace', ...replace.arguments } };
+  const messages = [legacy, replace].flatMap((call, i) => [
+    { role: 'assistant', timestamp: i, content: [call] },
+    { ...success, toolName: call.name, timestamp: i + 1 },
+  ]);
+  const before = structuredClone(messages);
+  const { records, originals, matched } = canonical(sdk, context(messages), { 'm0:0:wire': 'first', 'm2:0:wire': 'second' });
+  assert.equal(matched, 2);
+  const metadata = `penro_context ${JSON.stringify(legacy.arguments)}`;
+  for (const [i, call] of [[0, legacy], [2, replace]] as const) {
+    assert.equal(records[i].callContents?.[`m${i}:0:wire`], metadata);
+    assert.deepEqual(records[i].content, [{ type: 'tool_call', name: call.name, arguments: call.arguments }]);
+  }
+  const view = projection(originals, [raw(...records)], unexpectedSource)(structuredClone(messages));
+  assert.deepEqual(view.map(m => m.content), [[legacy], '<penro_receipt>first</penro_receipt>',
+    [replace], '<penro_receipt>second</penro_receipt>']);
+  assert.deepEqual(messages, before);
+});
+
+test('collapsed split calls use their name, even with reused IDs, timestamps and misleading receipt details', () => {
+  const exchange = (name: string) => [
+    { role: 'assistant', timestamp: 10, content: [{ ...edit, name, arguments: {} }] },
+    { ...success, toolName: name, details: { status: 'replaced' } },
+  ];
+  const lookup = exchange('penro_find'), messages = [...exchange('penro_replace'), ...lookup];
+  const { records, originals, matched } = canonical(sdk, context(messages), { 'm2:0:wire': 'wrong' });
+  assert.equal(matched, 0);
+  assert.equal(records[0].callContents?.['m2:0:wire'], 'penro_context {"action":"find"}');
+  assert.equal(records[1].resultFor, 'm2:0:wire');
+  const render = projection(originals, [raw(...records)], unexpectedSource);
+  assert.deepEqual(render(structuredClone(lookup)), lookup);
+  const saved = canonical(sdk, context(messages), { 'm0:0:wire': 'saved' });
+  assert.equal(saved.matched, 1);
+  assert.equal(saved.records[1].content, '<penro_receipt>saved</penro_receipt>');
+});
+
 test('OMP suppresses stale successful solo replacements, preserving unrelated prose and non-successes', () => {
   const call = { role: 'assistant', content: [edit], stopReason: 'toolUse' };
-  const mixed = { ...call, content: [{ type: 'text', text: 'independent', textSignature: 'bound' }, edit],
+  const mixed = { ...call, content: [{ type: 'text', text: 'independent', textSignature: 'bound' }, replace],
     providerPayload: { replay: 'stale payload' } };
   const note = { role: 'custom', customType: 'status', content: 'status' };
   const messages = [{ role: 'user', content: 'ask' }, call, success, mixed, note, structuredClone(success)];
@@ -97,8 +137,10 @@ test('OMP suppresses stale successful solo replacements, preserving unrelated pr
   const collapsed = { ...call, content: [{ ...edit, arguments: {} }] };
   const replaced = { ...success, details: { status: 'replaced' } };
   assert.deepEqual(canonical(sdk, context([collapsed, replaced]), {}).records, []);
+  assert.deepEqual(canonical(sdk, context([{ ...call, content: [{ ...replace, arguments: {} }] }, success]), {}).records, []);
   for (const keep of [[call], [call, { ...success, isError: true }], [lookup, success], [parallel, success],
-    [collapsed, { ...replaced, isError: true }], [lookup, replaced]]) {
+    [collapsed, { ...replaced, isError: true }], [lookup, replaced], [{ ...call, content: [find] }, replaced],
+    [{ ...call, content: [replace] }, { ...success, isError: true }]]) {
     const retained = canonical(sdk, context(keep), { 'm0:0:wire': 'old' }, 'wire');
     assert.equal(retained.matched, 0);
     assert.equal(retained.records[0].calls?.[0], 'm0:0:wire');
