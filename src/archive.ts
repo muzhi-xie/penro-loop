@@ -283,6 +283,7 @@ export function replaceRanges(
   callId: string | undefined,
   measure: (chosen: Group[], text: string | null) => void,
   preset: Preset = resolvePreset(),
+  defer = false,
 ) {
   if (!Array.isArray(changes) || !changes.length) throw Error('No selected changes');
   const root = core.storage.directory,
@@ -327,7 +328,7 @@ export function replaceRanges(
   });
   if (preset === 'experimental' && validated.some((v) => v.correction)) {
     if (validated.length !== 1) throw Error('Append one correction at a time');
-    return core.appendCorrection(validated[0].base.start_id, validated[0].text!, callId);
+    return core.appendCorrection(validated[0].base.start_id, validated[0].text!, callId, defer);
   }
   if (preset === 'paper-v1') {
     for (const { chosen, text } of validated) measure(chosen, text);
@@ -422,7 +423,7 @@ export function replaceRanges(
       return { ...base, replacement_markdown: markdown };
     });
     if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
-    return core.replace(edits, undefined, callId, '', false, false);
+    return core.replace(edits, undefined, callId, '', false, false, defer);
   } catch (error) {
     for (const path of created) unlinkSync(path);
     throw error;

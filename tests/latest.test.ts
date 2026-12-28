@@ -581,6 +581,9 @@ test('buildTransientNotice skips context map work when shouldNotify is false and
   // Only toPolicyNodes should run (120 nodes); map building and iterative trimming must not execute.
   assert.ok(estimatorCalls <= 125, `expected <= 125 estimator calls when !shouldNotify, got ${estimatorCalls}`);
 
+  // Time repeated-run encoding, not lazy construction of the o200k vocabulary.
+  // Use different text so the measured input still misses the estimate cache.
+  estimateTextTokens('warm up');
   const t0 = performance.now();
   const repTokens = estimateTextTokens('A'.repeat(8192));
   const elapsedMs = performance.now() - t0;

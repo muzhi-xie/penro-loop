@@ -21,7 +21,7 @@ type Event =
   | { kind: 'original'; id: string; key: string }
   | { kind: 'live'; value: Live }
   | { kind: 'version'; value: Version }
-  | { kind: 'adopt'; version: string };
+  | { kind: 'adopt'; version?: string; restaged?: string };
 
 export class Storage {
   readonly directory: string;
@@ -30,7 +30,9 @@ export class Storage {
   private saved = new Map<string, Version>();
   private live: Live | undefined;
   private liveHistory: Live[] = [];
+  private readonly historicalPrefixes = new Set<string>();
   private active: string | undefined;
+  private restaged: string | undefined;
   private sequence = 0;
   private lastVersion = 0;
 
@@ -50,15 +52,25 @@ export class Storage {
 
   private accept(event: Event): void {
     this.sequence++;
-    if (event.kind === 'fact') this.facts.set(event.key, event.node);
-    else if (event.kind === 'original') this.originals.set(event.id, event.key);
+    if (event.kind === 'fact') {
+      this.facts.set(event.key, event.node);
+      // A native checkpoint can seal a still-pending tail before any later
+      // live message. Replaying facts must pin it on reload and on fork too.
+      if (event.node.hostKey) for (const id of event.node.sources) this.historicalPrefixes.add(id);
+    } else if (event.kind === 'original') this.originals.set(event.id, event.key);
     else if (event.kind === 'version') {
       this.saved.set(event.value.id, event.value);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
-    } else if (event.kind === 'adopt') this.active = event.version;
-    else {
+    } else if (event.kind === 'adopt') {
+      this.active = event.version;
+      this.restaged = event.restaged;
+    } else {
       this.live = event.value;
       this.liveHistory.push(event.value);
+      // Once a later group has followed this fact, upgrading it in place would
+      // also change the past reconstructed by baseThrough() on another branch.
+      const base = event.value.base;
+      for (let i = 0; i + 1 < base.length; i++) this.historicalPrefixes.add(base[i]);
     }
   }
 
@@ -163,6 +175,35 @@ export class Storage {
     return id;
   }
 
+  /** Convert an eager hosted edit back to a candidate before opening the runtime.
+   * Keep the live originals and reserved IDs, including for the first edit (no
+   * parent). The journal also identifies the candidate if sidecar migration is
+   * interrupted between the two durable writes. */
+  restageLegacyEdit(session: string, owner: string, callId: string, receipt: string, replacements: (string | null)[]) {
+    const commit = this.restaged ?? this.active;
+    const version = commit && this.saved.get(commit);
+    if (!version || version.meta.session !== session || version.meta.receipts?.[callId] !== receipt) return;
+    // A later checkpoint can inherit the same receipt. Require the exact new
+    // edit batch and its standalone assistant message, not just a provider ID.
+    const prior = version.parent ? this.saved.get(version.parent)!.meta.edits.length : 0;
+    const edits = version.meta.edits.slice(prior);
+    const self = edits.at(-1);
+    if (!self || self.sources.length !== 1 || edits.length !== replacements.length ||
+        edits.some((edit, i) => edit.replacement !== replacements[i])) return;
+    const node = this.facts.get(version.refs[self.sources[0]]);
+    const message = node?.messages?.[0];
+    if (node?.complete || node?.messages?.length !== 1 || message?.id !== owner ||
+        message.calls?.length !== 1 || message.calls[0] !== callId) return;
+    if (!this.restaged) this.appendEvents([{ kind: 'adopt', version: version.parent, restaged: version.id }]);
+    this.publishCache(session);
+    return version.id;
+  }
+
+  canAdopt(commit: string): boolean {
+    const version = this.saved.get(commit);
+    return !!version && version.parent === this.active;
+  }
+
   activate(commit: string): void {
     const value = this.saved.get(commit);
     if (!value) throw new Error(`Unknown saved version: ${commit}`);
@@ -203,6 +244,23 @@ export class Storage {
       prior = version;
     }
     return prior;
+  }
+
+  /** Associate edits with their original transaction, including legacy logs.
+   * A thin fork may only know that several edits arrived in the same seed. */
+  editBatches(state: State): Map<number, string> {
+    const batches = new Map<number, string>();
+    let i = 0;
+    for (const id of this.chain(state.commit)) {
+      const { nextId } = this.saved.get(id)!.meta;
+      while (i < state.edits.length && state.edits[i].order < nextId)
+        batches.set(state.edits[i++].order, id);
+    }
+    return batches;
+  }
+
+  canExtend(id: string): boolean {
+    return !this.historicalPrefixes.has(id);
   }
 
   baseThrough(id: string): string[] {

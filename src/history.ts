@@ -15,9 +15,15 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     const matches = Object.values(state.nodes).filter((node) =>
       node.messages?.some((message) => message.id === id),
     );
-    const node = matches.find((node) =>
-      node.messages?.some((message) => message.id === id && !message.calls?.length),
+    const eligible = matches.filter((node) =>
+      node.messages?.some((message) => message.id === id && !message.calls?.length &&
+        !(Array.isArray(message.content) && message.content.some(block => block.type === 'tool_call'))),
     );
+    // A retry may first have been part of an open batch. Once a later
+    // assistant starts, the same entry becomes a standalone completed group.
+    const base = new Set(state.base);
+    const endpoints = eligible.filter(n => n.complete && n.messages!.at(-1)!.id === id);
+    const node = endpoints.find(n => base.has(n.id)) ?? endpoints.at(-1) ?? eligible[0];
     if (!node && matches.length)
       throw new Error(
         'This assistant message starts tool calls. Choose a completed tool-result message or its current pair ID as the history boundary.',
@@ -29,16 +35,23 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       );
     id = node.id;
   }
-  if (!state.nodes[id].complete) throw new Error('Select a completed message or complete tool group.');
+  // Older projections could omit unmatched call IDs while retaining the tool
+  // blocks. Never use such a partial revision as a completed fork boundary.
+  if (!state.nodes[id].complete || state.nodes[id].messages?.some(m =>
+    Array.isArray(m.content) && m.content.filter(b => b.type === 'tool_call').length > (m.calls?.length ?? 0)))
+    throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
     const commit = storage.versionAtNode(id, false);
     const prior = commit ? storage.readVersion(commit) : undefined;
-    if (prior) Object.assign(state.nodes, prior.nodes);
+    // Prior edits belong to the snapshot, but the raw prefix may have
+    // completed a pending tail since then. Do not rewind those facts.
+    if (prior) for (const [key, node] of Object.entries(prior.nodes)) state.nodes[key] ??= node;
     state.base = storage.baseThrough(id);
     state.edits = prior?.edits ?? [];
     state.omittedCalls = prior?.omittedCalls;
     state.receipts = prior?.receipts;
+    state.receiptByMessage = prior?.receiptByMessage;
     state.commit = prior?.commit;
   } else if (!point.commit) {
     const commit = storage.versionAtNode(id, true);
@@ -60,23 +73,72 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   const last = state.base.findLastIndex((source) => needed.has(source));
   state.base = state.base.slice(0, last + 1);
   state.edits = state.edits.filter((edit) => !edit.insertAfter || (edit.replacement && needed.has(edit.replacement)));
-  const selected = retainedState(state);
+  const selected = retainedState(state, storage);
   const replay = currentIds(selected);
   if (replay.length !== prefix.length || replay.some((node, i) => node !== prefix[i]))
     throw Error('Cannot isolate the selected historical prefix.');
   return selected;
 }
 
-/** Copy only the selected past and its sources; the parent's future stays there. */
-export function retainedState(state: State): State {
-  let flow = [...state.base];
-  const edits: Edit[] = [];
+/** Only a directly edited pending call can own a legacy receipt. A hosted
+ * correction replaces that call with text instead of deleting it. */
+export function ownedReceipts(state: State): Record<string, string> {
+  const receipts = Object.assign(Object.create(null), state.receiptByMessage);
+  // A legacy call-keyed entry belongs to the last hosted edit for that ID.
+  // Resolve against the full history, never just the subset kept by a fork.
+  const last = new Map<string, string>();
   for (const edit of state.edits) {
-    const next = applyEdit(flow, edit);
-    if (next === flow) continue;
-    flow = next;
-    edits.push(edit);
+    if (edit.insertAfter || (edit.replacement && state.nodes[edit.replacement].hostKey)) continue;
+    for (const id of edit.sources) {
+      const node = state.nodes[id];
+      const first = node.messages?.[0];
+      if (!node.complete && node.messages?.length === 1 && first?.calls?.length === 1)
+        last.set(first.calls[0], first.id);
+    }
   }
+  for (const [call, id] of last) {
+    if (Object.hasOwn(state.receipts ?? {}, call)) receipts[id] ??= state.receipts![call];
+  }
+  return receipts;
+}
+
+const directorySuffix = /\n<penro_directory>\n[\s\S]*\n<\/penro_directory>$/;
+
+// A thin fork can coalesce several transactions into one seed. Keep the
+// recipient on retained deletions so a descendant need not guess it again.
+type ForkEdit = Edit & { directoryRecipient?: string | null };
+
+function directoryRecipients(state: State, storage?: Storage) {
+  const batches = storage?.editBatches(state);
+  // Older thin forks can lack the original transactions. Where the version
+  // chain has a gap (or no storage), conservatively keep all possible targets.
+  const ambiguous = new Set<string | undefined>([undefined]);
+  if (state.origin && storage) {
+    let previous = 0;
+    for (const version of storage.versions()) {
+      const number = Number(version.slice(1));
+      if (number !== previous + 1) ambiguous.add(version);
+      previous = number;
+    }
+  }
+  // replaceRanges appends all deleted entries to the first non-null change
+  // in request order, not necessarily the first summary in the kept prefix.
+  const primary = new Map<string | undefined, string[]>();
+  for (const edit of state.edits) {
+    if (!edit.replacement || edit.insertAfter) continue;
+    const batch = batches?.get(edit.order);
+    const ids = primary.get(batch);
+    if (!ids) primary.set(batch, [edit.replacement]);
+    else if (ambiguous.has(batch)) ids.push(edit.replacement);
+  }
+  return (edit: ForkEdit) => {
+    if (edit.directoryRecipient !== undefined) return edit.directoryRecipient ? [edit.directoryRecipient] : [];
+    return primary.get(batches?.get(edit.order)) ?? [];
+  };
+}
+
+/** Copy only the selected past and its sources; the parent's future stays there. */
+export function retainedState(state: State, storage?: Storage): State {
   const keep = new Set<string>();
   function include(id: string): void {
     if (keep.has(id)) return;
@@ -84,17 +146,80 @@ export function retainedState(state: State): State {
     state.nodes[id].sources.forEach(include);
   }
   state.base.forEach(include);
-  edits.forEach((edit) => {
-    edit.sources.forEach(include);
+  let flow = [...state.base];
+  const edits: ForkEdit[] = [];
+  const clipped = new Set<number>();
+  for (const edit of state.edits) {
+    const next = applyEdit(flow, edit);
+    if (next === flow) {
+      // A host can put a published summary (or a later fold of it) directly
+      // in the base. Keep its otherwise inert creation edit for directory
+      // provenance, including when a descendant fork clips the deletion.
+      if (edit.replacement && !edit.insertAfter && keep.has(edit.replacement)) {
+        const node = state.nodes[edit.replacement];
+        if (!node.hostKey && directorySuffix.test(node.text ?? '') && edit.sources.every(id => keep.has(id)))
+          edits.push(edit);
+      }
+      // A consumed tool call was never part of the archived directory.
+      if (!edit.replacement && edit.sources.some(id => state.nodes[id].complete)) clipped.add(edit.order);
+      continue;
+    }
+    // A branch may contain only part of an earlier deletion. Never copy the
+    // missing sources into its archive just because the edit still applies.
+    const present = new Set(flow);
+    const sources = edit.sources.filter(id => present.has(id));
+    if (sources.length !== edit.sources.length && edit.replacement)
+      throw new Error('Cannot isolate a replacement spanning the historical boundary.');
+    if (sources.length !== edit.sources.length) clipped.add(edit.order);
+    edits.push({ ...edit, sources });
     if (edit.replacement) include(edit.replacement);
-  });
-  const nodes = Object.fromEntries([...keep].map((id) => [id, state.nodes[id]]));
-  const calls = new Set(
-    Object.values(nodes).flatMap((node) => node.messages?.flatMap((message) => message.calls ?? []) ?? []),
-  );
-  const receipts = Object.fromEntries(
-    Object.entries(state.receipts ?? {}).filter(([call]) => calls.has(call)),
-  );
+    flow = next;
+  }
+  const affected = new Set<string>();
+  if (clipped.size || edits.some(edit => !edit.replacement)) {
+    const recipients = directoryRecipients(state, storage);
+    for (const edit of edits) {
+      if (edit.replacement) continue;
+      const ids = recipients(edit);
+      if (ids.length <= 1) edit.directoryRecipient = keep.has(ids[0]) ? ids[0] : null;
+    }
+    // A later fold inherits its own sources' directories. Deleting a folded
+    // summary instead transfers those entries to the deletion's recipient.
+    const visited = new Set<string[]>();
+    for (const edit of state.edits) {
+      if (!clipped.has(edit.order) && !edit.sources.some(id => affected.has(id))) continue;
+      if (edit.replacement) affected.add(edit.replacement);
+      else {
+        const ids = recipients(edit);
+        if (visited.has(ids)) continue;
+        visited.add(ids);
+        for (const id of ids) affected.add(id);
+      }
+    }
+  }
+  const nodes = Object.fromEntries([...keep].map((id) => {
+    const node = state.nodes[id];
+    // A mixed edit can transfer deleted spans to another summary's index,
+    // including through later folds. Its directory is not part of the summary
+    // body and cannot safely be copied when its source range was truncated.
+    if (affected.has(id) && node.text && !node.hostKey) {
+      const text = node.text.replace(directorySuffix, '');
+      return [id, { ...node, text }];
+    }
+    return [id, node];
+  }));
+  const calls = new Set<string>();
+  const owned = ownedReceipts(state);
+  const receiptByMessage: Record<string, string> = Object.create(null);
+  const receipts: Record<string, string> = Object.create(null);
+  for (const node of Object.values(nodes)) {
+    for (const message of node.messages ?? []) {
+      for (const call of message.calls ?? []) {
+        calls.add(call);
+        if (Object.hasOwn(owned, message.id)) receiptByMessage[message.id] = receipts[call] = owned[message.id];
+      }
+    }
+  }
   const omittedCalls = state.omittedCalls?.filter((call) => calls.has(call));
-  return { ...state, nodes, edits, receipts, omittedCalls };
+  return { ...state, nodes, edits, receipts, receiptByMessage, omittedCalls };
 }

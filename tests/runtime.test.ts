@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Runtime, PenroLoop, renderMessages, type Message } from '../src/index.ts';
 import { session } from './session.ts';
+import { stagedReplacements } from '../src/staging.ts';
 
 test('parallel tools stay indivisible and incomplete until the final result', (t) => {
   const loop = new PenroLoop(session(t));
@@ -159,6 +160,47 @@ test('native compaction unwrapping preserves kept messages when host cuts mid-su
   assert.equal(after2[0].text, 'Native AB');
   assert.deepEqual(after2[1].messages?.map((m) => m.content), ['C']);
   assert.deepEqual(loop2.recover(after2[0].id).map((m) => m.content), ['A', 'B']);
+});
+
+test('a failed staged reservation leaves the live tail and ID counter unchanged', (t) => {
+  const o = session(t);
+  const rt = new Runtime(o.session, o.directory, o.workspace);
+  const [first] = rt.sync([{ id: 'one', role: 'user', content: 'raw' }]);
+  const next = rt.nextSummaryId(0);
+  const publish = rt.storage.publish.bind(rt.storage);
+  rt.storage.publish = () => { throw new Error('ENOSPC'); };
+  const stage = () => rt.replace(
+    [{ start_id: first.id, end_id: first.id, replacement_markdown: 'candidate' }],
+    undefined, undefined, '', false, undefined, true,
+  );
+  assert.throws(stage, /ENOSPC/);
+  assert.equal(rt.nextSummaryId(0), next);
+  rt.storage.publish = publish;
+  const candidate = stage();
+  assert.equal(candidate.messages[0].id, next);
+  assert.equal(rt.view()[0].id, first.id);
+  const reopened = new Runtime(o.session, o.directory, o.workspace);
+  assert.equal(reopened.view()[0].id, first.id);
+  assert.equal(reopened.nextSummaryId(0), rt.nextSummaryId(0));
+  assert.notEqual(rt.nextSummaryId(0), next);
+});
+
+test('staged adoption still succeeds when the derived history cannot be refreshed', (t) => {
+  const o = session(t);
+  const loop = new PenroLoop(o);
+  const [first] = loop.sync([
+    { id: 'one', role: 'user', content: 'old' },
+    { id: 'latest', role: 'user', content: 'keep' },
+    { id: 'two', role: 'assistant', content: 'replace', calls: ['replace'] },
+  ]);
+  const staged = stagedReplacements.get(loop)!;
+  const plan = staged.prepare([{ start_id: first.id, text: 'retained' }], 'replace');
+  const history = join(o.directory, 'history.txt');
+  rmSync(history);
+  mkdirSync(history);
+  staged.adopt(plan);
+  assert.equal(loop.receipts.replace, plan.receipt);
+  assert.equal(new Runtime(o.session, o.directory, o.workspace).receipts.replace, plan.receipt);
 });
 
 test('transient disk failure during sync rolls back memory and post-commit refresh errors do not fail replace', (t) => {
