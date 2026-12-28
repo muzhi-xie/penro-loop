@@ -40,14 +40,19 @@ async function host(t: TestContext, options: PiOptions = {}) {
     model: { id: 'test', api: 'openai-responses', contextWindow: 128000 },
     isIdle: () => false, getContextBreakdown: async () => undefined };
   const fire = (type: string, payload = {}, agent = ctx.agent) => hooks[type]({ type, ...payload }, { ...ctx, agent });
+  const wire = { tools: [] as Host[] };
+  const live = { sessionManager: sm, agent: { wireTools: wire },
+    async forceHeadFold() { await setImmediate(); wire.tools = Object.values(registered); } };
   const open = async () => {
     createOmpExtension({ ...options, onCore(c) { core = c; } })({
-      pi: { getAgentDir: () => workspace, isUserWrittenPrompt: (m: Host) => m.attribution === 'user' },
+      pi: { getAgentDir: () => workspace, isUserWrittenPrompt: (m: Host) => m.attribution === 'user',
+        AgentRegistry: { global: () => ({ get: () => ({ session: live }) }) } },
       on: (name: string, fn: Function) => { hooks[name] = fn; },
       getActiveTools: () => tools,
       registerTool: (definition: Host) => { registered[definition.name] = definition; },
       registerCommand: (_name: string, definition: Host) => { command = definition; },
     });
+    if (!wire.tools.length) wire.tools = Object.values(registered);
     await fire('session_start');
   };
   const push = (role: string, content: unknown, extra = {}) => {
@@ -75,6 +80,23 @@ async function host(t: TestContext, options: PiOptions = {}) {
     await assert.rejects(call(name, args));
     push('toolResult', 'rejected', { toolCallId: 'wire', toolName: name, isError: true });
   };
+  const reopenRetry = async (args: Host, tail: Host[] = []) => {
+    const call: Host = { type: 'toolCall', name: 'penro_replace', id: 'wire', arguments: args };
+    push('assistant', [call], { stopReason: 'toolUse', usage: { input: 200, output: 30 } });
+    const end = branch.length;
+    push('toolResult', 'interrupted', { toolCallId: 'wire', toolName: 'penro_replace', isError: true });
+    for (const extra of tail) push('custom', 'snapshot', extra);
+    await fire('agent_end');
+    await open();
+    branch.splice(end);
+    await fire('agent_start');
+    return call;
+  };
+  const finishRetry = async (args: Host) => {
+    const result = await execute('penro_replace', args);
+    push('toolResult', result.content, { toolCallId: 'wire', toolName: 'penro_replace', details: result.details });
+    await fire('agent_end');
+  };
   const replace = async () => {
     const result = await call('penro_find', { queries: ['one old fact'] });
     const id = result.content[0].text.split('\n')[1].split(' | ')[0];
@@ -86,6 +108,7 @@ async function host(t: TestContext, options: PiOptions = {}) {
   push('user', 'current');
   await fire('agent_end');
   return { branch, ctx, sm, tools, registered, header, push, call, reject, execute, view, replace, fire, open,
+    reopenRetry, finishRetry, wire,
     core: () => core, run: (s: string) => command.handler(s, ctx),
     history: () => readFileSync(join(core.archive, 'history.txt'), 'utf8') };
 }
@@ -173,7 +196,7 @@ test('switching presets changes the available rewrite modes', async t => {
     assert.deepEqual(new Set(schema.required), expected);
     assert.equal(schema.additionalProperties, false);
   };
-  const item = () => h.registered.penro_replace.parameters.properties.changes.items;
+  const item = () => h.wire.tools.find(tool => tool.name === 'penro_replace')!.parameters.properties.changes.items;
   expectFields(h.registered.penro_find.parameters, 'queries');
   expectFields(h.registered.penro_replace.parameters, 'changes');
   expectFields(item(), 'start_id', 'end_id', 'text');
@@ -199,6 +222,30 @@ test('switching presets changes the available rewrite modes', async t => {
   await write(deletion);
   assert.ok(!h.core().view().some(node => node.id === deletion.start_id));
 });
+
+for (const source of ['command', 'settings']) {
+  test(`${source} preset survives idle reopen and an experimental F5 retry`, async t => {
+    const h = await host(t);
+    const select = async (preset: string) => {
+      if (source === 'command') await h.run('preset ' + preset);
+      else {
+        const choices = ['Preset: ' + h.core().preset, preset, 'Done'];
+        h.ctx.ui.select = () => choices.shift();
+        await h.run('settings');
+      }
+      await h.open();
+      assert.equal(h.core().preset, preset);
+    };
+    await select('experimental');
+    const args = { changes: [{ ...edit(h.core().view()[1].id), mode: 'replace' }] };
+    await h.reopenRetry(args);
+    await h.finishRetry(args);
+    await select('paper-v1');
+    assert.ok(hasSummary(await h.view()));
+    await h.call('penro_replace', { changes: [edit(h.core().view()[1].id, null)] });
+    assert.ok(!hasSummary(await h.view()));
+  });
+}
 
 test('a parallel call cannot consume a pending sibling, nor replay on reopen', async t => {
   const h = await host(t);
@@ -237,6 +284,45 @@ for (const first of ['agent_start', 'execute', 'changed prefix', 'changed call',
     assert.equal(h.core().archive, prior);
     assert.ok(hasSummary(await h.view()));
     assert.equal(h.core().history().length, 1);
+  });
+}
+
+for (const unrelated of [false, true]) {
+  test(`F5 can drop a trailing eval snapshot but no unrelated messages: unrelated=${unrelated}`, async t => {
+    const h = await host(t);
+    await h.replace();
+    const prior = await h.view();
+    const args = { changes: [edit(h.core().view()[0].id, null)] };
+    const snapshot = { customType: 'eval-state-context', display: false, attribution: 'agent' };
+    await h.reopenRetry(args, unrelated ? [{ ...snapshot, customType: 'other' }, snapshot] : [snapshot]);
+    if (unrelated) {
+      await assert.rejects(h.execute('penro_replace', args));
+      assert.equal((await h.view())[0].content, 'previous');
+      return;
+    }
+    await h.finishRetry(args);
+    await h.open();
+    const messages = await h.view();
+    assert.deepEqual(messages.slice(0, -1).map(m => m.content), prior.slice(1).map(m => m.content));
+    assert.match(messages.at(-1)!.content, /penro_receipt/);
+    assert.equal(h.core().history().length, 2);
+  });
+}
+
+for (const changed of ['wire', 'execute', 'in-place', 'prefix']) {
+  test(`F5 rejects changes after agent_start: ${changed}`, async t => {
+    const h = await host(t);
+    const [previous, source] = h.core().view();
+    const call = await h.reopenRetry({ changes: [edit(previous.id, null)] });
+    const deletion = { changes: [edit(source.id, null)] };
+    if (changed === 'wire') call.arguments = deletion;
+    if (changed === 'in-place') Object.assign(call.arguments.changes[0], deletion.changes[0]);
+    if (changed === 'prefix') h.branch[1].message.content += ' changed after validation';
+    await assert.rejects(h.execute('penro_replace', changed === 'prefix' ? call.arguments : deletion));
+    assert.equal(h.core().history().length, 0);
+    const messages = await h.view();
+    assert.equal(messages[0].content, 'previous');
+    assert.match(messages[1].content, /original-only marker/);
   });
 }
 
@@ -309,6 +395,49 @@ for (const kind of ['tree', 'clear', 'rewrite', 'offline', 'memory', 'reuse', 'i
     assert.match(readFileSync(join(prior, 'history.txt'), 'utf8'), /one old fact/);
   });
 }
+
+test('offline ID reuse stays blocked through an error and F5 until a fresh find survives reopen', async t => {
+  const h = await host(t);
+  const id = h.core().view()[1].id, args = { changes: [edit(id, null)] };
+  h.branch[1].message.content = 'different source while away';
+  await h.open();
+  assert.equal(h.core().view()[1].id, id);
+  await h.reject('penro_replace', args);
+  await h.fire('agent_end');
+  await h.open();
+  h.branch.pop();
+  await h.fire('agent_start');
+  await assert.rejects(h.execute('penro_replace', args), /penro_find/);
+  h.push('toolResult', 'rejected', { toolCallId: 'wire', toolName: 'penro_replace', isError: true });
+  await h.fire('agent_end');
+  assert.equal((await h.view())[1].content, 'different source while away');
+  const hits = await h.call('penro_find', { queries: ['different source'] });
+  assert.ok(hits.content[0].text.includes(id));
+  await h.fire('agent_end');
+  await h.open();
+  await h.call('penro_replace', args);
+  assert.equal((await h.view())[1].content, 'current');
+});
+
+test('a new map authorizes the next call, not a retry from before the map', async t => {
+  const h = await host(t);
+  h.branch[1].message.content = 'updated source ' + 'evidence '.repeat(12000);
+  await h.open();
+  const args = { changes: [edit(h.core().view()[1].id, null)] };
+  await h.reject('penro_replace', args);
+  await h.fire('agent_end');
+  h.fire('assistant_message', { message: { role: 'assistant', usage: { input: 108000, output: 1 }, timestamp: 9 } });
+  await h.fire('before_agent_start', { systemPrompt: [] });
+  assert.match((await h.view()).at(-1)!.content, /Current context map/);
+  await h.open();
+  h.branch.pop();
+  await assert.rejects(h.execute('penro_replace', args), /History changed/);
+  assert.equal(h.core().history().length, 0);
+  h.push('toolResult', 'rejected', { toolCallId: 'wire', toolName: 'penro_replace', isError: true });
+  await h.fire('agent_end');
+  await h.call('penro_replace', args);
+  assert.equal((await h.view())[1].content, 'current');
+});
 
 test('native compaction preserves the provider envelope and links the original prefix on reload', async t => {
   const h = await host(t);

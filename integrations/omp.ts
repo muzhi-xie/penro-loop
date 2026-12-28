@@ -4,7 +4,7 @@ import type { Replacement } from '../src/spi.ts';
 import { resolvePreset } from '../src/presets.ts';
 import { agentDirectory, applyNotice, ompOutputPath, pendingNotice, sideReminder } from './omp-compat.ts';
 import { blocks, isPenroTool, type Host } from './omp-messages.ts';
-import { modelSettings, pending, stale, start, sync, type LinearSession } from './omp-session.ts';
+import { modelSettings, pending, saveSession, stale, start, sync, type LinearSession } from './omp-session.ts';
 import { overheadMargin, type PiOptions } from './pi.ts';
 import { usesOpenAIResponsesInstructionsNotice } from './pi-openai-responses.ts';
 import { defaults, loadPreferences, settings, starline } from './pi-settings.ts';
@@ -94,12 +94,15 @@ export function createOmpExtension(options: PiOptions = {}) {
       if (!active || !current(ctx)) return;
       const state = active, path = join(state.root, 'penro-loop.json');
       try {
+        let update: Promise<void> | undefined;
         const warning = await settings(ctx, path, state.core, prefs => {
           if (state !== active) return;
           display.prefs = prefs;
-          registerReplace();
+          saveSession(state);
+          update = applyPreset(ctx)?.catch((error: Error) => ctx.ui?.notify?.(error.message, 'error')) ?? update;
           refresh(ctx, state.core, display);
         }, anchor);
+        await update;
         if (warning) ctx.ui?.notify?.(warning, 'warning');
         return warning;
       } catch {
@@ -117,13 +120,13 @@ export function createOmpExtension(options: PiOptions = {}) {
       const root = options.agentDir ?? await agentDirectory(sdk, ctx);
       if (id !== sm.getSessionId() || active) return;
       active = start(sdk, ctx, options, root, event, previous);
-      registerReplace();
       display.action = '';
       try { display.prefs = loadPreferences(join(root, 'penro-loop.json')); } catch { display.prefs = defaults; }
       refresh(ctx, active.core, display);
       try {
         unregister = starline(ctx)?.register?.('penro-loop', (event: Host) => openSettings(event.ctx, event.pill));
       } catch { /* Keep the native settings menu available. */ }
+      await applyPreset(ctx);
     }
     for (const name of ['session_start', 'session_switch', 'session_branch', 'session_tree', 'session_clear'])
       pi.on(name, open);
@@ -214,14 +217,14 @@ export function createOmpExtension(options: PiOptions = {}) {
         return { messages };
       }
       // A fresh foreground map advertises current IDs just like an explicit find.
-      state.needFind = false;
+      saveSession(state, true);
       const content = ompNotice(notice, canFind);
       return { messages: messages.concat({ role: 'user', attribution: 'agent', synthetic: true, content, timestamp: 0 }) };
     });
     pi.on('before_provider_request', (event: Host, ctx: Host) => {
       if (!instructions || !active || !current(ctx) || !enabled(ctx)) return;
       const payload = applyNotice(event.payload, ctx, instructions, active.core, sideReminders);
-      if (payload) active.needFind = false;
+      if (payload) saveSession(active, true);
       return payload;
     });
 
@@ -295,7 +298,8 @@ export function createOmpExtension(options: PiOptions = {}) {
         if (cmd === 'settings') return openSettings(ctx);
         const result = runCommand(cmd, ctx, active.core, display,
           'Usage: /penro status | /penro settings | /penro panel on|off | /penro preset latest|paper-v1|experimental');
-        registerReplace();
+        saveSession(active);
+        await applyPreset(ctx);
         return result;
       },
     });
@@ -317,11 +321,20 @@ export function createOmpExtension(options: PiOptions = {}) {
       async execute(id: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
         const { state, key, wire } = begin(ctx, id, 'penro_find', args);
         const hits = findResult(state.core, key, wire.queries);
-        state.needFind = false;
+        saveSession(state, true);
         return hits;
       },
     });
     let registeredExperimental: boolean | undefined;
+    function applyPreset(ctx: Host): Promise<void> | undefined {
+      const changed = registerReplace();
+      const session = sdk.AgentRegistry?.global().get(ctx.agent.id)?.session;
+      if (!session || session.sessionManager !== ctx.sessionManager) return;
+      // A warm head can outlive both a same-name registration and the process that sent it.
+      const pinned = session.agent.wireTools?.tools.find((t: Host) => t.name === 'penro_replace');
+      const item = pinned?.parameters.properties.changes?.items;
+      if (changed || item && !!item.properties.mode !== registeredExperimental) return session.forceHeadFold();
+    }
     function registerReplace() {
       const experimental = (active?.core.preset ?? resolvePreset(options.preset)) === 'experimental';
       if (registeredExperimental === experimental) return;
@@ -331,7 +344,7 @@ export function createOmpExtension(options: PiOptions = {}) {
         parameters: fields({ changes: { type: 'array', minItems: 1, items: experimental ? experimentalChange : regularChange } }),
         async execute(id: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
           const { state, key, wire } = begin(ctx, id, 'penro_replace', args);
-          if (state.needFind) throw Error(enabled(ctx, 'penro_find')
+          if (state.head.idsFrom === null || state.records.length < state.head.idsFrom) throw Error(enabled(ctx, 'penro_find')
             ? 'History changed. Use a fresh context map or run penro_find before replacing.'
             : 'History changed. Wait for a fresh context map before replacing.');
           const core = state.core, changes = publicChanges(args.changes, wire, core.preset === 'experimental');
@@ -353,6 +366,7 @@ export function createOmpExtension(options: PiOptions = {}) {
         },
       });
       registeredExperimental = experimental;
+      return true;
     }
     registerReplace();
   };

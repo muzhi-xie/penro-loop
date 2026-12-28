@@ -64,6 +64,7 @@ function crop(m: Host, keep?: Set<string>): Host {
 }
 type Crop = { before: Host; after: Host; keep?: Set<string> };
 type Originals = Map<string, Host> & { crops?: Map<string, Crop>; companions?: Map<string, Host[]> };
+export type MessageBatch = { records: Message[]; originals: Originals; callId?: string; matched: number };
 
 // Native replay reuses persisted messages (or surviving blocks of a stripped assistant),
 // but reconstructs custom and branch-summary envelopes. Never assign IDs by context position.
@@ -100,7 +101,7 @@ function persisted(branch: Host[]) {
   };
 }
 
-export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string, string>>, callId?: string) {
+export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string, string>>, callId?: string): MessageBatch {
   const sm = ctx.sessionManager;
   const branch: Host[] = sm.getModelBranchView();
   const last = callId && branch.findLast(e => e.type === 'message' && e.message.role === 'assistant');
