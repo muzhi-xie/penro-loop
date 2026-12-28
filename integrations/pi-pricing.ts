@@ -46,7 +46,7 @@ export function piPricing(
   const rows = Array.from(source, t => t && { ...t });
   const tiers = new Map<number, PriceTier>();
   for (const tier of rows) {
-    if (!valid(tier) || tier.cacheWrite === undefined || !Number.isSafeInteger(tier.inputTokensAbove) ||
+    if (!valid(tier) || !Number.isSafeInteger(tier.inputTokensAbove) ||
         tier.inputTokensAbove < 0 || tiers.has(tier.inputTokensAbove)) continue;
     tiers.set(tier.inputTokensAbove, tier); // Pi keeps the first match on ties.
   }

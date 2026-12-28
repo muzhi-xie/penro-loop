@@ -117,6 +117,11 @@ export function forwardSavings(
   return savings;
 }
 
+// Zero or absent cache-write pricing means a miss costs ordinary input.
+export function defaultWriteMultiplier(cost?: ModelCost) {
+  return cost?.cacheWrite && cost.input > 0 ? cost.cacheWrite / cost.input : 1;
+}
+
 export function tierPricing(schedule: TierSchedule, preset: Preset, input: number) {
   const { cost, threshold, writeMultiplier } = schedule;
   if (!cost.enabled(preset)) return;
@@ -171,7 +176,6 @@ export function tierPricing(schedule: TierSchedule, preset: Preset, input: numbe
       foundDip = true;
     }
   }
-  const cacheWriteMultiplier = writeMultiplier ?? (current.cacheWrite === undefined ? 1 :
-    current.cacheWrite === 0 ? 0 : current.input > 0 ? current.cacheWrite / current.input : 1);
+  const cacheWriteMultiplier = writeMultiplier ?? defaultWriteMultiplier(current);
   return { rates, accountingRates, cacheWriteMultiplier, boundaries, recovery, schedule, cliff: undefined };
 }

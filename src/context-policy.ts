@@ -289,7 +289,7 @@ export class PolicyController {
   private refreshCliffCooldown(cfg: ControllerConfig, lambda: number) {
     const prior = this.cfg;
     const { preset } = this.settings;
-    if (preset === 'paper-v1' || (preset === 'latest' && !prior.boundaries && !cfg.boundaries)) return;
+    if (preset === 'paper-v1' || (!prior.boundaries && !cfg.boundaries)) return;
     // Pi qualifies IDs for provider-specific policy defaults. Only remove the
     // leading provider for tier reminders; keep model namespaces and revisions.
     const identity = (c: ControllerConfig) => c.schedule && c.model
@@ -423,7 +423,6 @@ export class PolicyController {
 
     // --- 1. Emergent Protection via Global Prefix Optimum k* = argmax(tau*D(k) - E_rework(k)) ---
     const boundaries = this.settings.preset === 'paper-v1' ? undefined : this.cfg.boundaries;
-    const adaptivePricing = this.settings.preset === 'experimental' || !!boundaries;
     const rates = (boundaries && this.cfg.accountingRates) ?? this.cfg.rates;
     const [rInRate, rCachedRate, rOutRate] = rates;
     const rCEff = Math.max(1e-9, rCachedRate);
@@ -497,9 +496,9 @@ export class PolicyController {
 
     const compactOut = this.est.getCompactOut();
     const suffixDone = POLICY_PRIORS.SUFFIX_TEXT_TOKENS + inv.postDoneNonWorkTokens + inv.activeTotalTokens;
-    // An active selection also removes completed work. Its rewritten suffix
-    // then starts before the retained users, receipts and summaries.
-    const retained = adaptivePricing && inv.completedTokens > 0 && activeOlderTokens > 0
+    // Only tier pricing charges the combined selection for retained users,
+    // receipts and summaries. Scalar hosts keep their existing active suffix.
+    const retained = boundaries && inv.completedTokens > 0 && activeOlderTokens > 0
       ? inv.postDoneNonWorkTokens : 0;
     const suffixActive = POLICY_PRIORS.SUFFIX_TEXT_TOKENS + protectedTokens + retained;
     const cFixDone = computeFixedCompactionCost(rates, cw, latestTokens, compactOut, suffixDone);
@@ -745,7 +744,7 @@ export class PolicyController {
         selected = inv.completedNodes;
         protectedTailStartId = activeOlderNodes[0]?.id ?? protectedNodes[0]?.id;
         this.rentDone = 0;
-      } else if ((!adaptivePricing || activeOlderTokens > 0) && tryCliff(netDoneAndOlder, activeTotalCost)) {
+      } else if ((!boundaries || activeOlderTokens > 0) && tryCliff(netDoneAndOlder, activeTotalCost)) {
         mode = 'cliff';
         this.activeSplitUnlocked = true;
         selected = [...inv.completedNodes, ...activeOlderNodes];

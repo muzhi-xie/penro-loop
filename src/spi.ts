@@ -11,7 +11,7 @@ import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
-import { TieredCost } from './tier-pricing.ts';
+import { defaultWriteMultiplier, TieredCost } from './tier-pricing.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { isReceiptContent } from './context-map.ts';
 import { offload, type ToolOutput } from './offload.ts';
@@ -56,9 +56,7 @@ function modelSettings(options: HostOptions) {
   const tierSchedule = options.cost instanceof TieredCost && !options.priceRates
     ? { cost: options.cost, threshold: options.pricingCliffTokens, writeMultiplier: options.cacheWriteMultiplier }
     : undefined;
-  const cacheWriteMultiplier =
-    options.cacheWriteMultiplier ??
-    (options.cost?.cacheWrite && options.cost.input > 0 ? options.cost.cacheWrite / options.cost.input : 1);
+  const cacheWriteMultiplier = options.cacheWriteMultiplier ?? defaultWriteMultiplier(options.cost);
   if (
     !Number.isFinite(cacheWriteMultiplier) ||
     cacheWriteMultiplier <= 0 ||

@@ -284,12 +284,14 @@ test('paper-v1 ignores tier boundaries at construction and refresh, retaining it
   assert.ok(!('pricingBoundary' in scalar));
 });
 
-test('a cliff cannot retry completed work at the cheaper active-only rewrite cost', t => {
+test('only tiered cliffs prevent retrying completed work at the cheaper active-only cost', t => {
   // 220,630 saved vs 429,401 including the retained user (189,401 without).
   for (const preset of ['paper-v1', 'latest', 'experimental'] as const) {
     const policy = new PolicyController({ preset, usableWindow: 128000, rates: [4, 0.2, 15],
       cacheWriteMultiplier: 1.25, cliff: 100000, cliffMultiplier: 1.5 });
-    assert.equal(policy.decide(completed, 100001).mode, preset === 'experimental' ? 'none' : 'cliff');
+    const result = policy.decide(completed, 100001);
+    assert.equal(result.activeOlderTokens, 0);
+    assert.equal(result.mode, 'cliff'); // Scalar policy keeps the original combined candidate.
   }
   for (const preset of ['experimental', 'latest'] as const) {
     const f = fixture(t, { preset, useModelCostTiers: true }, { ...base, tiers: [{ ...long, inputTokensAbove: 100000 }] });
@@ -299,6 +301,17 @@ test('a cliff cannot retry completed work at the cheaper active-only rewrite cos
     assert.equal(result.activeOlderTokens, 0);
     assert.equal(result.mode, 'none');
   }
+});
+
+test('experimental Pi opt-out keeps scalar cliff retries and cooldown across repricing', t => {
+  const f = fixture(t, { useModelCostTiers: false, pricingCliffTokens: 100000 });
+  f.core.recordUsage({ input: 100001, output: 1 });
+  assert.equal(f.config().boundaries, undefined);
+  const policy = f.core['engine']['policy']!;
+  assert.equal(policy.decide(completed, 100001).mode, 'cliff');
+  f.ctx.model.cost = { ...base, output: 9, tiers: [long] };
+  assert.deepEqual(f.config().rates, [2, 0.1, 9]);
+  assert.equal(policy.decide(completed, 100001).mode, 'none');
 });
 
 test('tier cooldown follows model identity and economics, not provider object identity', t => {
@@ -458,6 +471,25 @@ test('a brief dip cannot truncate a later eligible rise or its cooldown replay',
   assert.equal(run().pricingBoundary, 110000);
 });
 
+test('zero or omitted cache-write prices charge ordinary input for tier cache misses', t => {
+  for (const write of [{ cacheWrite: 0 }, {}]) {
+    const card = { input: 2, cacheRead: 0.1, output: 10, ...write,
+      tiers: [{ inputTokensAbove: 272000, input: 4, cacheRead: 0.2, output: 15, ...write }] };
+    const f = fixture(t, { usableWindow: 400000 }, card);
+    f.core.recordUsage({ input: 272000, output: 1 });
+    assert.deepEqual(f.config().boundaries, [{ threshold: 272000, gain: 1 }]);
+    const policy = f.core['engine']['policy']!;
+    const decideWith = (tokens: number) => policy.decide([{ ...completed[0], tokens }, completed[1]], 272000);
+    // ~400K in savings beats 372K without a rewrite, but not 573,400 with the retained user.
+    assert.equal(decideWith(2000).mode, 'none');
+    assert.equal(decideWith(3000).mode, 'cliff');
+    assert.equal(f.config().cacheWriteMultiplier, 1);
+    f.core.recordUsage({ input: 272001, output: 1 });
+    assert.deepEqual(f.config().rates, [4, 0.2, 15]);
+    assert.equal(f.config().cacheWriteMultiplier, 1);
+  }
+});
+
 test('zero-write and tiny tier prices preserve economics across currency scales', t => {
   for (const scale of [1, 1e-10, 1e-20]) {
     for (const read of [0, 0.1]) {
@@ -465,10 +497,10 @@ test('zero-write and tiny tier prices preserve economics across currency scales'
         tiers: [{ inputTokensAbove: 100000, input: 4 * scale, output: 15 * scale, cacheRead: 0.2 * scale, cacheWrite: 0 }] };
       const f = fixture(t, {}, card);
       f.core.recordUsage({ input: 100000, output: 1 });
-      assert.equal(f.config().cacheWriteMultiplier, 0);
+      assert.equal(f.config().cacheWriteMultiplier, 1);
       assert.equal(decide(f.core, 100000, 10000).mode, 'cliff');
       f.core.recordUsage({ input: 100001, output: 1 });
-      assert.equal(f.config().cacheWriteMultiplier, 0);
+      assert.equal(f.config().cacheWriteMultiplier, 1);
       assert.equal(f.config().boundaries![0].gain, read === 0 ? 1 : 0.5);
       assert.equal(decide(f.core, 100001, 10000).mode, 'none'); // same boundary, still cooling
       const fresh = fixture(t, {}, card);
@@ -491,13 +523,24 @@ test('Pi reuses a normalized schedule but detects in-place changes to mutable pr
   assert.notEqual(piPricing(options, cost), repriced);
 });
 
-test('a real combined cliff candidate still pays to rewrite the retained user', () => {
+function withOlderWork(tokens: number) {
+  return [...completed, { kind: 'work' as const, id: 'older', tokens, complete: true },
+    ...Array.from({ length: 24 }, (_, i) => ({ kind: 'work' as const, id: 'tail' + i, tokens: 100, complete: true })),
+  ];
+}
+
+test('only tiered combined cliff candidates add the retained user to the rewrite cost', t => {
   for (const tokens of [4000, 12000]) {
-    const policy = new PolicyController({ preset: 'experimental', usableWindow: 128000,
+    const nodes = withOlderWork(tokens);
+    const scalar = new PolicyController({ preset: 'experimental', usableWindow: 128000,
       rates: [4, 0.2, 15], cacheWriteMultiplier: 1.25, cliff: 100000, cliffMultiplier: 1.5 });
-    const result = policy.decide([...completed, { kind: 'work', id: 'older', tokens, complete: true },
-      ...Array.from({ length: 24 }, (_, i) => ({ kind: 'work' as const, id: 'tail' + i, tokens: 100, complete: true })),
-    ], 100001);
+    const original = scalar.decide(nodes, 100001);
+    assert.equal(original.activeOlderTokens, tokens);
+    assert.equal(original.mode, 'cliff');
+    const f = fixture(t, { usableWindow: 128000 }, { ...base, tiers: [{ ...long, inputTokensAbove: 100000 }] });
+    f.core.recordUsage({ input: 100001, output: 1 });
+    f.config();
+    const result = f.core['engine']['policy']!.decide(nodes, 100001);
     assert.equal(result.activeOlderTokens, tokens);
     assert.equal(result.mode, tokens === 4000 ? 'none' : 'cliff');
   }
@@ -628,19 +671,20 @@ test('interval credits match individual token and price-level crossings on irreg
 });
 
 test('active rent also pays to rewrite retained users when tiers are enabled', t => {
-  for (const useModelCostTiers of [false, true]) {
-    const f = fixture(t, { preset: 'latest', useModelCostTiers, activeWorkHysteresis: 1,
-      rentCost: ({ pool }) => pool === 'active' ? 400000 : 0 }, { ...base, tiers: [
-      { ...long, inputTokensAbove: 50000 },
-    ] });
-    f.core.recordUsage({ input: 100001, output: 1 });
-    f.config();
-    const policy = f.core['engine']['policy']!;
-    const nodes = [...completed, { kind: 'work' as const, id: 'older', tokens: 12000, complete: true },
-      ...Array.from({ length: 24 }, (_, i) => ({ kind: 'work' as const, id: 'tail' + i, tokens: 100, complete: true })),
-    ];
-    assert.equal(policy.decide(nodes, 100001).mode, useModelCostTiers ? 'none' : 'active');
-    assert.equal(policy.decide(nodes, 100001).mode, 'active');
+  const nodes = withOlderWork(12000);
+  const card = { ...base, tiers: [{ ...long, inputTokensAbove: 50000 }] };
+  for (const preset of ['latest', 'experimental'] as const) {
+    for (const [cost, useModelCostTiers, tiered] of [
+      [card, false, false], [card, true, true], [base, true, false],
+    ] as const) {
+      const f = fixture(t, { preset, useModelCostTiers, activeWorkHysteresis: 1,
+        rentCost: ({ pool }) => pool === 'active' ? 400000 : 0 }, cost);
+      f.core.recordUsage({ input: 100001, output: 1 });
+      assert.equal(!!f.config().boundaries, tiered);
+      const policy = f.core['engine']['policy']!;
+      assert.equal(policy.decide(nodes, 100001).mode, tiered ? 'none' : 'active');
+      assert.equal(policy.decide(nodes, 100001).mode, 'active');
+    }
   }
 });
 
