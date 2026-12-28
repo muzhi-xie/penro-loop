@@ -3,6 +3,8 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2612.27532-b31b1b.svg)](https://arxiv.org/abs/2612.27532)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
+**English** · [简体中文](README.zh-CN.md)
+
 Penro Loop keeps long agent sessions within a finite context window. It estimates when summarizing old work will pay off, keeps the current request visible, and stores original messages and large tool outputs on disk for later recovery. Your host keeps its ordered message list and controls model calls.
 
 The controller accounts for providers’ tiered KV-cache pricing and prefix-invalidation economics. Reusing a cached prefix can cost less than processing fresh input. Rewriting an early message can invalidate the cached suffix, so Penro Loop weighs that cost against the savings from carrying fewer tokens on future requests.
@@ -159,9 +161,20 @@ Across five matched 145Q cross-window pairs (including model calls, tool executi
 ## Release tracks (`main` vs. `ai-preview`)
 
 - **`main` (Stable)**: Maintainer-reviewed releases (`v1.x.y` tags and npm `latest`). Use `main` for production and reproducible benchmarks.
-- **`ai-preview` (Rapid preview)**: Early preview builds verified by the offline test suite (`npm run verify:all`) before maintainer review and promotion to `main`.
+- **`ai-preview` (Rapid preview)**: Early preview builds verified by the offline test suite (`npm run verify:all`) before maintainer review and promotion to `main`. Community contributions land here first, soak under real usage, and are promoted to `main` periodically after review.
   - Try `ai-preview` on Pi: `pi install npm:penro-loop@ai-preview` (or `pi install git:github.com/muzhi-xie/penro-loop@ai-preview`)
   - Try `ai-preview` on DSH: `dsh plugin add penro-loop@ai-preview` (or `dsh plugin add git+https://github.com/muzhi-xie/penro-loop.git#ai-preview`)
+
+## Contributing
+
+Contributions are welcome, including bug reports from real host sessions (Pi, DSH, custom SPI hosts, Windows, provider quirks).
+
+- **Open pull requests against `ai-preview`, not `main`.** Branch from the latest `ai-preview`. After a change has soaked there, maintainers promote `ai-preview` to `main` with a regular merge commit.
+- **Keep pull requests small and focused**: one fix, one behavior change, or one host adapter per PR. Large multi-file PRs are hard to review safely and may be asked to split.
+- **Run `npm run verify:all` before opening** (build, typecheck, tests, paper invariants, replay checks, and the publication audit with `0` hits). Add a deterministic offline regression test with every bug fix.
+- **Your commits are preserved.** Maintainers merge with merge commits and never squash or rewrite your commits, so your authorship is credited in the history and release notes. Review feedback that maintainers apply is added as a separate commit on top; nothing is pushed to your fork.
+- **Keep the frozen contracts frozen.** Ask first before changing the `paper-v1` preset, the public host interface in `src/spi.ts`, or the archive format, and do not add runtime imports of Pi or TypeBox. See [AGENTS.md](AGENTS.md) for the engineering contracts.
+- **Never commit secrets, local paths, or internal planning files.**
 
 ## Offline verification
 

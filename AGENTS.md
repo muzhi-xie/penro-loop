@@ -8,6 +8,7 @@
 ## Open-source engineering contracts & publication boundary
 
 - **Release tracks**: `main` is the maintainer-reviewed stable branch (never push directly); `ai-preview` is the rapid preview branch for testing verified changes before promotion to `main`.
+- **Where to send changes**: external contributors open pull requests against `ai-preview`; maintainers promote `ai-preview` to `main` with merge commits (never squash) so contributor commits and authorship are preserved.
 - **Engineering standards**:
   - **Root-cause & sibling-class fixes**: identify the underlying root cause behind any bug or PR and address sibling failure classes across hosts (Pi, DSH, SPI) rather than patching single symptoms.
   - **4-layer responsibility split**: keep core economics & archive integrity in `src/`; keep host protocol/settings/UI translation in `integrations/`; leave filesystem sandboxing, auth, and execution isolation to the host harness; resolve third-party provider quirks upstream (or isolate temporary shims in a dedicated removable compatibility module rather than hardcoding into main adapters).
