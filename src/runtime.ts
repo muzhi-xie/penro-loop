@@ -50,6 +50,19 @@ export class Runtime {
 
   /** Host supplies its current messages, with stable message identities. */
   sync(messages: Message[]): Node[] {
+    const { nextState, added } = this.reconcile(messages);
+    // Persist journal changes before updating in-memory state so transient I/O errors stay recoverable.
+    this.storage.append(nextState, added);
+    this.state = nextState;
+    return this.view();
+  }
+
+  /** Read-only projection of `messages` against the current active version, without writing state or consuming IDs. */
+  preview(messages: Message[]): Node[] {
+    return this.renderView(this.reconcile(messages).nextState);
+  }
+
+  private reconcile(messages: Message[]): { nextState: State; added: Node[] } {
     const excluded = new Set(this.state.origin?.excludedParts ?? []);
     const pendingExcluded = new Set<string>();
     messages = messages.flatMap(messageSlices).filter((message) => {
@@ -69,7 +82,8 @@ export class Runtime {
         .map((node) => [JSON.stringify(node.messages), node.id]),
     );
     const hidden = new Set(
-      this.view()
+      currentIds(this.state)
+        .map((id) => this.state.nodes[id])
         .filter((node) => node.text !== undefined)
         .flatMap((node) => sourceMessages(this.state, node.id).map(messageIdentity)),
     );
@@ -135,10 +149,7 @@ export class Runtime {
       base.push(id);
     }
     const nextState: State = { ...this.state, nextId, base, nodes: nextNodes };
-    // Persist journal changes before updating in-memory state so transient I/O errors stay recoverable.
-    this.storage.append(nextState, added);
-    this.state = nextState;
-    return this.view();
+    return { nextState, added };
   }
 
   /** Anchor the correction at the current tail, leaving earlier summaries byte-for-byte intact. */
@@ -366,10 +377,14 @@ export class Runtime {
   }
 
   view(): Node[] {
+    return this.renderView(this.state);
+  }
+
+  private renderView(state: State): Node[] {
     return structuredClone(
-      currentIds(this.state).map((id) => {
-        const node = this.state.nodes[id];
-        return node.text === undefined ? node : { ...node, commit: this.state.commit };
+      currentIds(state).map((id) => {
+        const node = state.nodes[id];
+        return node.text === undefined ? node : { ...node, commit: state.commit };
       }),
     );
   }

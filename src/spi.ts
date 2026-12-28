@@ -132,13 +132,27 @@ export class PenroLoop {
   private measured<T>(fn: () => T) {
     return estimators.run(this.options.tokenEstimator, fn);
   }
-  /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
-  sync(messages: Message[]) {
+  private assertStableMessageIds(messages: Message[]) {
     if (new Set(messages.map((m) => m.id)).size !== messages.length || messages.some((m) => !m.id))
       throw Error('Expected unique stable message IDs');
+  }
+  /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
+  sync(messages: Message[]) {
+    this.assertStableMessageIds(messages);
     const nodes = this.runtime.sync(messages);
     this.measured(() => refreshOrganization(this.runtime));
     return nodes;
+  }
+  /**
+   * Read-only projection of `messages` against the current active version without writing archive
+   * state, updating receipts/policy counters, or allocating persistent IDs.
+   *
+   * Returned IDs for newly seen messages are render-only and must not be passed to `replace()`;
+   * call `sync()` before editing. Read-only does not redact existing summaries covering extra sources.
+   */
+  preview(messages: Message[]) {
+    this.assertStableMessageIds(messages);
+    return this.runtime.preview(messages);
   }
   /** Literal lookup over complete visible groups. */
   find(queries: string[]) {

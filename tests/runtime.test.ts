@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Runtime, PenroLoop, renderMessages, type Message } from '../src/index.ts';
 import { session } from './session.ts';
 import { stagedReplacements } from '../src/staging.ts';
@@ -268,4 +268,160 @@ test('transient disk failure during sync rolls back memory and post-commit refre
   mkdirSync(join(o3.directory, 'history.txt'));
   const corr = exp.replace([{ start_id: s1.id, text: 'clarification', correction: true }]);
   assert.ok(corr.messages.some((n) => n.text?.includes('clarification')));
+});
+
+test('PenroLoop.preview matches sync parity without mutating state, archive files, counters, or next IDs', (t) => {
+  const normalize = (nodes: ReturnType<PenroLoop['view']>, dir: string) =>
+    nodes.map((n) => (n.text === undefined ? n : { ...n, text: n.text.replaceAll(dir, '<DIR>') }));
+  const snapshotFiles = (dir: string) => {
+    const out: Record<string, string> = {};
+    for (const name of ['history.jsonl', 'active.json', 'history.txt']) {
+      const path = join(dir, name);
+      if (existsSync(path)) out[name] = readFileSync(path, 'utf8');
+    }
+    return out;
+  };
+
+  // 1. Parity across summaries, deletions, nested folds, pending tool completion, revisions, and trailing unsaved turns.
+  const oA = session(t);
+  const oB = session(t);
+  const loopA = new PenroLoop(oA);
+  const loopB = new PenroLoop(oB);
+
+  const initial = [
+    { id: 'u1', role: 'user' as const, content: 'turn 1' },
+    { id: 'a1', role: 'assistant' as const, content: 'reply 1', calls: ['c1'] },
+    { id: 't1', role: 'toolResult' as const, content: 'result 1', resultFor: 'c1' },
+    { id: 'u2', role: 'user' as const, content: 'turn 2' },
+    { id: 'a2', role: 'assistant' as const, content: 'reply 2' },
+    { id: 'u3', role: 'user' as const, content: 'turn 3' },
+    { id: 'a3', role: 'assistant' as const, content: 'pending call', calls: ['c3'] },
+  ];
+
+  for (const loop of [loopA, loopB]) {
+    const synced = loop.sync(initial);
+    // Summarize u1+a1/t1 and delete u2, then fold with a2.
+    const step1 = loop.replace([
+      { start_id: synced[0].id, end_id: synced[1].id, text: 'Summary 1' },
+      { start_id: synced[2].id, end_id: synced[2].id, text: null },
+    ]);
+    loop.replace([{ start_id: step1.messages[0].id, end_id: step1.messages[1].id, text: 'Folded 1+2' }]);
+  }
+
+  const probe = [
+    ...initial.slice(0, 6),
+    { id: 'a3', role: 'assistant' as const, content: 'pending call', calls: ['c3'] },
+    { id: 't3', role: 'toolResult' as const, content: 'completed in preview only', resultFor: 'c3' },
+    { id: 'u4', role: 'user' as const, content: 'unsaved side request' },
+  ];
+
+  const filesBefore = snapshotFiles(oA.directory);
+  const viewBefore = loopA.view();
+  const historyBefore = loopA.history();
+  const receiptsBefore = loopA.receipts;
+  const statusBefore = loopA.status();
+
+  const preview1 = loopA.preview(probe);
+  const preview2 = loopA.preview(probe);
+  const syncedB = loopB.sync(probe);
+
+  assert.deepEqual(normalize(preview1, oA.directory), normalize(syncedB, oB.directory));
+  assert.deepEqual(preview2, preview1);
+  assert.deepEqual(snapshotFiles(oA.directory), filesBefore, 'preview must not write archive or derived files');
+  assert.deepEqual(loopA.view(), viewBefore, 'preview must not mutate active view or pending tail');
+  assert.deepEqual(loopA.history(), historyBefore);
+  assert.deepEqual(loopA.receipts, receiptsBefore);
+  assert.deepEqual(loopA.status(), statusBefore);
+
+  // Mutating returned preview nodes must not leak into runtime state.
+  preview1[0].sources.push('tampered');
+  const tailNode = preview1.at(-1)!;
+  tailNode.messages![0].content = 'mutated';
+  assert.deepEqual(loopA.view(), viewBefore);
+  assert.deepEqual(normalize(loopA.preview(probe), oA.directory), normalize(syncedB, oB.directory));
+
+  // Invalid inputs must fail with the same error and leave state/disk untouched.
+  assert.throws(() => loopA.preview([{ id: '', role: 'user', content: 'bad' }]), /Expected unique stable message IDs/);
+  assert.throws(
+    () => loopA.preview([{ id: 'dup', role: 'user', content: 'a' }, { id: 'dup', role: 'user', content: 'b' }]),
+    /Expected unique stable message IDs/,
+  );
+  assert.deepEqual(snapshotFiles(oA.directory), filesBefore);
+  assert.deepEqual(loopA.view(), viewBefore);
+
+  // Revised content for an already-synced message ID matches sync() parity without modifying live state.
+  const revisedProbe = [
+    ...initial.slice(0, 5),
+    { id: 'u3', role: 'user' as const, content: 'turn 3 (revised)' },
+    initial[6],
+  ];
+  const oRev = session(t);
+  const loopRev = new PenroLoop(oRev);
+  const revSynced = loopRev.sync(initial);
+  const revStep1 = loopRev.replace([
+    { start_id: revSynced[0].id, end_id: revSynced[1].id, text: 'Summary 1' },
+    { start_id: revSynced[2].id, end_id: revSynced[2].id, text: null },
+  ]);
+  loopRev.replace([{ start_id: revStep1.messages[0].id, end_id: revStep1.messages[1].id, text: 'Folded 1+2' }]);
+  assert.deepEqual(normalize(loopA.preview(revisedProbe), oA.directory), normalize(loopRev.sync(revisedProbe), oRev.directory));
+  assert.deepEqual(snapshotFiles(oA.directory), filesBefore);
+  assert.deepEqual(loopA.view(), viewBefore);
+
+  // Provisional preview IDs are not consumed: completing the tail and syncing U reuses the same next ID with zero trace of u4.
+  const previewTailId = preview1.at(-1)!.id;
+  const actualAfter = loopA.sync([
+    ...initial,
+    { id: 't3-real', role: 'toolResult', content: 'real result', resultFor: 'c3' },
+    { id: 'u5', role: 'user', content: 'real next turn' },
+  ]);
+  assert.equal(actualAfter.at(-1)!.id, previewTailId);
+  assert.equal(actualAfter.some((n) => n.messages?.some((m) => m.id === 'u4' || m.id === 't3')), false);
+
+  // 2. Native compaction + fork parity.
+  const oC = session(t);
+  const oD = session(t);
+  const loopC = new PenroLoop(oC);
+  const loopD = new PenroLoop(oD);
+  const natBase = [
+    { id: 'n1', role: 'user' as const, content: 'alpha' },
+    { id: 'n2', role: 'assistant' as const, content: 'beta' },
+    { id: 'n3', role: 'user' as const, content: 'gamma' },
+  ];
+  for (const loop of [loopC, loopD]) {
+    loop.sync(natBase);
+    loop.nativeCompacted({ key: 'nc:0', summary: 'native alpha', prefixIds: ['n1'] });
+  }
+  const natProbe = [...natBase, { id: 'n4', role: 'assistant' as const, content: 'unsaved delta' }];
+  const natFilesBefore = snapshotFiles(oC.directory);
+  assert.deepEqual(loopC.preview(natProbe), loopD.sync(natProbe));
+  assert.deepEqual(snapshotFiles(oC.directory), natFilesBefore);
+
+  // Forked child previewing an excluded part must keep fork isolation and zero disk writes.
+  const childDir = join(session(t).directory, 'child');
+  const child = loopC.fork({ session: 'child-preview', directory: childDir, workspace: oC.workspace, point: {} });
+  const childFilesBefore = snapshotFiles(childDir);
+  const childPreview = child.preview([...natBase, { id: 'n5', role: 'user', content: 'aside question' }]);
+  assert.equal(childPreview.at(-1)!.messages![0].id, 'n5');
+  assert.deepEqual(snapshotFiles(childDir), childFilesBefore);
+
+  // 3. Repeated preview on a large unseen suffix writes zero bytes and stays fast.
+  const oPerf = session(t);
+  const perfLoop = new PenroLoop(oPerf);
+  perfLoop.sync([{ id: 'p0', role: 'user', content: 'seed' }]);
+  const perfFilesBefore = snapshotFiles(oPerf.directory);
+  const bigSuffix = [
+    { id: 'p0', role: 'user' as const, content: 'seed' },
+    ...Array.from({ length: 200 }, (_, i) => ({
+      id: `extra-${i}`,
+      role: (i % 2 === 0 ? 'assistant' : 'user') as 'assistant' | 'user',
+      content: `payload ${i}`,
+    })),
+  ];
+  const t0 = performance.now();
+  for (let i = 0; i < 10; i++) {
+    const out = perfLoop.preview(bigSuffix);
+    assert.equal(out.length, 201);
+  }
+  assert.ok(performance.now() - t0 < 2000, 'repeated preview over 200 unseen messages must stay fast');
+  assert.deepEqual(snapshotFiles(oPerf.directory), perfFilesBefore);
 });
