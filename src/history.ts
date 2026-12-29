@@ -207,6 +207,15 @@ export function retainedState(state: State, storage?: Storage): State {
         if (!partial.has(id)) for (const source of node.sources) deletionInputs.add(source);
       }
 
+      // Separate deletions also need their whole creation chain on raw replay.
+      // A materialized checkpoint can be present even when its edit was dropped.
+      const replayable = new Set<string>();
+      for (const edit of edits) {
+        if (edit.sources.every(id => state.nodes[id].messages || replayable.has(id))) {
+          if (edit.replacement) replayable.add(edit.replacement);
+        } else if (!edit.replacement) throw Error(isolationError);
+      }
+
       // Native unwrapping can drop a directory's creation edit. Only follow
       // directories that can reach the fork, including via mixed deletions.
       const indexed = new Set(keep);

@@ -305,9 +305,9 @@ export class Storage {
     for (const id of parent.chain(state.origin?.commit)) {
       const version = parent.saved.get(id)!;
       if (!Object.values(version.refs).every((key) => this.facts.has(key) || staged.has(key))) continue;
+      if (Number(id.slice(1)) !== Number(activeId?.slice(1) ?? 0) + 1) gap = true;
       batch.push({ kind: 'version', value: { ...version, parent: activeId } });
       batch.push({ kind: 'adopt', version: id });
-      if (Number(id.slice(1)) !== Number(activeId?.slice(1) ?? 0) + 1) gap = true;
       activeId = id;
     }
     // A skipped draft looks like a missing transaction in the child.
