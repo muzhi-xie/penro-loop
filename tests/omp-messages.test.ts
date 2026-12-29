@@ -3,9 +3,12 @@ import test from 'node:test';
 import { canonical, projection, type Host } from '../integrations/omp-messages.ts';
 import type { Message, Node } from '../src/spi.ts';
 
-const sdk = { isUserWrittenPrompt: (m: Host) => m.attribution === 'user' && m.customType === 'skill-prompt' };
+const sdk = {
+  isUserWrittenPrompt: (m: Host) => m.attribution === 'user' && m.customType === 'skill-prompt',
+  findScopedSettings: () => ({ rawValue: () => undefined }),
+};
 function context(messages: Host[], branch = messages.map((message, i): Host => ({ type: 'message', id: `m${i}`, message }))) {
-  return { sessionManager: { getModelBranchView: () => branch, buildSessionContext: () => ({ messages }) } };
+  return { cwd: '/project', sessionManager: { getModelBranchView: () => branch, buildSessionContext: () => ({ messages }) } };
 }
 function raw(...messages: Message[]): Node {
   return { id: messages[0].id, messages, complete: true, sources: [] };
@@ -55,6 +58,31 @@ test('OMP resolves rebuilt custom envelopes, keeps native and interrupted contro
   assert.deepEqual(render([temporary, excluded, ...controls]), [temporary, ...controls]);
   const unchanged = projection(originals, [raw(...records)], unexpectedSource);
   assert.deepEqual(unchanged(messages), messages.slice(0, -1));
+});
+
+test('OMP resolves reversed colliding custom envelopes with linear content reads in both directions', () => {
+  function work(count: number) {
+    let reads = 0;
+    const messages = Array.from({ length: count }, (_, i) => ({
+      role: 'custom', customType: 'status', timestamp: 10, content: [{ type: 'text', text: String(i) }],
+    }));
+    const branch = messages.map((m, i) => ({
+      type: 'custom_message', id: String(i), customType: m.customType, timestamp: new Date(m.timestamp).toISOString(),
+      get content() { reads++; return m.content; },
+    }));
+    const { records, originals } = canonical(sdk, context(structuredClone(messages).reverse(), branch), {});
+    assert.deepEqual(records.map(m => m.id), branch.map(e => e.id + ':0').reverse());
+    const persisted = reads;
+    reads = 0;
+    const render = projection(originals, [], unexpectedSource);
+    const extra = { ...messages[0], content: 'unsynced' };
+    const request = messages.map(m => ({ ...m, get content() { reads++; return m.content; } }));
+    assert.deepEqual(render([extra, ...request]), [extra]);
+    return { persisted, projected: reads };
+  }
+  const small = work(8), large = work(64);
+  assert.ok(large.persisted <= small.persisted * 8);
+  assert.ok(large.projected <= small.projected * 8);
 });
 
 test('OMP uses the scoped retained window and the complete pending batch, namespacing reused wire IDs', () => {
@@ -118,6 +146,35 @@ test('collapsed split calls use their name, even with reused IDs, timestamps and
   assert.equal(saved.records[1].content, '<penro_receipt>saved</penro_receipt>');
 });
 
+test('OMP reserves exact owners and leaves indistinguishable partial replacement clones alone', () => {
+  const call = { role: 'assistant', timestamp: 10, content: [replace] };
+  const result = { ...success, toolName: replace.name };
+  const stale = [call, result], saved = structuredClone(stale);
+  const { records, originals } = canonical(sdk, context([...stale, ...saved]), { 'm2:0:wire': 'saved' });
+  const render = projection(originals, [raw(...records)], unexpectedSource);
+  const receipt = '<penro_receipt>saved</penro_receipt>';
+  assert.deepEqual(render(stale), []);
+  assert.deepEqual(render(saved).map(m => m.content), [[replace], receipt]);
+  assert.deepEqual(render(structuredClone(saved)), saved);
+  assert.deepEqual(render(structuredClone([result])), [result]);
+  assert.deepEqual(render([...saved, ...stale]).map(m => m.content), [[replace], receipt]);
+  const single = canonical(sdk, context(saved), { 'm0:0:wire': 'saved' });
+  const unique = projection(single.originals, [raw(...single.records)], unexpectedSource);
+  const clone = { ...result, content: 'provider output', details: { status: 'replaced' } };
+  assert.equal(unique([clone])[0].content, receipt);
+  assert.deepEqual(unique([clone, saved[1]]).map(m => m.content), [clone.content, receipt]);
+});
+
+test('OMP uses distinct payloads to resolve reordered same-wire clones without consuming unrelated frames', () => {
+  const stale = [{ role: 'assistant', timestamp: 10, content: [replace] }, { ...success, toolName: replace.name }];
+  const saved = [{ ...stale[0], content: [{ ...replace, arguments: {} }] }, { ...stale[1], content: 'second' }];
+  const { records, originals } = canonical(sdk, context([...stale, ...saved]), { 'm2:0:wire': 'saved' });
+  const render = projection(originals, [raw(...records)], unexpectedSource);
+  const extra = { ...success, toolName: replace.name, content: 'another result' };
+  const request = structuredClone([extra, saved[0], { ...saved[1], details: { provider: 'changed' } }, ...stale]);
+  assert.deepEqual(render(request).map(m => m.content), [extra.content, saved[0].content, '<penro_receipt>saved</penro_receipt>']);
+});
+
 test('OMP suppresses stale successful solo replacements, preserving unrelated prose and non-successes', () => {
   const call = { role: 'assistant', content: [edit], stopReason: 'toolUse' };
   const mixed = { ...call, content: [{ type: 'text', text: 'independent', textSignature: 'bound' }, replace],
@@ -129,6 +186,11 @@ test('OMP suppresses stale successful solo replacements, preserving unrelated pr
   assert.deepEqual(records.map(m => m.id), ['m0:0', 'm3:0', 'm4:0']);
   assert.deepEqual(records[1].content, [{ type: 'text', text: 'independent' }]);
   const view = projection(originals, [raw(...records)], unexpectedSource)(structuredClone(messages));
+  assert.deepEqual(projection(originals, [], unexpectedSource, records)(structuredClone(messages)), view);
+  const summary = { id: 'x1', sources: ['r1'], complete: true, text: 'earlier task' };
+  const preview = projection(originals, [summary], () => [records[0]], records.slice(1))(structuredClone(messages));
+  assert.match(preview[0].content, /earlier task/);
+  assert.deepEqual(preview.slice(1), view.slice(1));
   assert.deepEqual(view.map(m => m.role), ['user', 'assistant', 'custom']);
   assert.deepEqual(view[1].content, records[1].content);
   assert.doesNotMatch(JSON.stringify([view, records]), /old edit|bound|stale payload|done/);
@@ -146,6 +208,16 @@ test('OMP suppresses stale successful solo replacements, preserving unrelated pr
     assert.equal(retained.records[0].calls?.[0], 'm0:0:wire');
     assert.deepEqual(projection(retained.originals, [raw(...retained.records)], unexpectedSource)(keep), keep);
   }
+});
+
+test('OMP reserves a retained assistant before resolving a stripped sibling sharing its first block', () => {
+  const first = { role: 'assistant', timestamp: 10, content: [read] };
+  const next = { role: 'assistant', timestamp: 20, content: [read, { ...read, id: 'other' }] };
+  const messages = [first, success, next, structuredClone(success)];
+  const branch = context(messages).sessionManager.getModelBranchView();
+  const live = messages.with(2, { ...next, content: [read] });
+  const { records } = canonical(sdk, context(live, branch), {});
+  assert.deepEqual(records.map(m => m.calls?.[0] ?? m.resultFor), ['m0:0:wire', 'm0:0:wire', 'm2:0:wire', 'm2:0:wire']);
 });
 
 test('OMP scopes a reanswered partial batch to its persisted owner despite earlier and later wire reuse', () => {

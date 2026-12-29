@@ -42,10 +42,11 @@ async function host(t: TestContext, options: PiOptions = {}) {
   const fire = (type: string, payload = {}, agent = ctx.agent) => hooks[type]({ type, ...payload }, { ...ctx, agent });
   const wire = { tools: [] as Host[] };
   const live = { sessionManager: sm, agent: { wireTools: wire },
+    settings: { getAgentDir: () => workspace, rawValue: () => undefined },
     async forceHeadFold() { await setImmediate(); wire.tools = Object.values(registered); } };
   const open = async () => {
     createOmpExtension({ ...options, onCore(c) { core = c; } })({
-      pi: { getAgentDir: () => workspace, isUserWrittenPrompt: (m: Host) => m.attribution === 'user',
+      pi: { isUserWrittenPrompt: (m: Host) => m.attribution === 'user',
         AgentRegistry: { global: () => ({ get: () => ({ session: live }) }) } },
       on: (name: string, fn: Function) => { hooks[name] = fn; },
       getActiveTools: () => tools,
@@ -344,6 +345,30 @@ test('a direct fork uses the public prefix boundary, without the later parent tu
   assert.ok(hasSummary(await h.view()));
 });
 
+for (const parent of ['live', 'reopened']) {
+  test(`a fork at the last checkpoint excludes unpublished ${parent} parent facts`, async t => {
+    const h = await host(t);
+    await h.replace();
+    const end = h.branch.length, file = h.sm.getSessionFile();
+    h.push('user', 'unpublished parent fact');
+    const args = { queries: ['unpublished'] };
+    h.push('assistant', [{ type: 'toolCall', name: 'penro_find', id: 'wire', arguments: args }], { stopReason: 'toolUse' });
+    await h.execute('penro_find', args);
+    assert.match(h.history(), /unpublished parent fact/);
+    h.branch.length = end;
+    Object.assign(h.header, { id: 'child', parentSession: 'one', forkTrigger: 'fork' });
+    if (parent === 'live') await h.fire('session_branch', { previousSessionFile: file });
+    else await h.open();
+    const child = h.core().archive;
+    assert.ok(hasSummary(await h.view()));
+    await h.open();
+    assert.equal(h.core().archive, child);
+    assert.ok(hasSummary(await h.view()));
+    for (const name of ['history.txt', 'history.jsonl', 'active.json'])
+      assert.doesNotMatch(readFileSync(join(child, name), 'utf8'), /unpublished/);
+  });
+}
+
 for (const changed of [false, true]) {
   test(`CLI fork inherits only the exact direct checkpoint (modified=${changed})`, async t => {
     const h = await host(t);
@@ -377,6 +402,8 @@ for (const kind of ['tree', 'clear', 'rewrite', 'offline', 'memory', 'reuse', 'i
       h.branch[1].message.content = 'changed';
       h.sm.bodyRevision++;
       assert.equal((await h.view())[1].content, 'changed');
+      assert.equal(h.core().archive, prior);
+      await h.fire('agent_start');
     } else if (kind === 'memory') {
       h.sm.getSessionFile = () => undefined;
       await h.fire('session_switch', { reason: 'new' });
@@ -395,6 +422,80 @@ for (const kind of ['tree', 'clear', 'rewrite', 'offline', 'memory', 'reuse', 'i
     assert.match(readFileSync(join(prior, 'history.txt'), 'utf8'), /one old fact/);
   });
 }
+
+test('tree navigation restores each sibling edit and receipt across restarts and implicit switches', async t => {
+  const h = await host(t);
+  await h.replace();
+  const first = await h.view(), original = h.core().archive;
+  const left = h.branch.splice(3);
+  await h.fire('session_tree');
+  assert.doesNotMatch(JSON.stringify(await h.view()), /penro_summary|penro_receipt/);
+  await h.call('penro_find', { queries: ['one old fact'] });
+  await h.call('penro_replace', { changes: [edit(h.core().view()[1].id, 'right only')] });
+  const second = await h.view(), sibling = h.core().archive;
+  assert.notEqual(sibling, original);
+  assert.match(second[1].content, /right only/);
+  const right = h.branch.splice(3, Infinity, ...left);
+  const active = h.core(), journal = h.history();
+  assert.deepEqual(await h.view(), first);
+  assert.equal(h.core(), active);
+  assert.equal(h.history(), journal);
+  await h.fire('session_tree');
+  assert.equal(h.core().archive, original);
+  assert.deepEqual(await h.view(), first);
+  assert.doesNotMatch(h.history(), /right only/);
+  h.branch.splice(3, Infinity, ...right);
+  await h.open();
+  assert.equal(h.core().archive, sibling);
+  assert.deepEqual(await h.view(), second);
+  assert.doesNotMatch(h.history(), /blue sample/);
+  h.branch.length = 3;
+  await h.fire('agent_end');
+  h.branch.push(...left);
+  await h.fire('agent_start');
+  assert.deepEqual(await h.view(), first);
+});
+
+test('rewinding past a second edit selects the earlier version and isolates a new continuation', async t => {
+  const h = await host(t);
+  await h.replace();
+  const first = await h.view(), end = h.branch.length;
+  h.push('user', 'parent future');
+  await h.call('penro_replace', { changes: [edit(h.core().view()[0].id, 'future summary')] });
+  const second = await h.view(), later = h.branch.splice(end);
+  assert.match(second[0].content, /future summary/);
+  h.push('user', 'another continuation');
+  h.ctx.isIdle = () => true;
+  const archive = h.core().archive;
+  assert.deepEqual((await h.view()).slice(0, -1), first);
+  assert.equal(h.core().archive, archive);
+  await h.fire('session_tree');
+  assert.notEqual(h.core().archive, archive);
+  await h.open();
+  const messages = await h.view();
+  assert.ok(hasSummary(messages));
+  assert.equal(messages.at(-1)!.content, 'another continuation');
+  assert.doesNotMatch(readFileSync(join(h.core().archive, 'history.jsonl'), 'utf8'), /parent future|future summary/);
+  h.branch.splice(end, Infinity, ...later);
+  await h.fire('session_tree');
+  assert.deepEqual(await h.view(), second);
+});
+
+test('a reused result entry cannot restore edits over a changed source revision', async t => {
+  const h = await host(t);
+  await h.replace();
+  const old = h.branch.splice(3);
+  await h.fire('session_tree');
+  h.branch[1].message.content = 'unrelated revision';
+  h.sm.bodyRevision++;
+  h.branch.push(...old);
+  for (const event of ['context', 'session_tree', 'session_start']) {
+    if (event !== 'context') await h.fire(event);
+    const messages = await h.view();
+    assert.equal(messages[1].content, 'unrelated revision');
+    assert.doesNotMatch(JSON.stringify(messages), /blue sample|penro_receipt/);
+  }
+});
 
 test('offline ID reuse stays blocked through an error and F5 until a fresh find survives reopen', async t => {
   const h = await host(t);
@@ -454,11 +555,68 @@ test('native compaction preserves the provider envelope and links the original p
   await assert.rejects(h.call('penro_replace', { changes: [edit(native.id, null)] }), /native summary/);
 });
 
+test('OMP native compaction through A unwraps A+B and preserves B on reopen', async t => {
+  const h = await host(t);
+  const [a, b] = h.core().view();
+  await h.call('penro_replace', { changes: [{ ...edit(a.id), end_id: b.id }] });
+  assert.ok(hasSummary(await h.view()));
+  const saved = { id: 'native', type: 'compaction', firstKeptEntryId: 'm2', summary: 'A only',
+    providerPayload: { type: 'opaque', items: ['replay'] } };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  for (const reopen of [false, true]) {
+    if (reopen) await h.open();
+    const messages = await h.view();
+    assert.deepEqual(messages[0], h.sm.buildSessionContext().messages[0]);
+    assert.deepEqual(messages[1], h.branch[1].message);
+    assert.equal(messages[2].content, 'current');
+    assert.ok(!hasSummary(messages));
+    assert.deepEqual(h.core().sources(h.core().view()[0].id).map(m => m.id), ['m1:0']);
+  }
+  h.branch.pop();
+  await h.fire('session_tree');
+  assert.ok(hasSummary(await h.view()));
+  h.branch.push(saved);
+  await h.fire('session_tree');
+  assert.deepEqual((await h.view())[1], h.branch[1].message);
+  assert.equal(h.core().view()[0].text, saved.summary);
+});
+
+test('export and compaction preview an unsynced tail without publishing it or reserving IDs', async t => {
+  const h = await host(t);
+  await h.replace();
+  const core = h.core(), before = await h.view(), stats = core.status(), nodes = core.view();
+  const files = ['history.jsonl', 'history.txt', 'active.json', '../current'];
+  const snapshot = () => files.map(file => readFileSync(join(core.archive, file), 'utf8'));
+  const archive = snapshot(), count = h.branch.length;
+  const next = core.preview([{ id: 'probe', role: 'user', content: 'uncommitted' }])[0].id;
+  h.push('user', 'unsynced tail');
+  h.push('assistant', [{ type: 'toolCall', name: 'penro_replace', id: 'wire', arguments: {} }], { stopReason: 'toolUse' });
+  h.push('toolResult', 'obsolete success', { toolName: 'penro_replace', toolCallId: 'wire' });
+  h.ctx.isIdle = () => true;
+  const exported = await h.view();
+  assert.deepEqual(exported.slice(0, before.length).map(m => m.content), before.map(m => m.content));
+  assert.equal(exported.at(-1)!.content, 'unsynced tail');
+  assert.doesNotMatch(JSON.stringify(exported), /obsolete success/);
+  const prefix = structuredClone(h.sm.buildSessionContext().messages.slice(0, 3));
+  h.ctx.isIdle = () => false;
+  assert.ok(hasSummary((await h.fire('context', { messages: prefix })).messages));
+  assert.deepEqual(snapshot(), archive);
+  assert.deepEqual(core.view(), nodes);
+  assert.deepEqual(core.status(), stats);
+  h.branch.length = count;
+  h.push('user', 'actual tail');
+  await h.fire('agent_end');
+  assert.equal(core.view().at(-1)!.id, next);
+  assert.doesNotMatch(h.history(), /unsynced tail|obsolete success/);
+});
+
 for (const kind of ['aside', 'btw']) {
   test(`/${kind} keeps the compressed prefix, but never writes its local thread to the archive`, async t => {
     const h = await host(t);
     await h.replace();
     const before = await h.view(), source = h.history(), stats = h.core().status();
+    h.push('user', 'shared but not published');
     const messages = structuredClone(h.sm.buildSessionContext().messages);
     const local = [
       ...(kind === 'aside' ? [{ ...messages[1], [Symbol('agent.message.perCallContext')]: true }] : []),
@@ -466,7 +624,7 @@ for (const kind of ['aside', 'btw']) {
       messages[1], { role: 'user', content: 'side question' },
     ];
     const result = await h.fire('context', { messages: messages.concat(local) });
-    assert.deepEqual(result.messages, [...before, ...local]);
+    assert.deepEqual(result.messages, [...before, messages.at(-1), ...local]);
     await h.fire('message_end', { message: { role: 'assistant', usage: { input: 1, output: 20 } } }, { id: kind });
     assert.deepEqual(h.core().status(), stats);
     assert.equal(h.history(), source);
@@ -527,6 +685,12 @@ test('pressure and authorization follow the active model; retry the same notice,
   const side = { role: 'developer', content: 'other', [Symbol('agent.message.sideRequestStart')]: true };
   await h.fire('context', { messages: [side, ...input] });
   assert.equal(await send({ input: [side, ...input] }), undefined);
+  const owner = h.core(), advisor = { id: 'advisor' };
+  await h.fire('before_agent_start', { prompt: 'side', systemPrompt: [] }, advisor);
+  await h.fire('agent_start', {}, advisor);
+  await h.fire('session_start', {}, advisor);
+  await h.fire('session_shutdown', {}, advisor);
+  assert.equal(h.core(), owner);
   const first = await send();
   assert.match(first.instructions, /Context space is low/);
   assert.doesNotMatch(first.instructions, /hidden-hint/);
@@ -594,6 +758,7 @@ for (const first of ['context', 'turn_end']) {
     const output = h.push('toolResult', 'evidence '.repeat(15000), { toolName: 'read', toolCallId: 'a' });
     h.fire('message_end', { message: { ...message, stopReason: 'error' } });
     h.fire('message_end', { message });
+    await h.fire('before_agent_start', { systemPrompt: [] }, { id: 'advisor' });
     let calls = 0;
     h.ctx.getContextBreakdown = async () => { calls++; await setImmediate(); return { thresholdTokens: 90000 }; };
     const end = () => h.fire('turn_end', { message, toolResults: [output] });

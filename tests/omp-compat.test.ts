@@ -82,6 +82,26 @@ test('OMP uses the active settings scope and distinguishes prefix replacement fr
   assert.equal(replacesPrefix({ type: 'other' }), false);
 });
 
+test('OMP binds settings to the live agent and fails closed on stale or unsupported scopes', async () => {
+  const ctx = { cwd: '/project', agent: { id: 'main' }, sessionManager: {} };
+  const settings = { getAgentDir: () => '/local', get: (id: string) => id === 'compaction.v2RetainedMessageBudget' ? 0 : undefined };
+  const live = { sessionManager: ctx.sessionManager, settings };
+  const sdk = {
+    AgentRegistry: { global: () => ({ get: (id: string) => id === 'main' ? { session: live } : undefined }) },
+    findScopedSettings: () => ({ getAgentDir: () => '/other', get: () => 512 }),
+  };
+  assert.equal(await agentDirectory(sdk, ctx), '/local');
+  assert.equal(retainedBudget(sdk, ctx), 0);
+  for (const stale of [{ ...ctx, sessionManager: {} }, { ...ctx, agent: { id: 'other' } }]) {
+    await assert.rejects(agentDirectory(sdk, stale), /Unsupported OMP version/);
+    assert.throws(() => retainedBudget(sdk, stale), /Unsupported OMP version/);
+  }
+  for (const unsupported of [{ settings, getAgentDir: () => '/global' }, { findScopedSettings: () => ({}) }]) {
+    await assert.rejects(agentDirectory(unsupported, ctx), /Unsupported OMP version/);
+    assert.throws(() => retainedBudget(unsupported, ctx), /Unsupported OMP version/);
+  }
+});
+
 const reminder = "<system-reminder>\nToday: 2026-12-27; current working directory: '/project'. Do not repeat this information in your reply.\n</system-reminder>";
 const model = 'gpt-6.2-sol';
 const notice = '<penro_notice>\nCurrent context map (in order; K = thousand tokens):\nr1  user  1.0K  unsafe-hint\n</penro_notice>';
@@ -146,4 +166,44 @@ test('OMP recognizes date/cwd controls alongside media, tool batches and paused 
   const pause = { role: 'assistant', stopDetails: { type: 'pause_turn' }, content: 'working', responseId: 'resp' };
   assert.ok(send(pause, [], 'resp')?.instructions);
   assert.equal(send(pause, [], 'elsewhere'), undefined);
+});
+
+test('OMP binds pause_turn notices to the assistant tail or an exact empty-input continuation', t => {
+  const core = new PenroLoop(session(t));
+  const ctx = {
+    model: { id: model, provider: 'openai-codex', api: 'openai-codex-responses' },
+    sessionManager: { getSessionId: () => 'session', getHeader: () => ({}) },
+  };
+  const pause = { role: 'assistant', stopDetails: { type: 'pause_turn' }, responseId: 'resp' };
+  const progress = { type: 'text', text: 'working' };
+  const assistant = { role: 'assistant', content: [{ type: 'output_text', text: progress.text }] };
+  const metadata = { session_id: 'session', turn_id: 'turn' };
+  const side = new Set(['aside']);
+  for (const resumed of [false, true]) {
+    // Hosted web search can pause without any visible text.
+    const tail = { ...pause, content: resumed ? [] : [progress] };
+    const pending = pendingNotice({}, ctx, core, [{ role: 'user', content: 'earlier' }, tail], notice, 1)!;
+    const input = Object.freeze(resumed ? [] : [assistant]);
+    const payload = { model, input, instructions: 'base', client_metadata: metadata, previous_response_id: resumed ? 'resp' : undefined };
+    const send = (patch = {}) => applyNotice({ ...payload, ...patch }, ctx, pending, core, side);
+    for (const patch of [
+      { input: [{ role: 'user', content: 'earlier' }] },
+      { input: [{ role: 'user', content: progress.text }] },
+      { input: [{ role: 'assistant', content: 'other' }] },
+      { input: [{ ...assistant, content: [{ type: 'output_text', text: 'other' }, ...assistant.content] }] },
+      { input: [{ role: 'developer', content: reminder }], previous_response_id: 'resp' },
+      { input: [assistant, { role: 'user', content: 'later' }] },
+      { input: [{ role: 'developer', content: 'aside' }, assistant] },
+      { input: [], previous_response_id: 'resp ' },
+      { input: [], previous_response_id: undefined },
+      { client_metadata: { ...metadata, session_id: 'session:side:aside' } },
+      { model: 'gpt-6.1' }, { max_output_tokens: 16 }, { prompt_cache_key: 'other' },
+    ]) assert.equal(send(patch), undefined);
+    const sent = send()!;
+    assert.equal(sent.input, input);
+    assert.equal(sent.instructions, 'base\n\n' + notice.replace('  unsafe-hint', ''));
+    assert.equal(send(sent), undefined);
+    assert.equal(send()!.instructions, sent.instructions);
+    assert.equal(send({ client_metadata: { ...metadata, turn_id: 'later' } }), undefined);
+  }
 });

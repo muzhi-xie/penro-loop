@@ -161,6 +161,15 @@ def check_package():
                 )
             ):
                 hits.add(("pi manifest", name))
+            omp = data.get("omp")
+            entry = "./integrations/omp.ts"
+            if (
+                not isinstance(omp, dict)
+                or omp.get("extensions") != [entry]
+                or not valid_target(entry)
+                or not (ROOT / entry).is_file()
+            ):
+                hits.add(("omp manifest", name))
             files = data.get("files")
             if not isinstance(files, list) or not files or not all(map(valid_target, files)):
                 hits.add(("files", name))

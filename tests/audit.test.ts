@@ -13,10 +13,13 @@ function fixture(t: TestContext) {
   const write = (name: string, text: string) => writeFileSync(join(root, name), text);
   write('entry.js', '');
   mkdirSync(join(root, 'skills'));
+  mkdirSync(join(root, 'integrations'));
+  write('integrations/omp.ts', '');
   const manifest = {
-    files: ['entry.js', 'skills'],
+    files: ['entry.js', 'skills', 'integrations'],
     exports: { '.': './entry.js' },
     pi: { extensions: ['./entry.js'], skills: ['./skills'] },
+    omp: { extensions: ['./integrations/omp.ts'] },
   };
   write('package.json', JSON.stringify(manifest));
   write('package-lock.json', JSON.stringify({ packages: { '': {} } }));
@@ -93,6 +96,16 @@ test('external terms support CLI and environment, reject local files and redact 
   assert.equal(run('', ['--extra-terms', join(root, 'sample')]).status, 2);
   writeFileSync(path, '[invalid');
   assert.equal(run('', [], path).status, 2);
+});
+
+test('publication requires exactly the OMP extension, not another existing entry', (t) => {
+  const { run, write, manifest } = fixture(t);
+  for (const omp of [undefined, { extensions: ['./entry.js'] }, { extensions: ['./integrations/omp.ts', './entry.js'] }]) {
+    write('package.json', JSON.stringify({ ...manifest, omp }));
+    const result = run();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /package\.json \[omp manifest\]/);
+  }
 });
 
 test('publication checks validate both manifests and nested registry sources', (t) => {

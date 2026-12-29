@@ -4,7 +4,7 @@ import type { Replacement } from '../src/spi.ts';
 import { resolvePreset } from '../src/presets.ts';
 import { agentDirectory, applyNotice, ompOutputPath, pendingNotice, sideReminder } from './omp-compat.ts';
 import { blocks, isPenroTool, type Host } from './omp-messages.ts';
-import { modelSettings, pending, saveSession, stale, start, sync, type LinearSession } from './omp-session.ts';
+import { modelSettings, pending, preview, saveSession, stale, start, sync, type OmpSession } from './omp-session.ts';
 import { overheadMargin, type PiOptions } from './pi.ts';
 import { usesOpenAIResponsesInstructionsNotice } from './pi-openai-responses.ts';
 import { defaults, loadPreferences, settings, starline } from './pi-settings.ts';
@@ -73,7 +73,7 @@ export function createOmpExtension(options: PiOptions = {}) {
     const display: PiDisplay = { prefs: defaults, panel: false, noticeKind: '', action: '', status: core => core.status() };
     const replies = new Map<string, number>();
     const sideReminders = new Set<string>();
-    let active: LinearSession | undefined, owner: Host, unregister: (() => void) | undefined;
+    let active: OmpSession | undefined, owner: Host | undefined, unregister: (() => void) | undefined;
     let notice: string | undefined, prepared: string | undefined, instructions: ReturnType<typeof pendingNotice>;
     let response: { key: string; advancing?: Promise<void> } | undefined;
     const current = (ctx: Host) => !!active && ctx.agent === owner && active.session === ctx.sessionManager.getSessionId() &&
@@ -110,6 +110,7 @@ export function createOmpExtension(options: PiOptions = {}) {
       }
     }
     async function open(event: Host, ctx: Host) {
+      if (owner && owner !== ctx.agent) return;
       const sm = ctx.sessionManager, id = sm.getSessionId(), previous = active;
       active = undefined;
       owner = ctx.agent;
@@ -118,7 +119,7 @@ export function createOmpExtension(options: PiOptions = {}) {
       dispose();
       if (sm.isOwnedElsewhere?.()) return;
       const root = options.agentDir ?? await agentDirectory(sdk, ctx);
-      if (id !== sm.getSessionId() || active) return;
+      if (owner !== ctx.agent || id !== sm.getSessionId() || active) return;
       active = start(sdk, ctx, options, root, event, previous);
       display.action = '';
       try { display.prefs = loadPreferences(join(root, 'penro-loop.json')); } catch { display.prefs = defaults; }
@@ -131,6 +132,8 @@ export function createOmpExtension(options: PiOptions = {}) {
     for (const name of ['session_start', 'session_switch', 'session_branch', 'session_tree', 'session_clear'])
       pi.on(name, open);
     pi.on('session_shutdown', (_: Host, ctx: Host) => {
+      if (owner !== ctx.agent || active && !current(ctx)) return;
+      owner = undefined;
       active = undefined;
       clearTurn();
       dispose();
@@ -140,7 +143,7 @@ export function createOmpExtension(options: PiOptions = {}) {
     });
 
     async function advance(ctx: Host, newTurn = false) {
-      if (active && owner !== ctx.agent) return;
+      if (owner !== ctx.agent) return;
       if (!current(ctx)) await open({ type: 'session_switch' }, ctx);
       if (!active || !current(ctx)) return;
       const state = active, turn = response;
@@ -155,10 +158,10 @@ export function createOmpExtension(options: PiOptions = {}) {
       refresh(ctx, core, display);
     }
     pi.on('before_agent_start', async (event: Host, ctx: Host) => {
-      if (event.reason === 'revive') return;
+      if (owner !== ctx.agent || event.reason === 'revive') return;
       response = instructions = undefined;
       const prompt = event.prompt ?? '';
-      if (prepared !== prompt || !current(ctx)) {
+      if (prepared !== prompt || !current(ctx) || active && stale(active, ctx.sessionManager)) {
         await advance(ctx, true);
         if (current(ctx)) prepared = prompt;
       }
@@ -169,6 +172,7 @@ export function createOmpExtension(options: PiOptions = {}) {
       return { systemPrompt: [...event.systemPrompt, guidance + (core.fidelityContract ? '\n' + core.fidelityContract : '')] };
     });
     pi.on('agent_start', async (_: Host, ctx: Host) => {
+      if (owner !== ctx.agent) return;
       if (prepared === undefined) await advance(ctx);
       prepared = undefined;
     });
@@ -179,21 +183,24 @@ export function createOmpExtension(options: PiOptions = {}) {
       if (side >= 0) {
         const reminder = sideReminder(request[side]);
         if (reminder) sideReminders.add(reminder);
-        if (!side || stale(active, sm)) return;
+        if (!side) return;
         const at = marked(request[side - 1], 'agent.message.perCallContext') ? side - 1 : side;
-        return { messages: active.render(request.slice(0, at)).concat(request.slice(at)) };
+        return { messages: preview(sdk, ctx, active, request.slice(0, at)).concat(request.slice(at)) };
       }
       if (steering(request, sm)) return;
-      if (ctx.isIdle()) return stale(active, sm) ? undefined : { messages: active.render(request) };
+      if (ctx.isIdle() || stale(active, sm) || request.length < active.records.length)
+        return { messages: preview(sdk, ctx, active, request) };
       // Queued turn_end can run either side of the next foreground projection.
       const tail = request.at(-1);
       if (response && (response.advancing || tail?.role === 'toolResult' || tail?.stopDetails?.type === 'pause_turn' ||
           tail?.attribution === 'agent' && (tail.role === 'custom' || tail.role === 'user')))
         await (response.advancing ??= advance(ctx));
-      // A settled turn's promise can predate a host rewrite or model switch.
-      if (active && current(ctx) && (stale(active, sm) || active.model !== ctx.model)) await advance(ctx);
+      if (active && current(ctx) && active.model !== ctx.model) await advance(ctx);
       if (!active || !current(ctx)) return;
-      const state = active, core = state.core, messages = state.render(request);
+      const state = active, core = state.core;
+      if (stale(state, sm) || state.length !== sm.getModelBranchView().length)
+        return { messages: preview(sdk, ctx, state, request) };
+      const messages = state.render(request);
       if (state.checkBudget) {
         const breakdown = await ctx.getContextBreakdown();
         if (active !== state || !current(ctx)) return;

@@ -101,7 +101,7 @@ export function sideReminder(boundary: Host) {
   return boundary.role === 'developer' ? text(boundary) : undefined;
 }
 
-type Instructions = PendingInstructionsNotice & { paused?: string; responseId?: string; turn?: string };
+type Instructions = PendingInstructionsNotice & { pause?: { text?: string; responseId?: string }; turn?: string };
 
 function pinnedKey(sm: Host) {
   const header = sm.getHeader();
@@ -112,17 +112,17 @@ export function pendingNotice(sdk: Host, ctx: Host, core: PenroLoop, messages: H
   const { provider = '', id, api } = ctx.model;
   const tail = messages.at(-1);
   if (!tail) return;
-  const paused = tail.role === 'assistant' && tail.stopDetails?.type === 'pause_turn';
-  const converted = tail.role === 'custom' || tail.steering || tail.richText || tail.role === 'fileMention'
+  const pause = tail.role === 'assistant' && tail.stopDetails?.type === 'pause_turn'
+    ? { text: text(tail), responseId: typeof tail.responseId === 'string' ? tail.responseId : undefined } : undefined;
+  const converted = !pause && (tail.role === 'custom' || tail.steering || tail.richText || tail.role === 'fileMention')
     ? sdk.convertToLlm(sdk.wrapSteeringForModel([tail]), ctx.model) : messages;
-  const anchor = paused ? undefined : extractTailAnchor(converted);
-  const progress = paused ? text(tail) : undefined;
-  if (!anchor && !progress) return;
+  const anchor = pause ? undefined : extractTailAnchor(converted);
+  if (!anchor && !pause?.text?.trim() && !pause?.responseId?.trim()) return;
   const sm = ctx.sessionManager;
   return {
     core, provider, modelId: id, api, sessionId: pinnedKey(sm) ?? sm.getSessionId(),
     rawText: notice, instructionsText: sanitizeInstructionsNotice(notice), requestsAtCreate: requests,
-    tailAnchor: anchor, paused: progress, responseId: tail.responseId, injected: false,
+    tailAnchor: anchor, pause, injected: false,
   } satisfies Instructions;
 }
 
@@ -163,15 +163,21 @@ export function applyNotice(payload: Host, ctx: Host, pending: Instructions, cor
   const pinned = pinnedKey(sm), key = pinned ?? sm.getSessionId();
   if (key !== pending.sessionId) return;
   if (typeof payload.instructions === 'string' && payload.instructions.includes(pending.instructionsText)) return;
-  const input = comparisonInput(payload.input, pending);
-  if (pending.paused) {
+  let input = comparisonInput(payload.input, pending);
+  let tailAnchor = pending.tailAnchor;
+  if (pending.pause) {
     const last = input.at(-1);
-    if (last ? last.role !== 'assistant' || text(last) !== pending.paused
-      : !pending.responseId || pending.responseId !== payload.previous_response_id) return;
+    if (payload.input.length && last?.role !== 'assistant') return;
+    const expected = last ? pending.pause.text : pending.pause.responseId;
+    const actual = last ? text(last) : payload.previous_response_id;
+    if (!expected || actual !== expected) return;
+    // Project only the verified pause evidence into the shared text matcher, never onto the wire.
+    tailAnchor = extractTailAnchor([{ role: 'user', content: expected }]);
+    input = [{ role: 'user', content: last?.content ?? actual }];
   }
   // /clear rotates the transport session, not the journal UUID. Only Codex identifies it independently.
   const wire = !pinned && codex ? session : key;
-  const candidate = wire === key ? pending : { ...pending, sessionId: wire };
+  const candidate = wire === key && !pending.pause ? pending : { ...pending, sessionId: wire, tailAnchor };
   const result = applyOpenAIResponsesNotice(input === payload.input ? payload : { ...payload, input }, ctx, candidate, core, wire);
   if (!result.payload) return;
   // Until the reply, retries can rebuild the payload from scratch on either transport.
@@ -180,20 +186,22 @@ export function applyNotice(payload: Host, ctx: Host, pending: Instructions, cor
   return result.payload;
 }
 
-let settingsModule: Host | undefined;
-function scoped(sdk: Host, ctx: Host) {
-  const api = sdk.findScopedSettings ? sdk : settingsModule?.Settings === sdk.Settings ? settingsModule : undefined;
-  return api?.findScopedSettings?.(ctx.cwd);
+function scoped(sdk: Host, ctx: Host): Host {
+  // Concurrent agents can share a cwd but not their settings. Bind to the live session.
+  if (sdk?.AgentRegistry) {
+    const session = ctx.agent?.id && sdk.AgentRegistry.global?.()?.get?.(ctx.agent.id)?.session;
+    if (ctx.sessionManager && session?.settings && session.sessionManager === ctx.sessionManager) return session.settings;
+  } else if (ctx.cwd && typeof sdk?.findScopedSettings === 'function') {
+    const settings = sdk.findScopedSettings(ctx.cwd);
+    if (settings) return settings;
+  }
+  throw Error('Unsupported OMP version: cannot resolve the active settings scope.');
 }
 
 export async function agentDirectory(sdk: Host, ctx: Host): Promise<string> {
-  if (process.versions.bun && !sdk.findScopedSettings && !settingsModule) {
-    // @ts-expect-error OMP supplies this literal builtin through its bundled loader.
-    settingsModule = await import('@oh-my-pi/pi-coding-agent/config/settings');
-  }
-  const settings = scoped(sdk, ctx);
-  if (sdk.Settings && !settings) throw Error('Cannot resolve the active OMP settings scope.');
-  return settings?.getAgentDir?.() ?? sdk.getAgentDir();
+  const dir = scoped(sdk, ctx).getAgentDir?.();
+  if (typeof dir !== 'string' || !dir) throw Error('Unsupported OMP version: missing scoped agent directory.');
+  return dir;
 }
 
 const retained = {
@@ -202,5 +210,7 @@ const retained = {
 };
 export function retainedBudget(sdk: Host, ctx: Host): number | undefined {
   const settings = scoped(sdk, ctx);
-  return settings?.rawValue ? settings.rawValue(retained) : settings?.get?.(retained.definition.id);
+  if (typeof settings.rawValue === 'function') return settings.rawValue(retained);
+  if (typeof settings.get === 'function') return settings.get(retained.definition.id);
+  throw Error('Unsupported OMP version: missing scoped retained-message budget reader.');
 }

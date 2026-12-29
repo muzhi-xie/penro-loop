@@ -66,25 +66,52 @@ type Crop = { before: Host; after: Host; keep?: Set<string> };
 type Originals = Map<string, Host> & { crops?: Map<string, Crop>; companions?: Map<string, Host[]> };
 export type MessageBatch = { records: Message[]; originals: Originals; callId?: string; matched: number };
 
+function add<K, T>(index: Map<K, T[]>, key: K, item: T) {
+  const bucket = index.get(key);
+  if (bucket) bucket.push(item);
+  else index.set(key, [item]);
+}
+
+// Only colliding envelopes need a content index. Keep provider snapshots and details out of it.
+function contentKey(m: Host) {
+  const value = m.content ?? m.summary ?? m;
+  return typeof value === 'string' ? `s:${value}` : JSON.stringify(value);
+}
+function byContent<T>(frames: (item: T) => Host[]) {
+  const indexes = new Map<T[], Map<string, T[]>>();
+  return (bucket: T[] | undefined, m: Host) => {
+    if (!bucket || bucket.length < 2) return bucket;
+    let index = indexes.get(bucket);
+    if (!index) {
+      indexes.set(bucket, index = new Map());
+      for (const item of bucket) {
+        for (const frame of frames(item)) {
+          const key = contentKey(frame);
+          if (index.get(key)?.at(-1) !== item) add(index, key, item);
+        }
+      }
+    }
+    return index.get(contentKey(m));
+  };
+}
+
 // Native replay reuses persisted messages (or surviving blocks of a stripped assistant),
 // but reconstructs custom and branch-summary envelopes. Never assign IDs by context position.
-function persisted(branch: Host[]) {
+function persisted(branch: Host[], messages: Host[]) {
+  const retained = new Set(messages);
   const rows = new Map<Host | string, Host[]>();
-  function add(key: Host | string, row: Host) {
-    const bucket = rows.get(key);
-    if (bucket) bucket.push(row);
-    else rows.set(key, [row]);
-  }
+  const envelopes = byContent<Host>(row => [row]);
   for (let i = branch.length - 1; i >= 0; i--) {
     const row = branch[i];
     if (row.type === 'reset_boundary') break;
     if (row.type === 'message') {
       const m = row.message;
-      add(m, row);
-      if (m.role === 'assistant' && calls(m).length)
-        for (const b of blocks(m)) if (b.type === 'toolCall' || b.type === 'text') add(b, row);
+      add(rows, m, row);
+      if (m.role === 'assistant' && !retained.has(m) && calls(m).length)
+        for (const b of blocks(m)) if (b.type === 'toolCall' || b.type === 'text') add(rows, b, row);
     } else if (row.type === 'custom_message' && !row.excludeFromContext || row.type === 'branch_summary') {
-      add(`${Date.parse(row.timestamp)}:${row.customType ?? row.fromId}`, row);
+      const role = row.type === 'custom_message' ? 'custom' : 'branchSummary';
+      add(rows, `${Date.parse(row.timestamp)}:${role}:${row.customType ?? row.fromId ?? ''}`, row);
     }
   }
   return (m: Host) => {
@@ -92,11 +119,16 @@ function persisted(branch: Host[]) {
     if (row) return row;
     if (m.role === 'assistant') {
       const block = calls(m)[0] ?? blocks(m).find(b => b.type === 'text');
-      if (block) return rows.get(block)?.pop();
+      const bucket = block && rows.get(block);
+      while (bucket?.length) {
+        const candidate = bucket.pop()!;
+        if (retained.has(candidate.message)) continue;
+        retained.add(candidate.message);
+        return candidate;
+      }
     } else if (m.role === 'custom' || m.role === 'branchSummary') {
-      const bucket = rows.get(`${m.timestamp}:${m.customType ?? m.fromId}`);
-      const i = bucket?.findLastIndex(e => isDeepStrictEqual(e.content ?? e.summary, m.content ?? m.summary));
-      if (bucket && i !== undefined && i >= 0) return bucket.splice(i, 1)[0];
+      const bucket = envelopes(rows.get(key(m)), m), entry = bucket?.at(-1);
+      if (entry && isDeepStrictEqual(entry.content ?? entry.summary, m.content ?? m.summary)) return bucket?.pop();
     }
   };
 }
@@ -111,7 +143,7 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
     model: ctx.model, retainedMessageTokenBudget: retainedBudget(sdk, ctx),
     inFlightToolCallIds: pending ? new Set(batch.map(b => b.id)) : undefined,
   });
-  const rows = messages.map(persisted(branch));
+  const rows = messages.map(persisted(branch, messages));
   const records: Message[] = [];
   const originals: Originals = new Map();
   const results = new Map<Host, string>();
@@ -218,8 +250,14 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
 function synthetic(content: string, timestamp: number, historyRewriteAt: number) {
   return { role: 'user', attribution: 'agent', synthetic: true, content, timestamp, historyRewriteAt };
 }
-function key(m: Host) {
-  return `${m.timestamp}:${m.role}:${m.customType ?? m.toolCallId ?? m.fromId ?? ''}`;
+function key(m: Host, call?: Host) {
+  const prefix = `${m.timestamp}:${m.role}:`;
+  if (m.role === 'assistant') {
+    const first = call ?? blocks(m).find(b => b.type === 'toolCall');
+    return prefix + (first ? JSON.stringify([first.id, first.name]) : '');
+  }
+  if (m.role === 'toolResult') return prefix + JSON.stringify([m.toolCallId, m.toolName, !!m.isError]);
+  return prefix + (m.customType ?? m.fromId ?? '');
 }
 function matches(m: Host, original: Host, change?: Crop) {
   if (m === original) return true;
@@ -240,8 +278,9 @@ function matches(m: Host, original: Host, change?: Crop) {
 }
 
 /** Compile once per sync. Requests may be clones, prefixes, or contain unsynced messages. */
-export function projection(originals: Originals, nodes: Node[], sources: (id: string) => Message[]) {
+export function projection(originals: Originals, nodes: Node[], sources: (id: string) => Message[], raw?: Message[]) {
   const active = new Set<string>(), summaries = new Map<string, Node>(), receipts = new Map<string, string>();
+  if (raw) for (const m of raw) active.add(m.id);
   const text = new Map<Node, string>();
   for (const node of nodes) {
     if (!node.messages) text.set(node, summaryMessage(node));
@@ -256,8 +295,9 @@ export function projection(originals: Originals, nodes: Node[], sources: (id: st
     return (request: Host[]) => request.some(m => m.excludeFromContext && !interrupt(m))
       ? request.filter(m => !m.excludeFromContext || interrupt(m)) : request;
 
-  type Entry = { id: string; frame: Host };
-  const index = new Map<string, Entry[]>(), gaps = new Set<string | Node>();
+  type Entry = { id: string; frame: Host; change?: Crop };
+  const exact = new Map<Host, Entry | undefined>(), index = new Map<string, Entry[]>(), gaps = new Set<string | Node>();
+  const candidates = byContent<Entry>(({ frame, change }) => change ? [frame, change.before, change.after] : [frame]);
   let anchor: string | Node | undefined, cutoff = 0;
   for (const [id, m] of originals) {
     const summary = summaries.get(id);
@@ -270,22 +310,52 @@ export function projection(originals: Originals, nodes: Node[], sources: (id: st
       anchor = summary ?? id;
     }
     for (const frame of [...originals.companions?.get(id) ?? [], m]) {
-      const k = key(frame), bucket = index.get(k), entry = { id, frame };
-      if (bucket) bucket.push(entry);
-      else index.set(k, [entry]);
+      const change = frame === m ? originals.crops?.get(id) : undefined;
+      const entry = { id, frame, change };
+      exact.set(frame, exact.has(frame) ? undefined : entry);
+      if (!change) add(index, key(frame), entry);
+      else {
+        if (change.before !== frame) exact.set(change.before, exact.has(change.before) ? undefined : entry);
+        // Any surviving call can be first in a stripped assistant.
+        const keys = new Set([key(frame), key(change.after)]);
+        for (const call of calls(change.before)) keys.add(key(frame, call));
+        for (const k of keys) add(index, k, entry);
+      }
     }
   }
   const removed = receiptMessage('Earlier context removed.');
   return (request: Host[]) => {
-    const out: Host[] = [], used = new Set<Entry>(), emitted = new Set<Node>();
+    const out: Host[] = [], emitted = new Set<Node>();
+    const resolved: (Entry | undefined)[] = [], used = new Set<Entry>(), clones = new Map<Entry[], number[]>();
+    // Reserve persisted identities before a clone can consume their edit.
+    for (const [i, m] of request.entries()) {
+      if (transient(m, request[i + 1])) continue;
+      const entry = exact.get(m);
+      if (entry) {
+        if (!used.has(entry)) {
+          resolved[i] = entry;
+          used.add(entry);
+        }
+      } else {
+        const bucket = candidates(index.get(key(m)), m);
+        if (bucket?.length && matches(m, bucket[0].frame, bucket[0].change)) add(clones, bucket, i);
+      }
+    }
+    for (const [bucket, positions] of clones) {
+      const remaining = bucket.length === 1 ? bucket : bucket.filter(e => !used.has(e));
+      // Equal clones have an occurrence order only when the whole group is present.
+      if (positions.length !== remaining.length || used.has(remaining[0])) continue;
+      for (const [i, entry] of remaining.entries()) {
+        resolved[positions[i]] = entry;
+        used.add(entry);
+      }
+    }
     let edited = false, leading = false, started = false;
     for (const [i, m] of request.entries()) {
       if (m.excludeFromContext && !interrupt(m)) continue;
-      const entry = transient(m, request[i + 1]) ? undefined : index.get(key(m))?.find(e =>
-        !used.has(e) && matches(m, e.frame, originals.crops?.get(e.id)));
+      const entry = resolved[i];
       let frame = m;
       if (entry) {
-        used.add(entry);
         const { id } = entry, summary = summaries.get(id), receipt = receipts.get(id), change = originals.crops?.get(id);
         if (summary) {
           if (emitted.has(summary)) continue;
