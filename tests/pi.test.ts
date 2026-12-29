@@ -1600,3 +1600,184 @@ test('Pi /tree branch switch resets cleanly without leaking old branch summaries
   assert.doesNotMatch(JSON.stringify(outFork), /old branch B secret|Summary X/);
   assert.deepEqual(outFork.map((m: any) => m.content), ['common A', 'new branch D']);
 });
+
+test('Pi CLI --fork inherits parent archive via header.parentSession on startup and survives missing/invalid parent files', (t) => {
+  const o = session(t);
+  let sessionId = 'cli-parent';
+  let header: Record<string, unknown> = { type: 'session', id: sessionId };
+  let activeEntries = [
+    { sourceEntry: { id: 'e1' }, messages: [{ role: 'user', content: 'early work to compact' }] },
+    { sourceEntry: { id: 'e2' }, messages: [{ role: 'assistant', content: 'early reply' }] },
+    { sourceEntry: { id: 'e3' }, messages: [{ role: 'user', content: 'current task' }] },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getHeader: () => header,
+      buildSessionProjection: () => ({
+        entries: activeEntries,
+        messages: activeEntries.flatMap((e) => e.messages),
+      }),
+    },
+  };
+  const mount = () => {
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+    });
+    return { hooks, core: () => core };
+  };
+
+  // Parent compacts early turn, continues with e3b, then adds a later turn e4 with a secret canary.
+  const parentInst = mount();
+  parentInst.hooks.session_start({ reason: 'startup' }, ctx);
+  parentInst.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx);
+  const [first, second] = parentInst.core().view();
+  parentInst.core().replace([{ start_id: first.id, end_id: second.id, text: 'Compacted early work' }]);
+  activeEntries = [
+    ...activeEntries,
+    { sourceEntry: { id: 'e3b' }, messages: [{ role: 'assistant', content: 'post-compact reply' }] },
+  ];
+  parentInst.hooks.agent_settled({}, ctx);
+  const parentSnapshotAtE3b = [...activeEntries];
+  activeEntries = [
+    ...activeEntries,
+    { sourceEntry: { id: 'e4' }, messages: [{ role: 'assistant', content: 'PARENT_ONLY_SECRET_991' }] },
+  ];
+  parentInst.hooks.agent_settled({}, ctx);
+
+  const parentFile = join(o.workspace, 'cli-parent.jsonl');
+  writeFileSync(parentFile, JSON.stringify({ type: 'session', id: 'cli-parent' }) + '\n');
+
+  // 1. CLI `pi --fork` from compacted parent tip fires reason="startup" with header.parentSession.
+  sessionId = 'cli-child-tip';
+  header = { type: 'session', id: sessionId, parentSession: parentFile };
+  const childTip = mount();
+  childTip.hooks.session_start({ reason: 'startup' }, ctx);
+  const tipOut = childTip.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.match(JSON.stringify(tipOut), /Compacted early work/);
+  assert.ok(childTip.core().history().length >= 1, 'CLI --fork must seed child archive from parent');
+
+  // 2. CLI `pi --fork` from an earlier post-compaction prefix (e3b) inherits summary without leaking later e4 secret.
+  sessionId = 'cli-child-prefix';
+  header = { type: 'session', id: sessionId, parentSession: parentFile };
+  activeEntries = parentSnapshotAtE3b;
+  const childPrefix = mount();
+  childPrefix.hooks.session_start({ reason: 'startup' }, ctx);
+  const prefixOut = childPrefix.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.match(JSON.stringify(prefixOut), /Compacted early work/);
+  assert.doesNotMatch(JSON.stringify(prefixOut), /PARENT_ONLY_SECRET_991/);
+  assert.doesNotMatch(readFileSync(join(childPrefix.core().archive, 'history.jsonl'), 'utf8'), /PARENT_ONLY_SECRET_991/);
+
+  // 3. Missing, malformed, self-fork, or invalid-ID parentSession files must never crash session startup.
+  const malformedFile = join(o.workspace, 'malformed-parent.jsonl');
+  writeFileSync(malformedFile, '{not valid json\n');
+  const badIdFile = join(o.workspace, 'bad-id-parent.jsonl');
+  writeFileSync(badIdFile, JSON.stringify({ type: 'session', id: '../escape' }) + '\n');
+  const selfFile = join(o.workspace, 'self-parent.jsonl');
+  writeFileSync(selfFile, JSON.stringify({ type: 'session', id: 'cli-self-fork' }) + '\n');
+  for (const [sid, badParent] of [
+    ['cli-missing-parent', join(o.workspace, 'does-not-exist.jsonl')],
+    ['cli-malformed-parent', malformedFile],
+    ['cli-bad-id-parent', badIdFile],
+    ['cli-self-fork', selfFile],
+  ] as const) {
+    sessionId = sid;
+    header = { type: 'session', id: sid, parentSession: badParent };
+    const inst = mount();
+    inst.hooks.session_start({ reason: 'startup' }, ctx);
+    const out = inst.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+    assert.equal(out.length, activeEntries.length);
+  }
+
+  // 4. Reloading an existing forked child preserves its own archive without re-forking.
+  sessionId = 'cli-child-prefix';
+  header = { type: 'session', id: sessionId, parentSession: parentFile };
+  const reloadedChild = mount();
+  reloadedChild.hooks.session_start({ reason: 'startup' }, ctx);
+  const reloadedOut = reloadedChild.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.match(JSON.stringify(reloadedOut), /Compacted early work/);
+  assert.doesNotMatch(JSON.stringify(reloadedOut), /PARENT_ONLY_SECRET_991/);
+});
+
+test('both CLI --fork and interactive /fork inherit summaries and deletions from an active /tree branch', (t) => {
+  const o = session(t);
+  let sessionId = 'tree-fork-parent';
+  let header: Record<string, unknown> = { type: 'session', id: sessionId };
+  const branchA = [
+    { sourceEntry: { id: 'a1' }, messages: [{ role: 'user', content: 'shared start' }] },
+    { sourceEntry: { id: 'a2' }, messages: [{ role: 'assistant', content: 'BRANCH_A_ONLY_SECRET' }] },
+    { sourceEntry: { id: 'a3' }, messages: [{ role: 'user', content: 'branch A tail' }] },
+  ];
+  let activeEntries = branchA;
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getHeader: () => header,
+      buildSessionProjection: () => ({
+        entries: activeEntries,
+        messages: activeEntries.flatMap((e) => e.messages),
+      }),
+    },
+  };
+  const mount = () => {
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+    });
+    return { hooks, core: () => core };
+  };
+
+  // Start on Branch A and summarize a1..a2.
+  const inst = mount();
+  inst.hooks.session_start({ reason: 'startup' }, ctx);
+  inst.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx);
+  const [a1, a2] = inst.core().view();
+  inst.core().replace([{ start_id: a1.id, end_id: a2.id, text: 'Branch A summary' }]);
+
+  // Switch via /tree to Branch B, summarize b1..b2 and delete b3, then add b4.
+  const branchB = [
+    { sourceEntry: { id: 'a1' }, messages: [{ role: 'user', content: 'shared start' }] },
+    { sourceEntry: { id: 'b2' }, messages: [{ role: 'assistant', content: 'branch B detail' }] },
+    { sourceEntry: { id: 'b3' }, messages: [{ role: 'assistant', content: 'BRANCH_B_DELETED_NOISE' }] },
+    { sourceEntry: { id: 'b4' }, messages: [{ role: 'user', content: 'branch B latest' }] },
+  ];
+  activeEntries = branchB;
+  inst.hooks.session_tree({}, ctx);
+  inst.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx);
+  const [ba1, b2, b3] = inst.core().view();
+  inst.core().replace([
+    { start_id: ba1.id, end_id: b2.id, text: 'Branch B summary' },
+    { start_id: b3.id, text: null },
+  ]);
+  activeEntries = [
+    ...branchB,
+    { sourceEntry: { id: 'b5' }, messages: [{ role: 'assistant', content: 'branch B settled' }] },
+  ];
+  inst.hooks.agent_settled({}, ctx);
+
+  const parentFile = join(o.workspace, 'tree-fork-parent.jsonl');
+  writeFileSync(parentFile, JSON.stringify({ type: 'session', id: 'tree-fork-parent' }) + '\n');
+
+  for (const mode of ['cli', 'interactive'] as const) {
+    sessionId = `fork-from-b-${mode}`;
+    header = mode === 'cli' ? { type: 'session', id: sessionId, parentSession: parentFile } : { type: 'session', id: sessionId };
+    const forked = mount();
+    forked.hooks.session_start(
+      mode === 'cli' ? { reason: 'startup' } : { reason: 'fork', previousSessionFile: parentFile },
+      ctx,
+    );
+    const out = forked.hooks.context({ messages: activeEntries.flatMap((e) => e.messages) }, ctx).messages;
+    const serialized = JSON.stringify(out);
+    assert.equal(out.length, 3, `${mode} fork must keep compacted + deleted message count`);
+    assert.match(out[0].content, /Branch B summary/, `${mode} fork must retain active /tree branch summary`);
+    assert.ok(!out.some((m: any) => m.content === 'BRANCH_B_DELETED_NOISE'), `${mode} fork must keep deleted message hidden`);
+    assert.doesNotMatch(serialized, /Branch A summary|BRANCH_A_ONLY_SECRET/, `${mode} fork must not leak Branch A`);
+  }
+});

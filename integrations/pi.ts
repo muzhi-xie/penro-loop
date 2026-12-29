@@ -306,13 +306,17 @@ function findSummaryKey(ctx: Host, savedId: string): string {
   return `${savedId}:${idx !== undefined && idx >= 0 ? idx : 0}`;
 }
 function previousSession(path: string) {
-  const fd = openSync(path, 'r');
   try {
-    const buffer = Buffer.alloc(65536);
-    const header = JSON.parse(buffer.toString('utf8', 0, readSync(fd, buffer)).split('\n', 1)[0]);
-    return header.type === 'session' && typeof header.id === 'string' ? header.id : undefined;
-  } finally {
-    closeSync(fd);
+    const fd = openSync(path, 'r');
+    try {
+      const buffer = Buffer.alloc(65536);
+      const header = JSON.parse(buffer.toString('utf8', 0, readSync(fd, buffer)).split('\n', 1)[0]);
+      return header.type === 'session' && typeof header.id === 'string' ? header.id : undefined;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
   }
 }
 function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
@@ -578,28 +582,48 @@ export function createPiExtension(options: PiOptions = {}) {
       const directory = dirFor(session);
       const live = opts?.skipBranchCheck ? undefined : liveEntryMessageIds(ctx);
       if (!active || activeBaseSession !== session) {
-        if (
-          start?.reason === 'fork' &&
-          start.previousSessionFile &&
-          !existsSync(join(directory, 'history.jsonl'))
-        ) {
+        const headerParent = ctx.sessionManager?.getHeader?.()?.parentSession;
+        const forkSourceFile =
+          (start?.reason === 'fork' && typeof start.previousSessionFile === 'string' && start.previousSessionFile) ||
+          (typeof headerParent === 'string' && headerParent ? headerParent : undefined);
+        if (forkSourceFile && !existsSync(join(directory, 'history.jsonl'))) {
           const entries = projectionEntries(ctx);
           const last = entries.findLast((e: Host) => e.sourceEntry?.id && e.messages?.length);
-          const parent = last && previousSession(start.previousSessionFile);
-          if (parent && existsSync(join(dirFor(parent), 'history.jsonl'))) {
+          const parent = last ? previousSession(forkSourceFile) : undefined;
+          if (last && parent && parent !== session) {
             try {
-              const source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
+              const parentDir = dirFor(parent);
+              const savedParentBranch = readSavedBranch(parentDir);
+              const candidateIds =
+                savedParentBranch && savedParentBranch !== parent && savedParentBranch !== session
+                  ? [savedParentBranch, parent]
+                  : [parent];
               const point: HistoryPoint = { through: last.sourceEntry.id + ':' + (last.messages.length - 1) };
-              if (!live || isArchiveCompatibleWithLive(source, live.liveIds, false, point)) {
-                source.fork({
-                  session,
-                  directory,
-                  workspace,
-                  point,
-                });
+              for (const candidateId of candidateIds) {
+                const candidateDir = dirFor(candidateId);
+                if (!existsSync(join(candidateDir, 'history.jsonl'))) continue;
+                try {
+                  const source = new PenroLoop({
+                    preset: options.preset,
+                    session: candidateId,
+                    directory: candidateDir,
+                    workspace,
+                  });
+                  if (!live || isArchiveCompatibleWithLive(source, live.liveIds, false, point)) {
+                    source.fork({
+                      session,
+                      directory,
+                      workspace,
+                      point,
+                    });
+                    break;
+                  }
+                } catch {
+                  // Try fallback candidate if the saved branch archive does not match this fork point.
+                }
               }
             } catch {
-              // If parent history belongs to an incompatible branch, start a clean forked archive.
+              // If parent history is invalid or belongs to an incompatible branch, start a clean forked archive.
             }
           }
         }
