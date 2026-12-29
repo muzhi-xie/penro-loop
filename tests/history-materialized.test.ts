@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { publicMessage } from '../integrations/dsh.ts';
+import { Runtime } from '../src/runtime.ts';
 import { PenroLoop, type Node } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -169,4 +170,229 @@ test('a retained deletion keeps its cue until a descendant prefix clips it', t =
   });
   assert.equal(descendant.view()[1].text, 'summary');
   assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-cue/);
+});
+
+test('a partial deleted fold is not clipped if its published directory recipient lost provenance', t => {
+  const o = session(t);
+  const core = new PenroLoop(o);
+  const [c, d, b, a] = ['c', 'd', 'b', 'excluded-cue'].map(id => ({ id, role: 'assistant', content: id }));
+  const [first, second, start, end] = core.sync([c, d, b, a]);
+  const [, , fold] = core.replace([{ start_id: start.id, end_id: end.id, text: 'fold' }]).messages;
+  const [recipient] = core.replace([
+    { start_id: first.id, end_id: second.id, text: 'retained' },
+    { start_id: fold.id, text: null },
+  ]).messages;
+  assert.match(recipient.text!, /excluded-cue/);
+  core.nativeCompacted({ key: 'checkpoint', summary: 'native', prefixIds: [c.id] });
+  assert.deepEqual(core.sync([published(core, recipient), b]).map(n => n.id), [recipient.id]);
+  const directory = join(o.workspace, 'child');
+  assert.throws(() => core.fork({ ...o, session: 'child', directory, point: {} }), /spanning the historical boundary/);
+  assert.ok(!existsSync(directory));
+});
+
+for (const transfer of [false, true]) test(`an untracked directory matters only on a retained transfer path: ${transfer}`, t => {
+  const o = session(t);
+  const core = new PenroLoop(o);
+  const [u, v, a, b, c] = ['private-u', 'private-v', 'private-a', 'b', 'c']
+    .map(id => ({ id, role: 'assistant', content: id }));
+  const [first, second, start, end, last] = core.sync([u, v, a, b, c]);
+  const [old, fold] = core.replace([
+    { start_id: first.id, end_id: second.id, text: 'old' },
+    { start_id: start.id, end_id: end.id, text: 'fold' },
+  ]).messages;
+  core.nativeCompacted({ key: 'checkpoint', summary: 'native', prefixIds: [u.id] });
+  core.sync([published(core, old), a, b, c]);
+  core.replace([
+    { start_id: old.id, text: null },
+    { start_id: fold.id, text: null },
+    ...(transfer ? [{ start_id: last.id, text: 'recipient' }] : []),
+  ]);
+  core.sync(transfer ? [b, c] : [b]);
+  const directory = join(o.workspace, 'child');
+  const fork = () => core.fork({ ...o, session: 'child', directory, point: {} });
+  if (transfer) {
+    assert.throws(fork, /spanning the historical boundary/);
+    assert.ok(!existsSync(directory));
+  } else {
+    const child = fork();
+    assert.deepEqual(child.sync([b]), []);
+    assert.equal(child.historicalNode(old.id), undefined);
+    assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-/);
+  }
+});
+
+test('a copied version with a missing transaction clips directory cues from all possible recipients', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b, c] = ['a', 'excluded-cue', 'c'].map(id => ({ id, role: 'assistant', content: id }));
+  const call = { id: 'call', role: 'assistant', content: 'pending', calls: ['wire'] };
+  const result = { id: 'result', role: 'toolResult', content: 'complete', resultFor: 'wire' };
+  const [start, excluded, independent, pending] = parent.sync([a, b, c, call]);
+  const first = parent.replace([{ start_id: start.id, end_id: excluded.id, text: 'fold' }]);
+  const [fold] = first.messages;
+  const [, , completed] = parent.sync([a, c, call, result]);
+  assert.equal(completed.id, pending.id);
+  const second = parent.replace([
+    { start_id: independent.id, text: 'retained' },
+    { start_id: fold.id, text: null },
+  ]);
+  assert.match(second.messages[0].text!, /excluded-cue/);
+  parent.sync([a, b, c, call, result]);
+
+  const child = parent.fork({ ...o, session: 'child', directory: join(o.workspace, 'child'), point: {} });
+  assert.equal(child.history()[0], second.commit);
+  const directory = join(o.workspace, 'descendant');
+  const descendant = child.fork({ ...o, session: 'descendant', directory, point: { commit: second.commit } });
+  assert.equal(descendant.view()[0].text, 'retained');
+  assert.deepEqual(descendant.sync([a, c, call, result]).map(n => n.id), [second.messages[0].id, completed.id]);
+  assert.equal(descendant.historicalNode(excluded.id), undefined);
+  assert.equal(descendant.historicalNode(fold.id), undefined);
+  for (const name of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(join(directory, name), 'utf8'), /excluded-cue/);
+});
+
+test('a discarded draft does not make a later deletion recipient ambiguous', t => {
+  const o = session(t);
+  const runtime = new Runtime(o.session, o.directory, o.workspace);
+  const [a, b, c] = runtime.sync(['original', 'independent-cue', 'excluded-cue']
+    .map(id => ({ id, role: 'assistant', content: id })));
+  runtime.prepare([{ start_id: c.id, end_id: c.id, replacement_file: null }]);
+
+  const parent = new PenroLoop(o);
+  const { commit, messages: [mixed, independent] } = parent.replace([
+    { start_id: a.id, text: 'mixed' },
+    { start_id: b.id, text: 'independent' },
+    { start_id: c.id, text: null },
+  ]);
+  assert.match(mixed.text!, /excluded-cue/);
+  assert.match(independent.text!, /independent-cue/);
+  const directory = join(o.workspace, 'child');
+  const fork = parent.fork({ ...o, session: 'child', directory, point: { commit, through: independent.id } });
+  assert.deepEqual(fork.view().map(n => n.text), ['mixed', independent.text]);
+  assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /excluded-cue/);
+
+  const full = { ...o, session: 'full', directory: join(o.workspace, 'full') };
+  parent.fork({ ...full, point: {} });
+  const reopened = new PenroLoop(full);
+  const point = { commit, through: independent.id };
+  assert.deepEqual(reopened.at(point).map(n => n.text), ['mixed', independent.text]);
+  const descendant = join(o.workspace, 'descendant');
+  reopened.fork({ ...o, session: 'descendant', directory: descendant, point });
+  assert.doesNotMatch(readFileSync(join(descendant, 'history.jsonl'), 'utf8'), /excluded-cue/);
+});
+
+for (const kind of ['native', 'rewrite', 'correction', 'mixed', 'retained']) test(`only transferred entries clip a published directory: ${kind}`, t => {
+  const o = session(t);
+  const parent = new PenroLoop({ ...o, preset: 'experimental' });
+  const [d, cue, a, b] = ['d', 'private-cue', 'safe-start', 'safe-end'].map(id => ({ id, role: 'assistant', content: id }));
+  parent.sync([d]);
+  parent.nativeCompacted({ key: 'checkpoint', summary: 'native', prefixIds: [d.id] });
+  const native = parent.replacementFor('checkpoint')!;
+  if (kind === 'correction') parent.replace([{ start_id: native, text: 'note', correction: true }]);
+  if (kind === 'rewrite') parent.replace([{ start_id: native, text: 'rewrite', override: true }]);
+  const mixed = kind === 'mixed' || kind === 'retained';
+  const groups = parent.sync(mixed ? [d, cue, a, b] : [d, a, b]);
+  const [summary] = parent.replace([
+    { start_id: groups.at(-2)!.id, end_id: groups.at(-1)!.id, text: 'summary' },
+    { start_id: groups[0].id, end_id: groups.at(-3)!.id, text: null },
+  ]).messages;
+  assert.match(summary.text!, /safe-start/);
+  if (mixed) assert.match(summary.text!, /private-cue/);
+  parent.nativeCompacted({ key: 'cut', summary: 'unwrap', prefixIds: [a.id] });
+  const retained = kind === 'retained' ? [cue] : [];
+  parent.sync([...retained, published(parent, summary)]);
+
+  const directory = join(o.workspace, 'child');
+  const child = parent.fork({ ...o, session: 'child', directory, point: {} });
+  assert.equal(child.view()[0].text, kind === 'mixed' ? 'summary' : summary.text);
+  if (!retained.length) assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-cue/);
+});
+
+for (const nested of [false, true]) test(`a partial fold deletion cannot lose a sibling checkpoint, nested: ${nested}`, t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b, c] = ['a', 'b', 'c'].map(id => ({ id, role: 'assistant', content: id }));
+  const [, start, end] = parent.sync([a, b, c]);
+  parent.nativeCompacted({ key: 'checkpoint', summary: 'native', prefixIds: [a.id] });
+  const native = parent.replacementFor('checkpoint')!;
+  const sibling = nested ? parent.replace([{ start_id: native, text: 'wrapper' }]).messages[0].id : native;
+  const [, fold] = parent.replace([{ start_id: start.id, end_id: end.id, text: 'fold' }]).messages;
+  parent.replace([{ start_id: sibling, end_id: fold.id, text: null }]);
+  assert.deepEqual(parent.sync([{
+    id: 'checkpoint', role: 'compactionSummary', content: 'native', replacement: native,
+  }, b]), []);
+
+  const directory = join(o.workspace, 'child');
+  assert.throws(() => parent.fork({ ...o, session: 'child', directory, point: {} }), /spanning the historical boundary/);
+  assert.ok(!existsSync(directory));
+  assert.deepEqual(parent.sync([a, b]), []);
+});
+
+test('a deleted partial fold cannot flatten a materialized native checkpoint', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b] = ['a', 'b'].map(id => ({ id, role: 'assistant', content: id }));
+  const [, end] = parent.sync([a, b]);
+  parent.nativeCompacted({ key: 'checkpoint', summary: 'native', prefixIds: [a.id] });
+  const native = parent.replacementFor('checkpoint')!;
+  const [fold] = parent.replace([{ start_id: native, end_id: end.id, text: 'fold' }]).messages;
+  parent.replace([{ start_id: fold.id, text: null }]);
+  assert.deepEqual(parent.sync([{
+    id: 'checkpoint', role: 'compactionSummary', content: 'native', replacement: native,
+  }]), []);
+
+  const directory = join(o.workspace, 'child');
+  assert.throws(() => parent.fork({ ...o, session: 'child', directory, point: {} }), /spanning the historical boundary/);
+  assert.ok(!existsSync(directory));
+});
+
+for (const kind of ['direct', 'fold', 'nested', 'hidden']) test(`a checkpoint cannot silently lose a deletion: ${kind}`, t => {
+  const o = session(t);
+  const root = new PenroLoop(o);
+  const [a, b] = ['a', 'b'].map(id => ({ id, role: 'assistant', content: id }));
+  root.sync([a, b]);
+  root.nativeCompacted({ key: 'checkpoint', summary: 'native', prefixIds: [a.id] });
+  const native = {
+    id: 'checkpoint', role: 'compactionSummary', content: 'native', replacement: root.replacementFor('checkpoint'),
+  };
+  root.sync([native, b]);
+  const parent = root.fork({ ...o, session: 'parent', directory: join(o.workspace, 'parent'), point: {} });
+  const [first, end] = parent.sync([a, b]);
+  const start = kind === 'nested' ? parent.replace([{ start_id: first.id, text: 'inner' }]).messages[0] : first;
+  if (kind === 'direct') {
+    parent.replace([{ start_id: first.id, end_id: end.id, text: null }]);
+  } else {
+    const [fold] = parent.replace([{ start_id: start.id, end_id: end.id, text: 'fold' }]).messages;
+    parent.replace([{ start_id: fold.id, text: null }]);
+  }
+  assert.deepEqual(parent.sync(kind === 'hidden' ? [native] : [native, b]).map(n => n.id), [native.replacement]);
+
+  const directory = join(o.workspace, 'child');
+  assert.throws(() => parent.fork({ ...o, session: 'child', directory, point: {} }), /spanning the historical boundary/);
+  assert.ok(!existsSync(directory));
+  assert.deepEqual(parent.sync([a, b]), []);
+});
+
+test('a clipped materialized summary still deletes its raw sources after a prefix fork', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [cue, a, b, boundary] = ['excluded-cue', 'a', 'b', 'boundary:0']
+    .map(id => ({ id, role: 'assistant', content: id }));
+  const [obsolete, start, end] = parent.sync([cue, a, b]);
+  const [inner] = parent.replace([
+    { start_id: start.id, text: 'inner' },
+    { start_id: obsolete.id, text: null },
+  ]).messages;
+  const [outer] = parent.replace([{ start_id: inner.id, end_id: end.id, text: 'outer' }]).messages;
+  parent.replace([{ start_id: outer.id, text: null }]);
+  const [anchor] = parent.sync([published(parent, inner), boundary]);
+
+  const directory = join(o.workspace, 'child');
+  const options = { ...o, session: 'child', directory };
+  const child = parent.fork({ ...options, point: { through: boundary.id } });
+  assert.deepEqual(child.view().map(n => n.id), [anchor.id]);
+  assert.equal(child.historicalNode(inner.id)?.text, 'inner');
+  assert.deepEqual(new PenroLoop(options).sync([a, boundary]).map(n => n.id), [anchor.id]);
+  for (const name of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(join(directory, name), 'utf8'), /excluded-cue/);
 });
