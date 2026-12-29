@@ -147,11 +147,119 @@ test('linear OMP calls consume just the successful replace, persist the edit and
   assert.equal((await h.view()).at(-1)!.role, 'toolResult');
 });
 
+type PlanHost = Awaited<ReturnType<typeof host>>;
+const planPath = 'local://execution.md';
+const inlinePlan = (body: string) => `<plan path="${planPath}">\n${body}\n</plan>`;
+
+function approve(h: PlanHost, body: string) {
+  h.branch.push({ type: 'mode_change', id: `approve-${h.branch.length}`, mode: 'none',
+    data: { approvedPlanFilePath: planPath } });
+  return h.push('developer', `Execute the approved plan.\n${inlinePlan(body)}`, { synthetic: true, attribution: 'agent' });
+}
+
+function planReference(h: PlanHost, body: string) {
+  return h.push('custom', [{ type: 'text', text: inlinePlan(body) }],
+    { customType: 'plan-mode-reference', display: false, attribution: 'agent' });
+}
+
+test('a recorded replacement across an approved plan keeps it, its reference and the latest request', async t => {
+  const h = await host(t), archive = h.core().archive;
+  h.push('assistant', 'preparation ' + 'notes '.repeat(100));
+  const plan = approve(h, 'keep deployment order');
+  const reference = planReference(h, 'keep deployment order');
+  h.push('assistant', 'execution log ' + 'steps '.repeat(100));
+  const followup = h.push('user', 'continue deployment');
+  await h.fire('agent_end');
+  assert.doesNotMatch(JSON.stringify(h.core().view()), /keep deployment order/);
+  const latest = h.core().view().at(-1)!;
+  const found = await h.call('penro_find', { queries: ['preparation', 'keep deployment order', 'execution log'] });
+  const ids = found.content[0].text.split('\n').slice(1).map((line: string) => line.split(' | ')[0]);
+  assert.equal(ids.length, 2);
+  await h.call('penro_replace', { changes: [{ ...edit(ids[0]), end_id: ids[1] }] });
+  await h.open();
+  assert.equal(h.core().archive, archive);
+  const messages = await h.view();
+  assert.ok(hasSummary(messages));
+  assert.deepEqual(messages.filter(m => ['developer', 'custom'].includes(m.role)), [plan, reference]);
+  assert.deepEqual(messages.find(m => m.content === followup.content), followup);
+  assert.ok(!messages.some(m => m.role === 'assistant' && typeof m.content === 'string' && /preparation|execution log/.test(m.content)));
+  await assert.rejects(h.call('penro_replace', { changes: [edit(latest.id, null)] }), /Latest user request is protected/);
+});
+
+test('native compaction can drop the approved developer message without exposing its recovery reference', async t => {
+  const h = await host(t);
+  approve(h, 'preserve schema');
+  h.push('user', 'execute migration');
+  const firstKeptEntryId = h.branch.at(-1)!.id;
+  const reference = planReference(h, 'preserve schema');
+  await h.fire('agent_end');
+  const saved = { type: 'compaction', id: 'cut', firstKeptEntryId, summary: 'native summary' };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  await h.open();
+  const messages = await h.view();
+  assert.deepEqual(messages, h.sm.buildSessionContext().messages);
+  assert.deepEqual(messages.at(-1), reference);
+  assert.doesNotMatch(JSON.stringify(h.core().view()), /preserve schema/);
+  const found = await h.call('penro_find', { queries: ['preserve schema'] });
+  assert.match(found.content[0].text, /No matching current groups/);
+});
+
+test('approving the same path again makes the previous plan foldable', async t => {
+  const h = await host(t);
+  approve(h, 'obsolete sequence');
+  await h.fire('agent_end');
+  assert.deepEqual(h.core().find(['obsolete sequence']), []);
+  const current = approve(h, 'revised sequence');
+  const found = await h.call('penro_find', { queries: ['obsolete sequence', 'revised sequence'] });
+  assert.match(found.content[0].text, /obsolete sequence/);
+  assert.doesNotMatch(found.content[0].text, /revised sequence/);
+  const id = found.content[0].text.split('\n')[1].split(' | ')[0];
+  await h.call('penro_replace', { changes: [edit(id, null)] });
+  await h.open();
+  assert.deepEqual((await h.view()).filter(m => m.role === 'developer'), [current]);
+  assert.match(h.history(), /obsolete sequence/);
+  assert.ok(!h.core().view().some(n => n.messages?.some(m => m.role === 'developer')));
+});
+
+test('a whole fork inherits plan protection, but a rewritten approval cannot inherit the edit', async t => {
+  const h = await host(t);
+  const index = h.branch.length;
+  const plan = approve(h, 'branch-local constraint');
+  await h.replace();
+  await h.fork();
+  const messages = await h.view();
+  assert.ok(hasSummary(messages));
+  assert.deepEqual(messages.find(m => m.role === 'developer'), plan);
+  assert.deepEqual(h.core().find(['branch-local constraint']), []);
+  const child = h.core().archive;
+  h.branch[index].data.approvedPlanFilePath = 'local://different.md';
+  await h.open();
+  assert.notEqual(h.core().archive, child);
+  assert.ok(!hasSummary(await h.view()));
+  assert.equal(h.core().find(['branch-local constraint']).length, 1);
+});
+
+for (const kind of ['tree', 'clear']) {
+  test(`${kind} does not protect a matching plan without a branch-local approval`, async t => {
+    const h = await host(t), start = h.branch.length;
+    const plan = approve(h, 'reused instructions');
+    await h.fire('agent_end');
+    assert.deepEqual(h.core().find(['reused instructions']), []);
+    if (kind === 'tree') h.branch.splice(start);
+    else h.branch.push({ type: 'reset_boundary', id: 'reset' });
+    h.push('user', 'new task');
+    h.push('developer', plan.content, { synthetic: true, attribution: 'agent' });
+    await h.fire(`session_${kind}`);
+    assert.equal(h.core().find(['reused instructions']).length, 1);
+  });
+}
+
 async function repeatedRead(t: TestContext) {
   const h = await host(t);
   const raw = new Map<string, Host>();
-  const getEntry = (id: string) => raw.get(id) ?? h.branch.find(row => row.id === id && row.type === 'message');
-  const getBranchView = () => h.branch.filter(row => row.type === 'message' || raw.has(row.id))
+  const getEntry = (id: string) => raw.get(id) ?? h.branch.find(row => row.id === id && row.type !== 'custom');
+  const getBranchView = () => h.branch.filter(row => row.type !== 'custom' || raw.has(row.id))
     .map(row => raw.get(row.id) ?? row);
   Object.assign(h.sm, { getEntry, getBranchView, getBranch: getBranchView });
   const input = { path: 'report.txt' };
@@ -187,7 +295,12 @@ async function repeatedRead(t: TestContext) {
 for (const cold of [false, true]) {
   test(`superseded read keeps edits and cumulative usage on ${cold ? 'cold open' : 'live turn_end'}`, async t => {
     const h = await repeatedRead(t), core = h.core();
-    if (cold) await h.second();
+    if (cold) {
+      await h.second();
+      approve(h, 'review the report');
+      planReference(h, 'review the report');
+      await h.fire('agent_end');
+    }
     const before = core.status(), history = h.history();
     assert.equal(before.requests, 4);
     assert.equal(before.bash_ingress_offload_count, 1);
@@ -200,6 +313,10 @@ for (const cold of [false, true]) {
       assert.ok(messages.some(m => /penro_receipt/.test(m.content)));
       assert.deepEqual(messages.find(m => m.toolCallId === 'first')?.content, [{ type: 'text', text: h.notice }]);
       assert.match(messages.find(m => m.toolCallId === 'second')?.content[0].text, /updated report/);
+      if (cold) {
+        assert.deepEqual(messages.slice(-2), h.branch.filter(r => r.message).slice(-2).map(r => r.message));
+        assert.doesNotMatch(JSON.stringify(h.core().view()), /review the report/);
+      }
     };
     if (cold) await h.open();
     else {

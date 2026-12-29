@@ -39,6 +39,35 @@ test('OMP protects real tasks, including delegated prompts and parent wakes, not
   assert.deepEqual(records.filter(m => m.role === 'user').map(m => m.id), tasks.map((_, i) => `m${i}:0`));
 });
 
+test('OMP keeps only the approved directive and its restored reference out of edits, including old summaries', () => {
+  const path = 'local://my.plan[1].md', text = `<plan path="${path}">\nkeep the exact constraint\n</plan>`;
+  const approval = { type: 'mode_change', mode: 'none', id: 'approval', data: { approvedPlanFilePath: path } };
+  const plan = { role: 'developer', synthetic: true, content: text, timestamp: 20 };
+  const queued = { ...plan, content: [{ type: 'text', text: `执行\n${text}\n` }] };
+  const ref = { role: 'custom', customType: 'plan-mode-reference', content: text, display: false, timestamp: 30 };
+  const reference = { ...ref, type: 'custom_message', id: 'ref', timestamp: new Date(30).toISOString() };
+  for (const approved of [plan, queued]) {
+    const other = [
+      { ...plan, content: text.replace(path, 'local://draft.md') },
+      { ...plan, content: 'continue' }, { ...plan, synthetic: false }, { ...plan, role: 'user' },
+      { ...plan, content: text.replace('</plan>', '') },
+    ];
+    const messages = [{ ...plan }, ...other, approved, { ...plan, timestamp: 21 }, ref];
+    const branch = context(messages).sessionManager.getModelBranchView();
+    branch.splice(1, 0, approval);
+    branch[branch.length - 1] = reference;
+    const { records, originals } = canonical(sdk, context(messages, branch), {});
+    const deleted = projection(originals, [], unexpectedSource)(structuredClone(messages));
+    assert.deepEqual(deleted.filter(m => m.role !== 'user').map(m => [m.role, m.content]),
+      [['developer', approved.content], ['custom', ref.content]]);
+    const summary = { id: 'x1', sources: ['r1'], text: 'work only', complete: true };
+    const view = projection(originals, [summary], () => records)(structuredClone(messages));
+    assert.match(view[0].content, /work only/);
+    assert.deepEqual(view.slice(1), [approved, ref]);
+    assert.deepEqual(projection(originals, [summary], () => records)([structuredClone(approved)]), [approved]);
+  }
+});
+
 test('OMP resolves rebuilt custom envelopes, keeps native and interrupted controls, excludes private output', () => {
   const interrupted = { role: 'assistant', stopReason: 'aborted', content: [{ type: 'thinking', thinking: 'partial' }] };
   const note = { role: 'custom', customType: 'interrupted-thinking', content: 'resume', excludeFromContext: true };

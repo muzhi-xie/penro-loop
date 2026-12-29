@@ -6,7 +6,7 @@ import { qualifyModelId } from '../src/policy-types.ts';
 import type { Preset } from '../src/presets.ts';
 import { sessionDirectory, type Message, type Node, type PenroLoop } from '../src/spi.ts';
 import { journalMessage } from './omp-compat.ts';
-import { blocks, canonical, isPenroTool, projection, type Host, type MessageBatch } from './omp-messages.ts';
+import { approvalPath, blocks, canonical, isPenroTool, projection, type Host, type MessageBatch } from './omp-messages.ts';
 import { PiSession } from './pi-session.ts';
 import { publicMessage, type PiOptions } from './pi.ts';
 
@@ -21,7 +21,7 @@ export function modelSettings(ctx: Host, options: PiOptions, threshold?: number)
     usableWindow: options.usableWindow ?? Math.max(1, usable) };
 }
 
-type Journal = { length: number; digest: string; sources?: string };
+type Journal = { length: number; digest: string; sources?: string; approvals?: string | null };
 type Pruned = Map<string, Host>;
 type Prefix = { count: number; digest: string; journal: Journal };
 type Head = Prefix & {
@@ -58,10 +58,13 @@ function journalStamp(sm: Host, prior?: Journal, length?: number, before?: Prune
   length ??= branch.length;
   if (length > branch.length || prior && (!Number.isSafeInteger(prior.length) || prior.length < 0 || prior.length > length)) return;
   const hash = createHash('sha256');
-  let sources: Hash | undefined;
+  let sources: Hash | undefined, approvals: Hash | undefined;
+  const matches = (stamp: Journal) => !prior || stamp.digest === prior.digest &&
+    (!prior.sources || stamp.sources === prior.sources) &&
+    (prior.approvals === undefined || stamp.approvals === prior.approvals);
   for (let i = 0; i < length; i++) {
-    if (i === prior?.length && (hash.copy().digest('hex') !== prior.digest ||
-        prior.sources && sources?.copy().digest('hex') !== prior.sources)) return;
+    if (i === prior?.length && !matches({ length: i, digest: hash.copy().digest('hex'),
+      sources: sources?.copy().digest('hex'), approvals: approvals?.copy().digest('hex') ?? null })) return;
     const row = branch[i];
     if (row.type === 'message') {
       const m = before?.get(row.id + ':0') ?? row.message;
@@ -72,13 +75,14 @@ function journalStamp(sm: Host, prior?: Journal, length?: number, before?: Prune
       }
     } else if (row.type === 'compaction') {
       hash.update(JSON.stringify([row.id, row.type, row.summary, row.firstKeptEntryId, row.providerReplayThroughEntryId]));
+    } else if (approvalPath(row)) {
+      (approvals ??= createHash('sha256')).update(JSON.stringify([i, row.id, row.data.approvedPlanFilePath]));
     } else if (row.type === 'custom_message' || row.type === 'branch_summary' || row.type === 'reset_boundary') {
       hash.update(JSON.stringify(row));
     }
   }
-  const stamp = { length, digest: hash.digest('hex'), sources: sources?.digest('hex') };
-  if (length !== prior?.length || stamp.digest === prior.digest && (!prior.sources || stamp.sources === prior.sources))
-    return stamp;
+  const stamp = { length, digest: hash.digest('hex'), sources: sources?.digest('hex'), approvals: approvals?.digest('hex') ?? null };
+  if (length !== prior?.length || matches(stamp)) return stamp;
 }
 
 // OMP appends the delta, but replaces each earlier result in the model view. Undo only
@@ -144,6 +148,12 @@ function batch(sdk: Host, ctx: Host, core: PenroLoop, callId?: string) {
     if (replacement) data.records.unshift({ id, role: 'compactionSummary', content: saved.summary, replacement });
   }
   return data;
+}
+
+// Checkpoints and native cuts use the full sequence, even across a change of approved plan.
+function editable({ records, originals }: MessageBatch) {
+  const plans = originals.plans;
+  return plans ? records.filter(m => !plans.has(m.id)) : records;
 }
 
 type Retry = { id: string; key: string; count: number; digest: string; journal: Journal };
@@ -229,7 +239,7 @@ export function preview(sdk: Host, ctx: Host, state: OmpSession, request: Host[]
   if (prefix) {
     const data = batch(sdk, ctx, core);
     if (verified(core, head, data.records, prefix.edit, prefix.before))
-      return { messages: renderer(core, data, core.preview(data.records))(request), verified: prefix.edit === head && !prefix.before };
+      return { messages: renderer(core, data, core.preview(editable(data)))(request), verified: prefix.edit === head && !prefix.before };
   }
   const raw = canonical(sdk, ctx, {});
   return { messages: renderer(core, raw, [], raw.records)(request), verified: false };
@@ -240,7 +250,7 @@ function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, d
   const { run, owner, idsFrom } = prior;
   const { core, home } = state, { records } = data;
   const branch = ctx.sessionManager.getModelBranchView();
-  const nodes = core.sync(records);
+  const nodes = core.sync(editable(data));
   const render = renderer(core, data, nodes);
   const preset = core.preset, commit = core.history().at(-1);
   const head: Head = { run, owner, idsFrom, preset, count: records.length, digest: digest(records), commit, journal };
@@ -364,6 +374,6 @@ export function pending(sdk: Host, ctx: Host, state: OmpSession, id: string, nam
     throw Error('Stale Penro call. Run penro_find again.');
   if (!data.callId) throw Error(`Run ${name} as a recorded tool call.`);
   state.unpublished = { index, row: branch[index], id, name, journal, digest: prefixDigest };
-  state.core.sync(data.records);
+  state.core.sync(editable(data));
   return { key: data.callId, wire: call.arguments, message: branch[index].message };
 }

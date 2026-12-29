@@ -63,7 +63,7 @@ function crop(m: Host, keep?: Set<string>): Host {
   return { ...frame, content };
 }
 type Crop = { before: Host; after: Host; keep?: Set<string> };
-type Originals = Map<string, Host> & { crops?: Map<string, Crop>; companions?: Map<string, Host[]> };
+type Originals = Map<string, Host> & { crops?: Map<string, Crop>; companions?: Map<string, Host[]>; plans?: Set<string> };
 export type MessageBatch = { records: Message[]; originals: Originals; callId?: string; matched: number };
 
 function add<K, T>(index: Map<K, T[]>, key: K, item: T) {
@@ -95,15 +95,38 @@ function byContent<T>(frames: (item: T) => Host[]) {
   };
 }
 
+export function approvalPath(row: Host): string | undefined {
+  const path = row.type === 'mode_change' && row.mode === 'none' && row.data?.approvedPlanFilePath;
+  return typeof path === 'string' && path ? path : undefined;
+}
+
+function inlinePlan(m: Host, path: string) {
+  const tag = `<plan path="${path}">`;
+  const matches = (text: string) => {
+    const at = text.indexOf(tag);
+    return at >= 0 && (!at || text[at - 1] === '\n') && text.indexOf('\n</plan>', at + tag.length) !== -1;
+  };
+  return typeof m.content === 'string' ? matches(m.content)
+    : blocks(m).some(b => b.type === 'text' && typeof b.text === 'string' && matches(b.text));
+}
+
 // Native replay reuses persisted messages (or surviving blocks of a stripped assistant),
 // but reconstructs custom and branch-summary envelopes. Never assign IDs by context position.
-function persisted(branch: Host[], messages: Host[]) {
+function persisted(branch: Host[], messages: Host[], originals: Originals) {
   const retained = new Set(messages);
   const rows = new Map<Host | string, Host[]>();
   const envelopes = byContent<Host>(row => [row]);
+  let path: string | undefined, candidates: Host[] | undefined;
   for (let i = branch.length - 1; i >= 0; i--) {
     const row = branch[i];
     if (row.type === 'reset_boundary') break;
+    if (!path) {
+      const m = row.type === 'message' ? row.message : row;
+      if (m.role === 'developer' && m.synthetic === true ||
+          (m.role === 'custom' || row.type === 'custom_message') && m.customType === 'plan-mode-reference')
+        (candidates ??= []).push(row);
+      else path = approvalPath(row);
+    }
     if (row.type === 'message') {
       const m = row.message;
       add(rows, m, row);
@@ -112,6 +135,16 @@ function persisted(branch: Host[], messages: Host[]) {
     } else if (row.type === 'custom_message' && !row.excludeFromContext || row.type === 'branch_summary') {
       const role = row.type === 'custom_message' ? 'custom' : 'branchSummary';
       add(rows, `${Date.parse(row.timestamp)}:${role}:${row.customType ?? row.fromId ?? ''}`, row);
+    }
+  }
+  // The same path may be approved again. Only the directive and references after the last approval belong to it.
+  if (path && candidates) {
+    let directive = false;
+    for (const row of candidates.reverse()) {
+      const m = row.type === 'message' ? row.message : row;
+      if (directive && m.role === 'developer' || !inlinePlan(m, path)) continue;
+      if (m.role === 'developer') directive = true;
+      (originals.plans ??= new Set()).add(row.id + ':0');
     }
   }
   return (m: Host) => {
@@ -143,9 +176,9 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
     model: ctx.model, retainedMessageTokenBudget: retainedBudget(sdk, ctx),
     inFlightToolCallIds: pending ? new Set(batch.map(b => b.id)) : undefined,
   });
-  const rows = messages.map(persisted(branch, messages));
-  const records: Message[] = [];
   const originals: Originals = new Map();
+  const rows = messages.map(persisted(branch, messages, originals));
+  const records: Message[] = [];
   const results = new Map<Host, string>();
   let verified: Host | undefined, matched = 0;
   let scoped: string | undefined, stale: Host | undefined, group: Host[] | undefined, videoEnd = -1;
@@ -290,6 +323,11 @@ export function projection(originals: Originals, nodes: Node[], sources: (id: st
       if (m.role === 'user' && originals.get(m.id)?.role === 'toolResult' && typeof m.content === 'string')
         receipts.set(m.id, m.content);
     }
+  }
+  // A pre-upgrade summary can still cite the plan alongside ordinary work.
+  if (originals.plans) for (const id of originals.plans) {
+    if (originals.has(id)) active.add(id);
+    summaries.delete(id);
   }
   if (!originals.crops && active.size === originals.size && !receipts.size)
     return (request: Host[]) => request.some(m => m.excludeFromContext && !interrupt(m))
