@@ -295,10 +295,10 @@ export function projection(originals: Originals, nodes: Node[], sources: (id: st
     return (request: Host[]) => request.some(m => m.excludeFromContext && !interrupt(m))
       ? request.filter(m => !m.excludeFromContext || interrupt(m)) : request;
 
-  type Entry = { id: string; frame: Host; change?: Crop };
+  type Entry = { id: string; owner: string; frame: Host; change?: Crop };
   const exact = new Map<Host, Entry | undefined>(), index = new Map<string, Entry[]>(), gaps = new Set<string | Node>();
   const candidates = byContent<Entry>(({ frame, change }) => change ? [frame, change.before, change.after] : [frame]);
-  let anchor: string | Node | undefined, cutoff = 0;
+  let anchor: string | Node | undefined, cutoff = 0, assistant: string | undefined;
   for (const [id, m] of originals) {
     const summary = summaries.get(id);
     if (!active.has(id) || receipts.has(id)) cutoff = Math.max(cutoff, m.timestamp ?? 0);
@@ -309,9 +309,11 @@ export function projection(originals: Originals, nodes: Node[], sources: (id: st
       if (anchor && receipts.has(id)) gaps.delete(anchor);
       anchor = summary ?? id;
     }
+    if (m.role === 'assistant') assistant = id;
     for (const frame of [...originals.companions?.get(id) ?? [], m]) {
       const change = frame === m ? originals.crops?.get(id) : undefined;
-      const entry = { id, frame, change };
+      const owner = frame.role === 'toolResult' && assistant ? assistant : id;
+      const entry = { id, owner, frame, change };
       exact.set(frame, exact.has(frame) ? undefined : entry);
       if (!change) add(index, key(frame), entry);
       else {
@@ -326,28 +328,68 @@ export function projection(originals: Originals, nodes: Node[], sources: (id: st
   const removed = receiptMessage('Earlier context removed.');
   return (request: Host[]) => {
     const out: Host[] = [], emitted = new Set<Node>();
-    const resolved: (Entry | undefined)[] = [], used = new Set<Entry>(), clones = new Map<Entry[], number[]>();
+    const resolved: (Entry | undefined)[] = [], used = new Map<Entry, number>(), clones = new Map<Entry[], number[]>();
+    const exchanges = new Map<number, number[]>();
+    let caller = -1, wires: Set<string> | undefined;
     // Reserve persisted identities before a clone can consume their edit.
     for (const [i, m] of request.entries()) {
-      if (transient(m, request[i + 1])) continue;
+      const skip = transient(m, request[i + 1]);
+      if (m.role === 'assistant') {
+        caller = skip ? -1 : i;
+        wires = undefined;
+      }
+      if (skip) continue;
+      if (m.role === 'toolResult' && caller >= 0) {
+        if (!wires) {
+          wires = new Set();
+          for (const b of blocks(request[caller])) if (b.type === 'toolCall') wires.add(b.id);
+        }
+        if (wires.has(m.toolCallId)) add(exchanges, caller, i);
+      }
       const entry = exact.get(m);
       if (entry) {
         if (!used.has(entry)) {
           resolved[i] = entry;
-          used.add(entry);
+          used.set(entry, i);
         }
       } else {
         const bucket = candidates(index.get(key(m)), m);
         if (bucket?.length && matches(m, bucket[0].frame, bucket[0].change)) add(clones, bucket, i);
       }
     }
+    const choices: (Map<string, Entry | undefined> | undefined)[] = [];
     for (const [bucket, positions] of clones) {
       const remaining = bucket.length === 1 ? bucket : bucket.filter(e => !used.has(e));
+      if (!remaining.length || used.has(remaining[0])) continue;
+      // A unique sibling can disambiguate a clone, even when exchanges were reordered.
+      const role = remaining[0].frame.role;
+      if ((role === 'assistant' || role === 'toolResult') && (remaining.length > 1 || positions.length > 1)) {
+        const owners = new Map<string, Entry | undefined>();
+        for (const e of remaining) owners.set(e.owner, owners.has(e.owner) ? undefined : e);
+        for (const i of positions) choices[i] = owners;
+      }
       // Equal clones have an occurrence order only when the whole group is present.
-      if (positions.length !== remaining.length || used.has(remaining[0])) continue;
-      for (const [i, entry] of remaining.entries()) {
-        resolved[positions[i]] = entry;
-        used.add(entry);
+      if (positions.length === remaining.length)
+        for (const [i, entry] of remaining.entries()) resolved[positions[i]] = entry;
+    }
+    for (const [i, results] of exchanges) {
+      let owner = choices[i] ? undefined : resolved[i]?.owner;
+      for (const j of results) if (!choices[j]) owner ??= resolved[j]?.owner;
+      if (!owner) continue;
+      if (choices[i]) resolved[i] = choices[i].get(owner);
+      for (const j of results) if (choices[j]) resolved[j] = choices[j].get(owner);
+    }
+    // Different crop keys can claim the same persisted frame. Neither clone wins by order.
+    for (const [i, entry] of resolved.entries()) {
+      if (!entry) continue;
+      const prior = used.get(entry);
+      if (prior === undefined) used.set(entry, i);
+      else if (prior !== i) resolved[prior] = resolved[i] = undefined;
+    }
+    for (const [i, results] of exchanges) {
+      if (!resolved[i] || results.some(j => resolved[j]?.owner !== resolved[i]?.owner)) {
+        resolved[i] = undefined;
+        for (const j of results) resolved[j] = undefined;
       }
     }
     let edited = false, leading = false, started = false;

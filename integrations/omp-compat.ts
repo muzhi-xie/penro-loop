@@ -101,6 +101,17 @@ export function sideReminder(boundary: Host) {
   return boundary.role === 'developer' ? text(boundary) : undefined;
 }
 
+function pauseText(item: Host): string | undefined {
+  if (typeof item.content === 'string') return item.content.trim();
+  if (!Array.isArray(item.content)) return;
+  const parts: string[] = [];
+  for (const part of item.content) {
+    const value = typeof part?.text === 'string' && part.text.trim();
+    if (value) parts.push(value);
+  }
+  return parts.join('\n');
+}
+
 type Instructions = PendingInstructionsNotice & { pause?: { text?: string; responseId?: string }; turn?: string };
 
 function pinnedKey(sm: Host) {
@@ -113,11 +124,11 @@ export function pendingNotice(sdk: Host, ctx: Host, core: PenroLoop, messages: H
   const tail = messages.at(-1);
   if (!tail) return;
   const pause = tail.role === 'assistant' && tail.stopDetails?.type === 'pause_turn'
-    ? { text: text(tail), responseId: typeof tail.responseId === 'string' ? tail.responseId : undefined } : undefined;
+    ? { text: pauseText(tail), responseId: typeof tail.responseId === 'string' ? tail.responseId : undefined } : undefined;
   const converted = !pause && (tail.role === 'custom' || tail.steering || tail.richText || tail.role === 'fileMention')
     ? sdk.convertToLlm(sdk.wrapSteeringForModel([tail]), ctx.model) : messages;
   const anchor = pause ? undefined : extractTailAnchor(converted);
-  if (!anchor && !pause?.text?.trim() && !pause?.responseId?.trim()) return;
+  if (!anchor && !pause?.text && !pause?.responseId?.trim()) return;
   const sm = ctx.sessionManager;
   return {
     core, provider, modelId: id, api, sessionId: pinnedKey(sm) ?? sm.getSessionId(),
@@ -129,11 +140,16 @@ export function pendingNotice(sdk: Host, ctx: Host, core: PenroLoop, messages: H
 // OMP inserts these controls after context projection. Normalize only for comparison, never on the wire.
 const reminder = /^<system-reminder>\nToday: \d{4}-\d\d-\d\d; current working directory: '[^\n]*'\. Do not repeat this information in your reply\.\n<\/system-reminder>(?:\n\n|$)/;
 function comparisonInput(input: Host[], pending: Instructions) {
-  let last = input.at(-1);
+  let end = input.length;
+  while (end && input[end - 1]?.type === 'configuration_update') end--;
+  let last = input[end - 1];
   const control = last && sideReminder(last);
   if (control && last && (!Array.isArray(last.content) || last.content.length === 1) && control.replace(reminder, '') === '') {
-    input = input.slice(0, -1);
-    last = input.at(-1);
+    end--;
+    last = input[end - 1];
+    input = input.slice(0, end);
+  } else if (pending.pause && end !== input.length) {
+    return input.slice(0, end);
   }
   if (last?.role !== 'user') return input;
   const anchor = pending.tailAnchor;
@@ -169,7 +185,7 @@ export function applyNotice(payload: Host, ctx: Host, pending: Instructions, cor
     const last = input.at(-1);
     if (payload.input.length && last?.role !== 'assistant') return;
     const expected = last ? pending.pause.text : pending.pause.responseId;
-    const actual = last ? text(last) : payload.previous_response_id;
+    const actual = last ? pauseText(last) : payload.previous_response_id;
     if (!expected || actual !== expected) return;
     // Project only the verified pause evidence into the shared text matcher, never onto the wire.
     tailAnchor = extractTailAnchor([{ role: 'user', content: expected }]);

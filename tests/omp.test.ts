@@ -442,6 +442,24 @@ for (const kind of ['tree', 'clear', 'rewrite', 'offline', 'memory', 'reuse', 'i
   });
 }
 
+test('a same-model journal rewrite with stable IDs cannot re-publish or inherit old edits', async t => {
+  const h = await host(t);
+  await h.replace();
+  const parent = h.core().archive, revision = h.sm.bodyRevision;
+  h.branch[1] = { ...h.branch[1], message: { ...h.branch[1].message, content: 'trimmed source revision' } };
+  h.branch.push({ type: 'custom', id: 'rewrite', customType: 'shake-delta:applied' });
+  const projected = await h.view();
+  assert.equal(projected[1].content, 'trimmed source revision');
+  assert.doesNotMatch(JSON.stringify(projected), /blue sample|penro_receipt/);
+  assert.equal(h.core().archive, parent);
+  await h.fire('agent_end');
+  assert.equal(h.sm.bodyRevision, revision);
+  assert.notEqual(h.core().archive, parent);
+  await h.fork();
+  assert.doesNotMatch(h.history(), /original-only marker|blue sample/);
+  assert.match(h.history(), /trimmed source revision/);
+});
+
 test('/tree abandons both sibling edits without rewriting their archives', async t => {
   const h = await host(t);
   await h.replace();
@@ -619,6 +637,55 @@ test('a whole fork immediately after native compaction through A keeps B and the
   assert.doesNotMatch(JSON.stringify(await h.view()), /penro_summary|penro_receipt/);
 });
 
+for (const reopen of [false, true]) {
+  test(`rewriting an original behind native compaction invalidates inheritance (reopen=${reopen})`, async t => {
+    const h = await host(t);
+    const saved = { id: 'native', type: 'compaction', firstKeptEntryId: 'm3', summary: 'host summary' };
+    h.branch.push(saved);
+    await h.fire('session_compact', { compactionEntry: saved });
+    const parent = h.core().archive;
+    assert.match(h.history(), /original-only marker/);
+    assert.equal(h.core().view()[0].hostKey, 'native:0');
+    h.branch[1].message.content = 'new source before the cut';
+    if (reopen) {
+      await h.open();
+      assert.notEqual(h.core().archive, parent);
+      assert.equal(h.core().replacementFor('native:0'), undefined);
+    }
+    await h.fork();
+    assert.deepEqual(await h.view(), h.sm.buildSessionContext().messages);
+    assert.equal(h.core().replacementFor('native:0'), undefined);
+    assert.doesNotMatch(readFileSync(join(h.core().archive, 'history.jsonl'), 'utf8'), /original-only marker/);
+    assert.doesNotMatch(h.history(), /original-only marker/);
+    assert.match(readFileSync(join(parent, 'history.txt'), 'utf8'), /original-only marker/);
+  });
+}
+
+test('a whole fork after a native cut preserves deletion and independent compaction', async t => {
+  const h = await host(t);
+  h.push('assistant', 'independent evidence');
+  h.push('user', 'continue');
+  await h.fire('agent_end');
+  const [a, b, , independent] = h.core().view();
+  await h.call('penro_replace', { changes: [
+    { ...edit(a.id, 'to be deleted'), end_id: b.id },
+    edit(independent.id, 'independent summary'),
+  ] });
+  const combined = h.core().view()[0].id;
+  await h.call('penro_replace', { changes: [edit(combined, null)] });
+  const saved = { id: 'native', type: 'compaction', firstKeptEntryId: 'm2', summary: 'host summary' };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  await h.fork();
+  await h.open();
+  const projected = await h.view();
+  assert.deepEqual(projected[0], h.sm.buildSessionContext().messages[0]);
+  assert.match(JSON.stringify(projected), /independent summary/);
+  assert.doesNotMatch(JSON.stringify(projected), /original-only marker|to be deleted/);
+  assert.match(h.history(), /original-only marker/);
+  assert.doesNotMatch(h.history(), /message: user\nprevious\n/);
+});
+
 test('export and compaction preview an unsynced tail without publishing it or reserving IDs', async t => {
   const h = await host(t);
   await h.replace();
@@ -669,11 +736,13 @@ for (const kind of ['aside', 'btw']) {
   });
 }
 
-test('restored raw history over the budget stops before replay, not during an idle inspection', async t => {
-  const h = await host(t);
+test('restored raw history ignores an old usage anchor and counts current non-message tokens', async t => {
+  const h = await host(t, { tokenEstimator: text => text.length });
   await h.open();
   let aborted = 0;
-  h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 90000, usedTokens: 91000 });
+  const overhead = { systemPromptTokens: 100, systemToolsTokens: 200, systemContextTokens: 0,
+    instructionFilesTokens: 0, skillsTokens: 0 };
+  h.ctx.getContextBreakdown = async () => ({ ...overhead, thresholdTokens: 1000, usedTokens: 20 });
   h.ctx.abort = () => aborted++;
   h.ctx.isIdle = () => true;
   assert.equal((await h.view()).length, 3);
@@ -681,20 +750,23 @@ test('restored raw history over the budget stops before replay, not during an id
   h.ctx.isIdle = () => false;
   assert.deepEqual(await h.view(), []);
   assert.equal(aborted, 1);
-  h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 90000, usedTokens: 85000 });
+  h.ctx.getContextBreakdown = async () => ({ ...overhead, thresholdTokens: 2000, usedTokens: 91000 });
   assert.equal((await h.view()).at(-1)!.content, 'current');
 });
 
 test('a prompt appended after agent_start is still subject to the restored history budget', async t => {
-  const h = await host(t);
+  const h = await host(t, { tokenEstimator: text => text.length });
   await h.open();
-  const prompt = 'new foreground request';
+  const prompt = 'new foreground request '.repeat(20);
   await h.fire('before_agent_start', { systemPrompt: [], prompt });
   await h.fire('agent_start');
   h.push('user', prompt, { attribution: 'user' });
   let aborted = false;
   h.ctx.abort = () => { aborted = true; };
-  h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 90000, usedTokens: 91000 });
+  h.ctx.getContextBreakdown = async () => ({
+    thresholdTokens: 1000, usedTokens: 20, systemPromptTokens: 0, systemToolsTokens: 0, systemContextTokens: 0,
+    instructionFilesTokens: 0, skillsTokens: 0,
+  });
   assert.deepEqual(await h.view(), []);
   assert.ok(aborted);
 });

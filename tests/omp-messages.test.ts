@@ -165,6 +165,41 @@ test('OMP reserves exact owners and leaves indistinguishable partial replacement
   assert.deepEqual(unique([clone, saved[1]]).map(m => m.content), [clone.content, receipt]);
 });
 
+test('OMP scopes either ambiguous half of a cloned tool exchange to its unique sibling', () => {
+  const call = { role: 'assistant', timestamp: 10, content: [replace] };
+  const result = { ...success, toolName: replace.name };
+  const stale = [call, result], side = { role: 'custom', customType: 'status', content: 'unrelated' };
+  for (const saved of [
+    [structuredClone(call), { ...result, timestamp: 41 }],
+    [{ ...call, timestamp: 11 }, structuredClone(result)],
+  ]) {
+    const { records, originals } = canonical(sdk, context([...stale, ...saved]), { 'm2:0:wire': 'saved' });
+    const render = projection(originals, [raw(...records)], unexpectedSource);
+    const receipt = '<penro_receipt>saved</penro_receipt>';
+    assert.deepEqual(render(structuredClone(stale)), []);
+    assert.deepEqual(render(structuredClone(saved)).map(m => m.content), [[replace], receipt]);
+    const request = [structuredClone(saved[0]), side, structuredClone(saved[1]), ...structuredClone(stale)];
+    const view = render(request);
+    assert.deepEqual(view.map(m => m.content), [[replace], side.content, receipt]);
+    assert.equal(view[1], side);
+  }
+});
+
+test('OMP leaves competing clones and overlapping crop aliases intact instead of editing half a pair', () => {
+  const prose = { type: 'text', text: 'independent' };
+  const call = { role: 'assistant', timestamp: 10, content: [prose, replace] };
+  const result = { ...success, toolName: replace.name };
+  const stale = [call, result];
+  const { records, originals } = canonical(sdk, context(stale), {});
+  const render = projection(originals, [raw(...records)], unexpectedSource);
+  const cropped = { ...call, content: [prose], stopReason: 'stop' };
+  for (const request of [[...stale, ...stale], [call, result, cropped], [cropped, call, result],
+    [call, result, { ...result }], [call, { ...result, timestamp: 41 }]]) {
+    assert.deepEqual(render(structuredClone(request)), request);
+  }
+  assert.deepEqual(render([...structuredClone(stale), ...stale]).map(m => m.content), [call.content, result.content, [prose]]);
+});
+
 test('OMP uses distinct payloads to resolve reordered same-wire clones without consuming unrelated frames', () => {
   const stale = [{ role: 'assistant', timestamp: 10, content: [replace] }, { ...success, toolName: replace.name }];
   const saved = [{ ...stale[0], content: [{ ...replace, arguments: {} }] }, { ...stale[1], content: 'second' }];

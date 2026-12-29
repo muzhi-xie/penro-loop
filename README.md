@@ -35,7 +35,7 @@ OMP exposes two tools. `penro_find` takes `queries` (1–8 literal phrases) and 
 
 If you restrict tools, replace `penro_context` in the allowlist with `penro_find,penro_replace`. Existing summaries and receipts remain readable; retry a failed old-style call by asking the model to use the new tools. Cursor Direct and sessions without `penro_replace` can replay summaries but cannot make new edits.
 
-Resuming a saved session with unchanged history restores its current Penro edits and receipts. `/tree`, rewriting history or clearing the session starts a fresh archive, even if you return to a previous branch. If restoring the original text exceeds the input budget, run OMP’s `/compact` before retrying.
+Resuming restores current Penro edits and receipts only when the saved history can be verified, including originals hidden by OMP native compaction. An older checkpoint without that proof starts a fresh archive and leaves the old one on disk. `/tree`, rewriting history or clearing the session also starts fresh, even if you return to a previous branch. If restoring the original text exceeds the input budget, run OMP’s `/compact` before retrying.
 
 A whole-session `/fork` copies the current Penro snapshot into an independent archive only when the saved parent is live and idle in the same OMP process, both sessions use the same archive root, and the complete history matches the last published snapshot with no pending changes. Forks from a specific entry, partial histories and forks opened without a live parent start fresh. After a fork, use a fresh context map or run `penro_find` before replacing. A failed solo Penro call can be retried only if the history through that call still matches.
 

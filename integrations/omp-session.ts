@@ -19,8 +19,10 @@ export function modelSettings(ctx: Host, options: PiOptions, threshold?: number)
     usableWindow: options.usableWindow ?? Math.max(1, usable) };
 }
 
+type Journal = { length: number; digest: string };
 type Head = {
   run: string; owner: string; count: number; digest: string; commit?: string;
+  journal?: Journal;
   // A fresh map authorizes future calls, never a retry of a call that predates it.
   idsFrom: number | null; preset: Preset;
 };
@@ -42,6 +44,27 @@ function digest(records: Message[], count = records.length) {
   return hash.digest('hex');
 }
 
+// Model context omits native-compacted sources. Bind the checkpoint to the journal before those cuts.
+function journalStamp(branch: Host[], prior?: Journal, length = branch.length): Journal | undefined {
+  if (length > branch.length || prior && (!Number.isSafeInteger(prior.length) || prior.length < 0 || prior.length > length)) return;
+  const hash = createHash('sha256');
+  for (let i = 0; i < length; i++) {
+    if (i === prior?.length && hash.copy().digest('hex') !== prior.digest) return;
+    const row = branch[i], m = row.message;
+    if (row.type === 'message') {
+      hash.update(JSON.stringify(m.role === 'assistant'
+        ? [row.id, m.role, m.content, m.excludeFromContext]
+        : [row.id, m]));
+    } else if (row.type === 'compaction') {
+      hash.update(JSON.stringify([row.id, row.type, row.summary, row.firstKeptEntryId, row.providerReplayThroughEntryId]));
+    } else if (row.type === 'custom_message' || row.type === 'branch_summary' || row.type === 'reset_boundary') {
+      hash.update(JSON.stringify(row));
+    }
+  }
+  const digest = hash.digest('hex');
+  if (!prior || length !== prior.length || digest === prior.digest) return { length, digest };
+}
+
 function verified(core: PenroLoop, head: Head, records: Message[]) {
   return head.count <= records.length && head.commit === core.history().at(-1) &&
     head.digest === digest(records, head.count);
@@ -57,13 +80,13 @@ function batch(sdk: Host, ctx: Host, core: PenroLoop, callId?: string) {
   return data;
 }
 
-type Retry = { id: string; key: string; count: number; digest: string };
+type Retry = { id: string; key: string; count: number; digest: string; journal: Journal };
 export type OmpSession = {
   session: string; file?: string; root: string; home: string; head: Head;
   core: PiSession; records: Message[]; render: (messages: Host[]) => Host[];
   length: number; tail?: Host; revision: number; model?: Host; openedAt: number;
   checkBudget: boolean; retry?: Retry;
-  unpublished?: { index: number; row: Host; id: string; name: string };
+  unpublished?: { index: number; row: Host; id: string; name: string; journal: Journal; digest: string };
 };
 
 export function saveSession(state: OmpSession, idsKnown = false) {
@@ -80,9 +103,10 @@ function seed(sdk: Host, ctx: Host, root: string, event: Host, previous: OmpSess
   if (event.type !== 'session_switch' || event.reason !== 'fork' || !ctx.isIdle() ||
       !previous?.file || previous.file !== event.previousSessionFile || previous.root !== root ||
       previous.session === child.session || previous.unpublished || !previous.head.commit) return;
-  const header = ctx.sessionManager.getHeader();
+  const sm = ctx.sessionManager, header = sm.getHeader();
   if (header?.parentSession !== previous.session || header.forkTrigger !== 'fork') return;
   const { core, head } = previous;
+  if (!head.journal || !journalStamp(sm.getModelBranchView(), head.journal, head.journal.length)) return;
   const { records } = batch(sdk, ctx, core);
   if (records.length !== head.count || !verified(core, head, records)) return;
   // A message-arrival boundary would roll back later native compaction even on an exact fork.
@@ -97,7 +121,7 @@ export function stale(state: OmpSession, sm: Host) {
 }
 
 // OMP /retry strips the failed result and any trailing eval snapshots, not other deliveries.
-function failedCall({ records, originals }: MessageBatch): Retry | undefined {
+function failedCall({ records, originals }: MessageBatch, branch: Host[]): Retry | undefined {
   let count = records.length - 1;
   while (count >= 0) {
     const tail = originals.get(records[count].id);
@@ -109,15 +133,18 @@ function failedCall({ records, originals }: MessageBatch): Retry | undefined {
       assistant.calls[0] !== failed.resultFor) return;
   const message = originals.get(assistant.id);
   const call = message && blocks(message).find(b => b.type === 'toolCall' && isPenroTool(b.name));
-  if (!call) return;
+  const index = branch.findLastIndex(row => row.id + ':0' === assistant.id);
+  if (!call || index < 0) return;
   // OMP shares mutable tool blocks with extensions. Fingerprint before any retry hooks run.
-  return { id: call.id, key: failed.resultFor, count, digest: digest(records, count) };
+  return { id: call.id, key: failed.resultFor, count, digest: digest(records, count),
+    journal: journalStamp(branch, undefined, index + 1)! };
 }
 
 function matchesRetry(state: OmpSession, sm: Host, data: MessageBatch) {
   const { retry } = state;
   return retry && state.revision === sm.bodyRevision && !Object.hasOwn(state.core.receipts, retry.key) &&
-    data.callId === retry.key && data.records.length === retry.count && digest(data.records) === retry.digest;
+    data.callId === retry.key && data.records.length === retry.count && digest(data.records) === retry.digest &&
+    !!journalStamp(sm.getModelBranchView(), retry.journal, retry.journal.length);
 }
 
 function renderer(core: PenroLoop, data: MessageBatch, nodes: Node[], raw?: Message[]) {
@@ -127,28 +154,32 @@ function renderer(core: PenroLoop, data: MessageBatch, nodes: Node[], raw?: Mess
 
 export function preview(sdk: Host, ctx: Host, state: OmpSession, request: Host[]) {
   const { core, head } = state;
-  const data = batch(sdk, ctx, core);
-  if (!stale(state, ctx.sessionManager) && verified(core, head, data.records))
-    return renderer(core, data, core.preview(data.records))(request);
+  const sm = ctx.sessionManager;
+  if (!stale(state, sm) && head.journal && journalStamp(sm.getModelBranchView(), head.journal, head.journal.length)) {
+    const data = batch(sdk, ctx, core);
+    if (verified(core, head, data.records))
+      return { messages: renderer(core, data, core.preview(data.records))(request), verified: true };
+  }
   const raw = canonical(sdk, ctx, {});
-  return renderer(core, raw, [], raw.records)(request);
+  return { messages: renderer(core, raw, [], raw.records)(request), verified: false };
 }
 
 function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, data: MessageBatch,
-  { run, owner, idsFrom }: Pick<Head, 'run' | 'owner' | 'idsFrom'>) {
+  { run, owner, idsFrom }: Pick<Head, 'run' | 'owner' | 'idsFrom'>, journal: Journal) {
   const { core, home } = state, { records } = data;
   const branch = ctx.sessionManager.getModelBranchView();
   const nodes = core.sync(records);
   const render = renderer(core, data, nodes);
   const preset = core.preset, commit = core.history().at(-1);
-  const head: Head = { run, owner, idsFrom, preset, count: records.length, digest: digest(records), commit };
+  const head: Head = { run, owner, idsFrom, preset, count: records.length, digest: digest(records), commit, journal };
   if (state.file) writeHead(home, head);
-  return { head, retry: failedCall(data), render, records, length: branch.length, tail: branch.at(-1),
+  return { head, retry: failedCall(data, branch), render, records, length: branch.length, tail: branch.at(-1),
     revision: ctx.sessionManager.bodyRevision, model: ctx.model, unpublished: undefined };
 }
 
 export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, event: Host, previous?: OmpSession): OmpSession {
   const sm = ctx.sessionManager, session = sm.getSessionId(), file = sm.getSessionFile();
+  const branch: Host[] = sm.getModelBranchView();
   const header = sm.getHeader();
   const owner = createHash('sha256').update(JSON.stringify([file, header?.timestamp])).digest('hex');
   let home = sessionDirectory(root, 'omp-' + session, options.storageRoot);
@@ -159,6 +190,8 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
   }
   const reset = event.type === 'reset' || event.type === 'session_tree' || event.type === 'session_clear' || event.reason === 'new';
   let saved = reset ? undefined : head;
+  const journal = saved?.journal && journalStamp(branch, saved.journal);
+  if (!journal) saved = undefined;
   let run = saved?.run ?? randomUUID();
   const inherited = file && !head && !reset &&
     seed(sdk, ctx, root, event, previous, { session, directory: join(home, run), workspace: ctx.cwd });
@@ -175,7 +208,7 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
   }
   const state = { root, session, file, home, core };
   const idsFrom = saved ? saved.idsFrom ?? null : data.records.length ? null : 0;
-  const current = publish(state, ctx, data, { run, owner, idsFrom });
+  const current = publish(state, ctx, data, { run, owner, idsFrom }, journal ?? journalStamp(branch)!);
   options.onCore?.(core);
   return { ...state, ...current, openedAt: current.length, checkBudget: !!data.records.length && !data.matched };
 }
@@ -202,18 +235,22 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
       return state;
     }
   }
+  if (!compact && state.length === branch.length && state.model === ctx.model) return state;
+  const journal = journalStamp(branch, pending?.journal ?? state.head.journal);
+  if (!journal) return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
   if (compact) {
     const kept = state.records.findIndex(m => m.id === compact.firstKeptEntryId + ':0');
     const prefixIds = kept > 0 ? state.records.slice(0, kept).map(m => m.id) : [];
     state.core.nativeCompacted(compact.id && compact.summary && prefixIds.length
       ? { key: compact.id + ':0', summary: compact.summary, prefixIds } : undefined);
     if (state.head.idsFrom !== null) state.head.idsFrom = 0;
-  } else if (state.length === branch.length && state.model === ctx.model) return state;
+  }
   const data = batch(sdk, ctx, state.core);
-  if (!compact && (data.records.length < state.records.length || state.records.some((m, i) => m.id !== data.records[i].id) ||
-      state.model !== ctx.model && digest(data.records, state.records.length) !== digest(state.records)))
+  const count = state.records.length;
+  if (!compact && (count > data.records.length ||
+      digest(data.records, count) !== (pending?.digest ?? state.head.digest)))
     return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
-  return Object.assign(state, publish(state, ctx, data, state.head));
+  return Object.assign(state, publish(state, ctx, data, state.head, journal));
 }
 
 export function pending(sdk: Host, ctx: Host, state: OmpSession, id: string, name: 'penro_find' | 'penro_replace') {
@@ -223,17 +260,22 @@ export function pending(sdk: Host, ctx: Host, state: OmpSession, id: string, nam
   if (!call || !isPenroTool(call.name) || call.name === 'penro_context' || call.name !== name)
     throw Error(`Run ${name} as a recorded tool call.`);
   const data = batch(sdk, ctx, state.core, id);
+  let journal = state.head.journal!, prefixDigest = state.head.digest;
   if (stale(state, ctx.sessionManager)) {
-    if (!matchesRetry(state, ctx.sessionManager, data)) throw Error('Stale Penro call. Run penro_find again.');
+    const retry = state.retry;
+    if (!retry || !matchesRetry(state, ctx.sessionManager, data)) throw Error('Stale Penro call. Run penro_find again.');
     state.records.length = data.records.length - 1;
     state.length = index;
     state.tail = branch[index - 1];
     state.openedAt = index + 1;
+    journal = retry.journal;
+    prefixDigest = digest(data.records, state.records.length);
     state.retry = undefined;
   } else if (index < state.openedAt || data.records.length < state.head.count ||
-      digest(data.records, state.head.count) !== state.head.digest) throw Error('Stale Penro call. Run penro_find again.');
+      digest(data.records, state.head.count) !== state.head.digest || !journalStamp(branch, journal, journal.length))
+    throw Error('Stale Penro call. Run penro_find again.');
   if (!data.callId) throw Error(`Run ${name} as a recorded tool call.`);
-  state.unpublished = { index, row: branch[index], id, name };
+  state.unpublished = { index, row: branch[index], id, name, journal, digest: prefixDigest };
   state.core.sync(data.records);
   return { key: data.callId, wire: call.arguments, message: branch[index].message };
 }

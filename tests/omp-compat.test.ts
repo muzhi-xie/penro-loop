@@ -154,14 +154,26 @@ test('OMP recognizes date/cwd controls alongside media, tool batches and paused 
   }
   const image = { role: 'user', content: [{ type: 'image' }] };
   const first = { type: 'input_text', text: reminder };
+  const config = { type: 'configuration_update' };
+  const text = { role: 'user', content: 'next' };
+  const decorated = { ...text, content: `${reminder}\n\nnext` };
+  const configured = [{ ...decorated }, config, config];
+  assert.equal(send(text, configured)?.input, configured);
+  assert.deepEqual(configured, [decorated, config, config]);
+  assert.equal(send(text, [decorated, config, { role: 'user', content: 'other' }, config]), undefined);
   for (const block of [{ type: 'input_image', file_id: 'f' }, { type: 'input_text', text: 'Image reading is disabled.' }]) {
     const input = [{ role: 'user', content: [first, block] }];
     assert.equal(send(image, input)?.input, input);
+    const configured = [...input, config];
+    assert.equal(send(image, configured)?.input, configured);
   }
   assert.equal(send(image, [{ role: 'user', content: [first, { type: 'input_text', text: 'unrelated' }] }]), undefined);
   const tool = { role: 'toolResult', toolCallId: 'a|fc_1' };
   const output = { type: 'function_call_output', call_id: 'a' };
   assert.ok(send(tool, [output, { role: 'developer', content: reminder }])?.instructions);
+  const batch = [output, { role: 'developer', content: reminder }, config, config];
+  assert.equal(send(tool, batch)?.input, batch);
+  assert.equal(send(tool, [output, config, { type: 'function_call_output', call_id: 'b' }, config]), undefined);
   assert.equal(send(tool, [output, { role: 'developer', content: reminder + '\n\nother' }]), undefined);
   const pause = { role: 'assistant', stopDetails: { type: 'pause_turn' }, content: 'working', responseId: 'resp' };
   assert.ok(send(pause, [], 'resp')?.instructions);
@@ -175,20 +187,23 @@ test('OMP binds pause_turn notices to the assistant tail or an exact empty-input
     sessionManager: { getSessionId: () => 'session', getHeader: () => ({}) },
   };
   const pause = { role: 'assistant', stopDetails: { type: 'pause_turn' }, responseId: 'resp' };
-  const progress = { type: 'text', text: 'working' };
-  const assistant = { role: 'assistant', content: [{ type: 'output_text', text: progress.text }] };
+  const progress = ['starting', 'working'].map(text => ({ type: 'text', text }));
+  const assistant = { role: 'assistant', content: progress.map(({ text }) => ({ type: 'output_text', text })) };
   const metadata = { session_id: 'session', turn_id: 'turn' };
   const side = new Set(['aside']);
   for (const resumed of [false, true]) {
     // Hosted web search can pause without any visible text.
-    const tail = { ...pause, content: resumed ? [] : [progress] };
+    const tail = { ...pause, content: resumed ? [] : progress };
     const pending = pendingNotice({}, ctx, core, [{ role: 'user', content: 'earlier' }, tail], notice, 1)!;
     const input = Object.freeze(resumed ? [] : [assistant]);
     const payload = { model, input, instructions: 'base', client_metadata: metadata, previous_response_id: resumed ? 'resp' : undefined };
     const send = (patch = {}) => applyNotice({ ...payload, ...patch }, ctx, pending, core, side);
     for (const patch of [
       { input: [{ role: 'user', content: 'earlier' }] },
-      { input: [{ role: 'user', content: progress.text }] },
+      { input: [{ ...assistant, role: 'user' }] },
+      { input: [{ ...assistant, content: assistant.content.slice(1) }], previous_response_id: 'resp' },
+      { input: [{ ...assistant, content: assistant.content.slice(0, 1) }] },
+      { input: [{ type: 'configuration_update' }], previous_response_id: 'resp' },
       { input: [{ role: 'assistant', content: 'other' }] },
       { input: [{ ...assistant, content: [{ type: 'output_text', text: 'other' }, ...assistant.content] }] },
       { input: [{ role: 'developer', content: reminder }], previous_response_id: 'resp' },

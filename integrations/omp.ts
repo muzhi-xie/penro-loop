@@ -185,36 +185,44 @@ export function createOmpExtension(options: PiOptions = {}) {
         if (reminder) sideReminders.add(reminder);
         if (!side) return;
         const at = marked(request[side - 1], 'agent.message.perCallContext') ? side - 1 : side;
-        return { messages: preview(sdk, ctx, active, request.slice(0, at)).concat(request.slice(at)) };
+        return { messages: preview(sdk, ctx, active, request.slice(0, at)).messages.concat(request.slice(at)) };
       }
       if (steering(request, sm)) return;
-      if (ctx.isIdle() || stale(active, sm) || request.length < active.records.length)
-        return { messages: preview(sdk, ctx, active, request) };
+      if (ctx.isIdle() || request.length < active.records.length)
+        return { messages: preview(sdk, ctx, active, request).messages };
       // Queued turn_end can run either side of the next foreground projection.
       const tail = request.at(-1);
-      if (response && (response.advancing || tail?.role === 'toolResult' || tail?.stopDetails?.type === 'pause_turn' ||
-          tail?.attribution === 'agent' && (tail.role === 'custom' || tail.role === 'user')))
+      if (!stale(active, sm) && response && (response.advancing || tail?.role === 'toolResult' ||
+          tail?.stopDetails?.type === 'pause_turn' || tail?.attribution === 'agent' && (tail.role === 'custom' || tail.role === 'user')))
         await (response.advancing ??= advance(ctx));
-      if (active && current(ctx) && active.model !== ctx.model) await advance(ctx);
+      if (active && current(ctx) && !stale(active, sm) && active.model !== ctx.model) await advance(ctx);
       if (!active || !current(ctx)) return;
       const state = active, core = state.core;
-      if (stale(state, sm)) return { messages: preview(sdk, ctx, state, request) };
-      const messages = state.unpublished ? preview(sdk, ctx, state, request) : state.render(request);
-      if (state.checkBudget) {
+      const projected = stale(state, sm) || state.unpublished || state.length !== sm.getModelBranchView().length
+        ? preview(sdk, ctx, state, request) : undefined;
+      const messages = projected?.messages ?? state.render(request);
+      if (state.checkBudget || projected?.verified === false) {
         const breakdown = await ctx.getContextBreakdown();
         if (active !== state || !current(ctx)) return;
         const { usableWindow } = modelSettings(ctx, options, breakdown?.thresholdTokens);
+        const overhead = [breakdown?.systemPromptTokens, breakdown?.systemToolsTokens, breakdown?.systemContextTokens,
+          breakdown?.instructionFilesTokens, breakdown?.skillsTokens];
+        const nonMessage = overhead.every(Number.isFinite)
+          ? overhead.reduce((sum, value) => sum + value, 0) : overheadMargin(usableWindow);
+        const session = sdk.AgentRegistry?.global().get(ctx.agent.id)?.session;
+        const tokenizer = session?.sessionManager === sm ? session.agent.tokenizer : undefined;
         const estimate = options.tokenEstimator ?? estimateTextTokens;
-        const tokens = breakdown?.usedTokens ?? messages.reduce((n, m) => n + estimate(JSON.stringify(m.content ?? m)),
-          overheadMargin(usableWindow));
+        const tokens = nonMessage + (!options.tokenEstimator && tokenizer?.countMessages
+          ? tokenizer.countMessages(messages)
+          : messages.reduce((n, m) => n + estimate(typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? m)), 0));
         if (tokens > usableWindow) {
           ctx.ui?.notify?.('Penro: the restored history exceeds the input budget. Run /compact before retrying.', 'error');
           ctx.abort();
           return { messages: [] };
         }
-        state.checkBudget = false;
+        if (projected?.verified !== false) state.checkBudget = false;
       }
-      if (state.unpublished || !notice || !enabled(ctx)) return { messages };
+      if (state.unpublished || projected?.verified === false || !notice || !enabled(ctx)) return { messages };
       const canFind = enabled(ctx, 'penro_find');
       if (usesOpenAIResponsesInstructionsNotice(ctx.model)) {
         instructions = pendingNotice(sdk, ctx, core, messages, notice, core.status().requests);
