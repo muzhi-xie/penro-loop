@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createPiExtension, deferStaleThreshold } from '../integrations/pi.ts';
 import { Runtime, type PenroLoop, type Preset } from '../src/index.ts';
@@ -379,3 +379,130 @@ test('sync indexes previous incomplete groups once for an unseen suffix', t => {
   runtime.sync([...first, ...rows(128)]);
   assert.ok(visits < base.length * 5, `visited ${visits} previous entries`);
 });
+
+test('Pi two-generation fork at an earlier post-compaction reply keeps deletions isolated', t => {
+  const o = session(t), hooks: Record<string, Function> = {}, messages: any[] = [], entries: any[] = [];
+  let core!: PenroLoop, sid = o.session;
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => sid,
+      buildSessionProjection: () => ({ entries, messages }),
+    },
+  };
+  createPiExtension({ preset: 'latest', agentDir: o.workspace, tokenEstimator: s => s.length, onCore: c => core = c })({
+    on: (name: string, fn: Function) => hooks[name] = fn,
+    registerTool() {},
+  });
+  hooks.session_start({}, ctx);
+  const push = (m: any, entryId: string) => {
+    messages.push(m);
+    entries.push({ sourceEntry: { id: entryId }, messages: [m] });
+  };
+  for (const [idx, [role, content]] of ([
+    ['user', 'intro'],
+    ['assistant', 'excluded-secret'],
+    ['user', 'deleted-msg'],
+    ['assistant', 'independent'],
+    ['user', 'request'],
+  ] as const).entries()) {
+    push({ role, content }, `id${idx}`);
+  }
+  hooks.context({ messages }, ctx);
+  const [, a, d, i] = core.view();
+  const [, fold] = core.replace([
+    { start_id: a.id, end_id: d.id, text: 'excluded-fold' },
+    { start_id: i.id, text: 'live' },
+  ]).messages;
+  core.replace([{ start_id: fold.id, text: null }]);
+
+  const firstKeptEntryId = 'id2';
+  hooks.session_before_compact({ reason: 'manual', preparation: { firstKeptEntryId } }, ctx);
+  const compactionEntry = { id: 'saved', firstKeptEntryId, summary: 'checkpoint' };
+  messages.splice(0, 2, { role: 'compactionSummary', summary: 'checkpoint' });
+  entries.splice(0, 2, { sourceEntry: compactionEntry, messages: [messages[0]] });
+  hooks.session_compact({ compactionEntry }, ctx);
+
+  push({ role: 'assistant', content: 'after' }, 'entry-after');
+  hooks.agent_settled({}, ctx);
+  const expectedAtAfter = core.at({ through: 'entry-after:0' }).map(n => n.text?.split('\n')[0] ?? n.messages?.[0].content);
+
+  push({ role: 'user', content: 'continue' }, 'entry-continue');
+  push({ role: 'assistant', content: 'later' }, 'entry-later');
+  hooks.agent_settled({}, ctx);
+
+  const parentFile = join(o.workspace, 'parent.jsonl');
+  writeFileSync(parentFile, JSON.stringify({ type: 'session', id: sid }) + '\n');
+  sid = 'child';
+  hooks.session_start({ reason: 'fork', previousSessionFile: parentFile }, ctx);
+  hooks.context({ messages }, ctx);
+
+  const childFile = join(o.workspace, 'child.jsonl');
+  writeFileSync(childFile, JSON.stringify({ type: 'session', id: 'child' }) + '\n');
+  messages.splice(-2);
+  entries.splice(-2);
+  sid = 'grand';
+  hooks.session_start({ reason: 'fork', previousSessionFile: childFile }, ctx);
+  hooks.context({ messages }, ctx);
+
+  assert.deepEqual(core.view().map(n => n.text?.split('\n')[0] ?? n.messages?.[0].content), expectedAtAfter);
+  const grandDir = core.archive;
+  for (const name of ['history.jsonl', 'history.txt']) {
+    assert.doesNotMatch(readFileSync(join(grandDir, name), 'utf8'), /excluded-/);
+  }
+});
+
+for (const mode of ['bc', 'c-only'] as const) {
+  test(`Pi fork back through B keeps deletion of A when later summary covers ${mode}`, t => {
+    const o = session(t), hooks: Record<string, Function> = {}, messages: any[] = [], entries: any[] = [];
+    let core!: PenroLoop, sid = o.session;
+    const ctx = {
+      cwd: o.workspace,
+      sessionManager: {
+        getSessionId: () => sid,
+        buildSessionProjection: () => ({ entries, messages }),
+      },
+    };
+    createPiExtension({ preset: 'latest', agentDir: o.workspace, tokenEstimator: s => s.length, onCore: c => core = c })({
+      on: (name: string, fn: Function) => hooks[name] = fn,
+      registerTool() {},
+    });
+    hooks.session_start({}, ctx);
+    const push = (m: any, entryId: string) => {
+      messages.push(m);
+      entries.push({ sourceEntry: { id: entryId }, messages: [m] });
+    };
+    push({ role: 'user', content: 'A-deleted' }, 'entryA');
+    push({ role: 'user', content: 'req0' }, 'entry0');
+    hooks.context({ messages }, ctx);
+    const [a] = core.view();
+    core.replace([{ start_id: a.id, text: null }]);
+
+    push({ role: 'assistant', content: 'B-keep' }, 'entryB');
+    push({ role: 'assistant', content: 'C-later' }, 'entryC');
+    push({ role: 'user', content: 'D-req' }, 'entryD');
+    hooks.context({ messages }, ctx);
+
+    const [, b, c] = core.view();
+    core.replace([{ start_id: mode === 'bc' ? b.id : c.id, end_id: c.id, text: `summary-${mode}` }]);
+    push({ role: 'assistant', content: 'E-tail' }, 'entryE');
+    hooks.agent_settled({}, ctx);
+
+    const parentFile = join(o.workspace, 'parent.jsonl');
+    writeFileSync(parentFile, JSON.stringify({ type: 'session', id: sid }) + '\n');
+    sid = 'child';
+    hooks.session_start({ reason: 'fork', previousSessionFile: parentFile }, ctx);
+    hooks.context({ messages }, ctx);
+
+    const childFile = join(o.workspace, 'child.jsonl');
+    writeFileSync(childFile, JSON.stringify({ type: 'session', id: 'child' }) + '\n');
+    messages.splice(3);
+    entries.splice(3);
+    sid = 'grand';
+    hooks.session_start({ reason: 'fork', previousSessionFile: childFile }, ctx);
+    const projected = hooks.context({ messages }, ctx).messages;
+
+    assert.deepEqual(projected.map((m: any) => m.content), ['req0', 'B-keep']);
+    assert.deepEqual(core.view().map(n => n.messages?.[0].content), ['req0', 'B-keep']);
+  });
+}

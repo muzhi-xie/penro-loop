@@ -18,6 +18,7 @@ import {
   renderMessages,
   sessionDirectory,
   type ContentBlock,
+  type HistoryPoint,
   type HostOptions,
   type Message,
   type MessageContent,
@@ -281,8 +282,10 @@ function isArchiveCompatibleWithLive(
   core: PenroLoop,
   liveIds: ReadonlySet<string>,
   checkRawNodes = false,
+  point?: HistoryPoint,
 ): boolean {
-  for (const node of core.view()) {
+  const nodes = point ? core.at(point) : core.view();
+  for (const node of nodes) {
     if (node.hostKey !== undefined) {
       if (!liveIds.has(node.hostKey)) return false;
       continue;
@@ -586,12 +589,13 @@ export function createPiExtension(options: PiOptions = {}) {
           if (parent && existsSync(join(dirFor(parent), 'history.jsonl'))) {
             try {
               const source = new PenroLoop({ preset: options.preset, session: parent, directory: dirFor(parent), workspace });
-              if (!live || isArchiveCompatibleWithLive(source, live.liveIds, false)) {
+              const point: HistoryPoint = { through: last.sourceEntry.id + ':' + (last.messages.length - 1) };
+              if (!live || isArchiveCompatibleWithLive(source, live.liveIds, false, point)) {
                 source.fork({
                   session,
                   directory,
                   workspace,
-                  point: { through: last.sourceEntry.id + ':' + (last.messages.length - 1) },
+                  point,
                 });
               }
             } catch {

@@ -903,3 +903,110 @@ test('projection and token memoization keep mutable nodes uncached, honor custom
   }
   assert.ok(performance.now() - tStart < 500, 'repeated notices past 1024 nodes must hit WeakMap without BPE thrash');
 });
+
+test('a descendant fork at an earlier post-compaction endpoint keeps deletions across skipped ancestor commits', (t) => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const raw = ['intro', 'excluded-source', 'deleted-tail', 'independent', 'request'].map((content) => ({
+    id: `${content}:0`,
+    role: 'assistant',
+    content,
+  }));
+  const [, a, b, c] = parent.sync(raw);
+  const [, fold] = parent.replace([
+    { start_id: a.id, end_id: b.id, text: 'excluded-fold' },
+    { start_id: c.id, text: 'live' },
+  ]).messages;
+  parent.replace([{ start_id: fold.id, text: null }]);
+  parent.nativeCompacted({ key: 'native:0', summary: 'checkpoint', prefixIds: [raw[0].id, raw[1].id] });
+  const compacted = [{ id: 'native:0', role: 'compactionSummary', content: 'checkpoint', replacement: parent.replacementFor('native:0') }, ...raw.slice(2)];
+  const after = { id: 'after:0', role: 'assistant', content: 'after' };
+  const later = [
+    { id: 'continue:0', role: 'user', content: 'continue' },
+    { id: 'later:0', role: 'assistant', content: 'later' },
+  ];
+  parent.sync([...compacted, after, ...later]);
+
+  const childOpts = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  parent.fork({ ...childOpts, point: {} });
+  const reopenedChild = new PenroLoop(childOpts);
+  const expectedAtAfter = parent.at({ through: after.id }).map((n) => n.id);
+  assert.deepEqual(reopenedChild.at({ through: after.id }).map((n) => n.id), expectedAtAfter);
+  assert.deepEqual(reopenedChild.at({ through: after.id }).map((n) => n.text?.split('\n')[0] ?? n.messages?.[0].content), [
+    'checkpoint',
+    'live',
+    'request',
+    'after',
+  ]);
+
+  const grandDir = join(o.workspace, 'grand');
+  const grand = reopenedChild.fork({ ...o, session: 'grand', directory: grandDir, point: { through: after.id } });
+  assert.deepEqual(grand.view().map((n) => n.id), expectedAtAfter);
+  assert.equal(grand.historicalNode(a.id), undefined);
+  assert.equal(grand.historicalNode(fold.id), undefined);
+  for (const name of ['history.jsonl', 'history.txt']) {
+    assert.doesNotMatch(readFileSync(join(grandDir, name), 'utf8'), /excluded-/);
+  }
+});
+
+test('a copied ancestor after skipped commits preserves pre-existing deletions at earlier endpoints', (t) => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [intro, a, b, c, d] = ['intro', 'A', 'B', 'C', 'D'].map((id) => ({ id, role: 'assistant', content: id }));
+  const call = { id: 'call', role: 'assistant', content: 'calling', calls: ['wire'] };
+  const result = { id: 'result', role: 'toolResult', content: 'done', resultFor: 'wire' };
+  const [, del] = parent.sync([intro, a, call]);
+  parent.replace([{ start_id: del.id, text: null }]);
+  parent.nativeCompacted({ key: 'native', summary: 'checkpoint', prefixIds: [intro.id] });
+  const raw = [
+    { id: 'native', role: 'compactionSummary', content: 'checkpoint', replacement: parent.replacementFor('native') },
+    a,
+    call,
+    result,
+    b,
+    c,
+  ];
+  const view = parent.sync(raw);
+  parent.replace([{ start_id: view.find((n) => n.messages?.[0].id === 'B')!.id, text: 'summary' }]);
+  parent.sync([...raw, d]);
+
+  const childOpts = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  parent.fork({ ...childOpts, point: { through: 'D' } });
+  const child = new PenroLoop(childOpts);
+  const point = { through: 'B' };
+  const expected = parent.at(point).map((n) => n.text?.split('\n')[0] ?? n.messages?.[0].id);
+  assert.deepEqual(child.at(point).map((n) => n.text?.split('\n')[0] ?? n.messages?.[0].id), expected);
+
+  const grand = child.fork({ ...o, session: 'grand', directory: join(o.workspace, 'grand'), point });
+  assert.deepEqual(grand.view().map((n) => n.text?.split('\n')[0] ?? n.messages?.[0].id), expected);
+  assert.deepEqual(grand.sync(raw.slice(0, -1)).map((n) => n.text?.split('\n')[0] ?? n.messages?.[0].id), expected);
+});
+
+test('explicit commit and summary forks preserve the parent ID high-water mark', (t) => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b] = parent.sync([
+    { id: 'A', role: 'assistant', content: 'A' },
+    { id: 'B', role: 'assistant', content: 'B' },
+  ]);
+  const { commit, messages: [x] } = parent.replace([{ start_id: a.id, text: 'X' }]);
+  const [discarded] = parent.replace([{ start_id: x.id, text: 'discarded' }]).messages;
+
+  for (const [name, point] of [
+    ['commit-only', { commit }],
+    ['commit-through', { commit, through: b.id }],
+    ['summary-through', { through: x.id }],
+  ] as const) {
+    const child = parent.fork({ ...o, session: name, directory: join(o.workspace, name), point });
+    const [created] = child.replace([{ start_id: x.id, text: 'child-summary' }]).messages;
+    assert.notEqual(created.id, discarded.id);
+    assert.equal(child.historicalNode(discarded.id), undefined);
+    const inherited = publicMessage({
+      id: `inherited-${name}`,
+      role: 'user',
+      content: [{ type: 'text', text: discarded.text! }],
+      source: { kind: 'penro-loop', replacementId: discarded.id },
+    }, child);
+    assert.equal(inherited.replacement, undefined);
+  }
+});

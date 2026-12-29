@@ -68,14 +68,32 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     state = structuredClone(current);
     const commit = storage.versionAtNode(id, false);
     const prior = commit ? storage.readVersion(commit) : undefined;
-    // Prior edits belong to the snapshot, but the raw prefix may have
-    // completed a pending tail since then. Do not rewind those facts.
+    const seedAfter = storage.skippedVersionAfter(commit, id);
+    // Prior edits belong to the snapshot (plus any pre-boundary edits carried
+    // across skipped ancestors by a fork seed), without rewinding completed tails.
+    if (seedAfter) for (const [key, node] of Object.entries(seedAfter.nodes)) state.nodes[key] ??= node;
     if (prior) for (const [key, node] of Object.entries(prior.nodes)) state.nodes[key] ??= node;
     state.base = storage.baseThrough(id);
-    state.edits = prior?.edits ?? [];
-    state.omittedCalls = prior?.omittedCalls;
-    state.receipts = prior?.receipts;
-    state.receiptByMessage = prior?.receiptByMessage;
+    const nodeOrder = Number(id.slice(1));
+    const seedRecipients = seedAfter ? storage.directoryRecipients(seedAfter.commit) : undefined;
+    const seedEdits = seedAfter
+      ? seedAfter.edits
+          .filter((edit) => edit.order >= (prior?.nextId ?? 0) && edit.order < nodeOrder)
+          .map((edit): ForkEdit => {
+            if (edit.replacement || (edit as ForkEdit).directoryRecipient !== undefined || !seedRecipients) return edit;
+            const ids = seedRecipients.get(edit.order);
+            return ids && ids.length <= 1 ? { directoryRecipient: ids[0] ?? null, ...edit } : edit;
+          })
+      : [];
+    state.edits = [...(prior?.edits ?? []), ...seedEdits];
+    const omitted = [...new Set([...(seedAfter?.omittedCalls ?? []), ...(prior?.omittedCalls ?? [])])];
+    state.omittedCalls = omitted.length ? omitted : undefined;
+    state.receipts = prior?.receipts || seedAfter?.receipts
+      ? { ...seedAfter?.receipts, ...prior?.receipts }
+      : undefined;
+    state.receiptByMessage = prior?.receiptByMessage || seedAfter?.receiptByMessage
+      ? { ...seedAfter?.receiptByMessage, ...prior?.receiptByMessage }
+      : undefined;
     state.commit = prior?.commit;
   } else if (!point.commit) {
     const commit = storage.versionAtNode(id, true);
