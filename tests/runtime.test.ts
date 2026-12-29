@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { Runtime, PenroLoop, renderMessages, estimateNodeTokens, type Message, type Node } from '../src/index.ts';
 import { session } from './session.ts';
 import { stagedReplacements } from '../src/staging.ts';
+import { publicMessage } from '../integrations/dsh.ts';
 
 test('parallel tools stay indivisible and incomplete until the final result', (t) => {
   const loop = new PenroLoop(session(t));
@@ -99,6 +100,235 @@ test('fork retains safe ancestors but never publishes later facts or snapshots',
     for (const name of ['history.jsonl', 'history.txt'])
       assert.doesNotMatch(readFileSync(join(options.directory, name), 'utf8'), /private-/);
   }
+});
+
+for (const copied of [false, true]) test('raw through keeps fork edits across reopen, copied ancestor: ' + copied, t => {
+  const o = session(t);
+  const [a, b, c, d, future, e] = ['parent-only-A', 'B', 'C', 'd:0', 'parent-only-future', 'child-only-E']
+    .map(id => ({ id, role: 'assistant', content: id }));
+  let parent = new PenroLoop(o);
+  if (copied) {
+    parent.sync([b, c]);
+    parent = parent.fork({ ...o, directory: join(o.workspace, 'parent'), point: {} });
+  }
+  const ancestors = parent.history();
+  const [, deleted, folded] = parent.sync([a, b, c]);
+  parent.replace([{ start_id: deleted.id, text: null }, { start_id: folded.id, text: 'Y' }]);
+  const [summary, boundary] = parent.sync([b, c, d, future]);
+  const point = { through: copied ? d.id : boundary.id };
+  const expected = [summary.id, boundary.id];
+  const options = { ...o, directory: join(o.workspace, 'child') };
+  parent.fork({ ...options, point });
+  const child = new PenroLoop(options);
+  assert.deepEqual(child.history().slice(0, -1), ancestors);
+  assert.deepEqual(child.view().map(n => n.id), expected);
+  assert.deepEqual(child.at(point).map(n => n.id), expected);
+  assert.doesNotMatch(readFileSync(join(options.directory, 'history.jsonl'), 'utf8'), /parent-only/);
+
+  if (!copied) {
+    const branch = parent.fork({ ...o, directory: join(o.workspace, 'branch'), point });
+    branch.sync([b, c, d, e]);
+    const next = { ...o, directory: join(o.workspace, 'next') };
+    branch.fork({ ...next, point: { through: e.id } });
+    const reopened = new PenroLoop(next);
+    assert.deepEqual(reopened.at({ through: d.id }).map(n => n.id), expected);
+    const back = reopened.fork({ ...o, directory: join(o.workspace, 'back'), point });
+    assert.deepEqual(back.view().map(n => n.id), expected);
+    assert.doesNotMatch(readFileSync(join(back.archive, 'history.jsonl'), 'utf8'), /parent-only|child-only/);
+  }
+
+  const local = child.replace([{ start_id: summary.id, text: 'child-only-rewrite' }]);
+  const [, , later] = child.sync([b, c, d, e]);
+  child.replace([{ start_id: later.id, text: 'child-only-latest' }]);
+  const reopened = new PenroLoop(options);
+  const edited = [local.messages[0].id, boundary.id];
+  assert.deepEqual(reopened.at(point).map(n => n.id), expected);
+  assert.deepEqual(reopened.at({ commit: local.commit, through: d.id }).map(n => n.id), edited);
+  assert.deepEqual(reopened.at({ through: later.id }).map(n => n.id), [...edited, later.id]);
+  const nextOptions = { ...o, directory: join(o.workspace, 'with-edit') };
+  reopened.fork({ ...nextOptions, point: { through: e.id } });
+  const next = new PenroLoop(nextOptions);
+  assert.deepEqual(next.at(point).map(n => n.id), expected);
+  assert.deepEqual(next.at({ commit: local.commit, through: d.id }).map(n => n.id), edited);
+  if (!copied) {
+    // A legacy thin archive can retain just the edit, without its seed
+    // or that seed's live event. Its inherited origin isn't a snapshot.
+    const source = new Runtime(o.session, options.directory, o.workspace);
+    const thin = new Runtime(o.session, join(o.workspace, 'thin'), o.workspace);
+    const commit = thin.storage.commit(source.storage.readVersion(local.commit), []);
+    thin.adopt(commit);
+    assert.deepEqual(thin.at(point).map(n => n.id), [deleted.id, folded.id, boundary.id]);
+    assert.deepEqual(thin.at({ commit, ...point }).map(n => n.id), edited);
+  }
+  const directory = join(o.workspace, 'descendant');
+  const descendant = reopened.fork({ ...o, directory, point: { through: copied ? boundary.id : d.id } });
+  assert.deepEqual(descendant.view().map(n => n.id), expected);
+  for (const name of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(join(directory, name), 'utf8'), /parent-only|child-only/);
+});
+
+test('a materialized fork keeps its seeded tool group for an archived host endpoint', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const call = { id: 'call:0', role: 'assistant', content: 'call', calls: ['wire'] };
+  const result = { id: 'result:0', role: 'toolResult', content: 'result', resultFor: 'wire' };
+  const abandoned = { id: 'other:0', role: 'user', content: 'child-only-note' };
+  const [original] = parent.sync([call, result]);
+  const point = { through: result.id };
+  const options = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  const child = parent.fork({ ...options, point });
+
+  const [alternate] = child.sync([call, abandoned, result]);
+  assert.notEqual(alternate.id, original.id);
+  assert.deepEqual(child.at(point).map(n => n.id), [alternate.id]);
+  child.sync([call, result]);
+  child.nativeCompacted({ key: 'native:0', summary: 'checkpoint', prefixIds: [call.id, result.id] });
+  child.sync([{
+    id: 'native:0', role: 'compactionSummary', content: 'checkpoint', replacement: child.replacementFor('native:0'),
+  }]);
+
+  const reopened = new PenroLoop(options);
+  assert.deepEqual(reopened.at(point).map(n => n.id), [original.id]);
+  const directory = join(o.workspace, 'descendant');
+  const descendant = reopened.fork({ ...o, session: 'descendant', directory, point });
+  assert.deepEqual(descendant.view().map(n => n.messages?.map(m => m.id)), [[call.id, result.id]]);
+  for (const name of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(join(directory, name), 'utf8'), /child-only-note/);
+});
+
+for (const nested of [false, true]) test('published checkpoint selects the clean tool revision, nested: ' + nested, t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const call = { id: 'call', role: 'assistant', content: 'call', calls: ['wire'] };
+  const result = { id: 'result', role: 'toolResult', content: 'result', resultFor: 'wire' };
+  const note = { id: 'note', role: 'user', content: 'private-note' };
+  const [stale] = parent.sync([call, note, result]);
+  const point = { through: result.id };
+  const options = { ...o, directory: join(o.workspace, 'child') };
+  const child = parent.fork({ ...options, point });
+  const [seed] = child.history();
+  const [clean] = child.sync([call, result]);
+  assert.deepEqual(child.at(point).map(n => n.id), [clean.id]);
+  const publish = (key: string, prefixIds: string[]) => {
+    child.nativeCompacted({ key, summary: key, prefixIds });
+    child.sync([{ id: key, role: 'compactionSummary', content: key, replacement: child.replacementFor(key) }]);
+  };
+  publish('native', [call.id, result.id]);
+  if (nested) publish('outer', ['native']);
+  const reopened = new PenroLoop(options);
+  assert.deepEqual(reopened.at({ commit: seed, ...point }).map(n => n.id), [stale.id]);
+  assert.deepEqual(reopened.at(point).map(n => n.id), [clean.id]);
+  const directory = join(o.workspace, 'descendant');
+  const descendant = reopened.fork({ ...o, directory, point });
+  assert.deepEqual(descendant.view().map(n => n.messages), [[call, result]]);
+  for (const name of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(join(directory, name), 'utf8'), /private-note/);
+});
+
+test('replaying a raw fork seed cannot alias a discarded DSH replacement', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a] = parent.sync([{ id: 'A', role: 'assistant', content: 'A' }]);
+  const point = { through: 'A' };
+  const child = parent.fork({ ...o, directory: join(o.workspace, 'child'), point });
+  const [x] = child.replace([{ start_id: a.id, text: 'X' }]).messages;
+  const options = { ...o, directory: join(o.workspace, 'descendant') };
+  child.fork({ ...options, point });
+  const descendant = new PenroLoop(options);
+  const [y] = descendant.replace([{ start_id: a.id, text: 'Y' }]).messages;
+  assert.notEqual(y.id, x.id);
+  assert.equal(descendant.historicalNode(x.id), undefined);
+  const inherited = publicMessage({
+    id: 'inherited', role: 'user', content: [{ type: 'text', text: x.text }],
+    source: { kind: 'penro-loop', replacementId: x.id },
+  }, descendant);
+  assert.equal(inherited.replacement, undefined);
+});
+
+for (const edit of ['delete', 'rewrite']) test('earlier raw through predates the fork seed ' + edit, t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b, c] = ['A', 'B', 'C'].map(id => ({ id, role: 'assistant', content: id }));
+  const [first] = parent.sync([a]);
+  const [x] = parent.replace([{ start_id: first.id, text: 'X' }]).messages;
+  const [, earlier] = parent.sync([a, b]);
+  parent.replace([edit === 'delete' ? { start_id: earlier.id, text: null } : { start_id: x.id, text: 'Y' }]);
+  const expected = parent.sync([a, b, c]).map(n => n.id);
+  const options = { ...o, directory: join(o.workspace, 'child') };
+  parent.fork({ ...options, point: { through: c.id } });
+  const child = new PenroLoop(options);
+  assert.deepEqual(child.at({ through: b.id }).map(n => n.id), [x.id, earlier.id]);
+  const earlierFork = child.fork({ ...o, directory: join(o.workspace, 'earlier'), point: { through: earlier.id } });
+  assert.deepEqual(earlierFork.view().map(n => n.id), [x.id, earlier.id]);
+  child.replace([{ start_id: expected[0], text: 'local' }]);
+  assert.deepEqual(new PenroLoop(options).at({ through: c.id }).map(n => n.id), expected);
+});
+
+for (const rewrite of [false, true]) test('a legacy copied seed keeps its last edit, later rewrite: ' + rewrite, t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b, c, d] = ['A', 'B', 'excluded-C', 'D'].map(id => ({ id, role: 'assistant', content: id }));
+  const [first, boundary] = parent.sync([a, b, c]);
+  const { commit, messages: [summary] } = parent.replace([{ start_id: first.id, text: 'X' }]);
+  const child = parent.fork({ ...o, directory: join(o.workspace, 'child'), point: { commit, through: b.id } });
+  const local = rewrite ? child.replace([{ start_id: summary.id, text: 'local' }]) : undefined;
+  child.sync([a, b, d]);
+  const options = { ...o, directory: join(o.workspace, 'descendant') };
+  child.fork({ ...options, point: { through: d.id } });
+  // Older forks copied version/adopt pairs but only recorded the descendant's live projection.
+  const journal = join(options.directory, 'history.jsonl');
+  const lines = readFileSync(journal, 'utf8').trimEnd().split('\n');
+  const live = lines.findLastIndex(line => JSON.parse(line).kind === 'live');
+  writeFileSync(journal, lines.filter((line, i) => i === live || JSON.parse(line).kind !== 'live').join('\n') + '\n');
+  const reopened = new PenroLoop(options);
+  assert.deepEqual(reopened.at({ through: boundary.id }).map(n => n.id), [summary.id, boundary.id]);
+  if (local)
+    assert.deepEqual(reopened.at({ commit: local.commit, through: b.id }).map(n => n.id), [local.messages[0].id, boundary.id]);
+  assert.doesNotMatch(readFileSync(journal, 'utf8'), /excluded-C/);
+});
+
+test('a copied seed does not replace the first live projection of an earlier endpoint', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b, c, d] = ['A', 'B', 'C', 'D'].map(id => ({ id, role: 'assistant', content: id }));
+  const [first, last] = parent.sync([a, c]);
+  const [x] = parent.replace([{ start_id: first.id, end_id: last.id, text: 'X' }]).messages;
+  const [, boundary] = parent.sync([a, b, c, d]);
+  const { commit, messages: [y] } = parent.replace([{ start_id: x.id, text: 'Y' }]);
+  const child = parent.fork({ ...o, directory: join(o.workspace, 'child'), point: { commit, through: d.id } });
+  child.sync([{ id: 'published', role: 'user', content: y.text!, replacement: y.id }, b, d]);
+  const options = { ...o, directory: join(o.workspace, 'descendant') };
+  child.fork({ ...options, point: {} });
+
+  const reopened = new PenroLoop(options);
+  const expected = [y.id, boundary.id];
+  assert.deepEqual(reopened.at({ through: b.id }).map(n => n.id), expected);
+  const earlier = reopened.fork({ ...o, directory: join(o.workspace, 'earlier'), point: { through: boundary.id } });
+  assert.deepEqual(earlier.view().map(n => n.id), expected);
+  assert.deepEqual(earlier.sources(y.id).map(m => m.id), [a.id, c.id]);
+});
+
+test('only an explicit fork boundary preserves a fold spanning its raw position', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, b, c, d] = ['A', 'B', 'C', 'D'].map(id => ({ id, role: 'assistant', content: id }));
+  const [first, boundary, last] = parent.sync([a, b, c]);
+  parent.sync([a, c]);
+  const [x] = parent.replace([{ start_id: first.id, end_id: last.id, text: 'X' }]).messages;
+  parent.sync([a, b, c]);
+  const child = parent.fork({ ...o, directory: join(o.workspace, 'child'), point: {} });
+  const earlier = child.fork({ ...o, directory: join(o.workspace, 'earlier'), point: { through: b.id } });
+  assert.deepEqual(earlier.view().map(n => n.id), [first.id, boundary.id]);
+
+  const [, , tail] = parent.sync([a, b, c, d]);
+  const { commit } = parent.replace([{ start_id: tail.id, text: 'later' }]);
+  const options = { ...o, directory: join(o.workspace, 'explicit') };
+  parent.fork({ ...options, point: { commit, through: b.id } });
+  const repeated = new PenroLoop(options).fork({
+    ...o, directory: join(o.workspace, 'repeated'), point: { through: boundary.id },
+  });
+  assert.deepEqual(repeated.view().map(n => n.id), [x.id, boundary.id]);
+  assert.deepEqual(repeated.sources(x.id).map(m => m.id), [a.id, c.id]);
 });
 
 test('a later rewritten correction cannot follow its anchor into a prefix fork', (t) => {
