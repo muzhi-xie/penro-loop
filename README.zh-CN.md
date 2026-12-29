@@ -20,7 +20,7 @@ Penro Loop 让长时间运行的 Agent 会话始终保持在有限的上下文�
 | 层级、宿主类型与代表宿主 | 状态 | 使用方式 | 要求与取舍 | 如何退出 |
 | --- | --- | --- | --- | --- |
 | **第 1 层 · 原生扩展（Pi）**<br>开放钩子的编码 Harness（`pi-coding-agent`） | **可用** | `pi install git:github.com/muzhi-xie/penro-loop`，然后运行 `/reload`。 | 每个会话一份私有本地归档；没有代理开销，KV 缓存完全对齐，使用服务商返回的精确 `usage`。 | 随时可以停用或卸载——Pi 保留自己的只追加日志，磁盘归档仍是普通的可读文件。会话中途的**冻结模式**（保留已有摘要，新轮次原样透传）**正在开发中**。 |
-| **第 1 层 · 原生扩展（Oh My Pi）** | **预览** | 在源码目录执行 `npm ci`、`omp plugin link .`，然后重启 OMP。 | 本地私有归档，支持恢复已验证的分支和直接分叉。工具权限与原生压缩由 OMP 管理。 | `omp plugin uninstall penro-loop` 后重启。会话记录和本地归档仍保留在磁盘上。 |
+| **第 1 层 · 原生扩展（Oh My Pi）** | **预览** | 在源码目录执行 `npm ci`、`omp plugin link .`，然后重启 OMP。 | 本地私有归档，支持恢复历史未变的会话和在当前进程中分叉整个会话。工具权限与原生压缩由 OMP 管理。 | `omp plugin uninstall penro-loop` 后重启。会话记录和本地归档仍保留在磁盘上。 |
 | **第 1 层 · 原生扩展（DeepSeek Harness）**<br>开放钩子的 Cordis Harness（`@deepseek-ai/dsh` `>=0.3.0-rc.4`） | **可用（beta）** | `dsh plugin add penro-loop`（或在 DSH Web UI 的 **Plugins → Discover** 中添加 `https://github.com/muzhi-xie/penro-loop`）。 | 原生 Cordis 包（`penro-loop`），使用 DSH 自带的 `surfaceOp` 替换日志、`agent/pre-step`、`tools/post-execute`、`/penro` 命令，以及实时的 Web UI 底部状态栏；没有代理开销，宿主端零运行时依赖。 | **原生冻结与卸载**：运行 `/penro freeze`（或点击 Web UI 状态栏中的 **Freeze**），即可保留已有摘要并让新轮次原样透传；也可随时运行 `dsh plugin remove penro-loop`——DSH 会话表面上已有的摘要依然有效，原始日志保持只追加。 |
 | **第 1 层 · 原生扩展（其他开放钩子宿主）**<br>具备原生“请求前消息钩子”和 usage 钩子的宿主（例如 OpenCode） | **开发中** | 基于 `penro-loop/spi` 构建原生适配器（不需要代理）。 | 直接使用各宿主的原生生命周期钩子，没有协议转换开销。 | 原生停用或卸载后回到宿主的只追加日志；每个适配器都计划同时提供会话中途的**冻结模式**。 |
 | **第 1 层 · 自定义 Agent / SPI**<br>任何通过 `penro-loop/spi` 接入的自定义 Agent 循环或 SDK | **可用** | 每次向服务商发请求前调用 `sync()` / `renderMessages()`，每次响应后调用 `recordUsage()`。 | 宿主需要维护稳定的消息 ID、有序的历史，并逐次上报响应的 `usage`。 | **支持原生冻结**：停止发出提醒和 `replace` 调用，同时保留已渲染的摘要；移除 SPI 调用即可回到原始历史。 |
@@ -31,9 +31,11 @@ Penro Loop 让长时间运行的 Agent 会话始终保持在有限的上下文�
 
 宿主须提供当前会话的设置作用域。用 `/penro status` 查看状态，`/penro settings` 调整设置。限制工具时，请放行 `penro_find` 和 `penro_replace`，而不是 `penro_context`。查找后单独调用替换工具；单组替换的 `start_id` 和 `end_id` 填同一 ID，`text` 为摘要或表示删除的 `null`。
 
-`/tree` 和重启只恢复与所选历史匹配的摘要和回执。回到编辑前会显示原文；从较早的编辑继续或直接分叉时只继承已验证的前缀。清空或改写原文可能开启新归档。切换分支后，请使用新上下文地图或先调用 `penro_find` 再编辑。恢复原文超出预算时先运行 `/compact`。
+重新打开已保存的会话时，历史未变就会恢复当前的 Penro 编辑和回执。用 `/tree` 切换分支、改写历史或清空会话都会启用新归档，即使切回原分支也不会恢复旧编辑。恢复原文超出输入预算时，先运行 OMP 的 `/compact` 再重试。
 
-`/aside`、`/btw`、导出和原生压缩预览只读共享历史，不会把临时对话写进主归档。旧文件引用仍需原归档；重置和卸载不会清理 `.penro/`。`--no-session` 使用独立归档，不跨进程恢复。
+用 `/fork` 分叉整个会话时，只有满足以下条件才会把当前 Penro 快照复制到独立归档：已保存的父会话仍在同一 OMP 进程中且处于空闲状态，父子会话使用同一归档根目录，完整历史与上次发布的快照一致且没有待发布的更改。从指定条目分叉、只保留部分历史或父会话不在线时，子会话都从空白归档开始。分叉后，请使用新上下文地图或先调用 `penro_find` 再编辑。
+
+`/aside`、`/btw`、导出和原生压缩预览可在历史匹配时只读展示当前编辑，不会保存临时对话或授权编辑。只读不代表脱敏。旧文件引用可能仍需原归档；重置和卸载不会删除 `.penro/` 下的旧归档和卸载到磁盘的文件。`--no-session` 使用独立归档，不跨进程恢复。
 
 ## 在 Pi 中使用
 

@@ -198,9 +198,8 @@ export function createOmpExtension(options: PiOptions = {}) {
       if (active && current(ctx) && active.model !== ctx.model) await advance(ctx);
       if (!active || !current(ctx)) return;
       const state = active, core = state.core;
-      if (stale(state, sm) || state.length !== sm.getModelBranchView().length)
-        return { messages: preview(sdk, ctx, state, request) };
-      const messages = state.render(request);
+      if (stale(state, sm)) return { messages: preview(sdk, ctx, state, request) };
+      const messages = state.unpublished ? preview(sdk, ctx, state, request) : state.render(request);
       if (state.checkBudget) {
         const breakdown = await ctx.getContextBreakdown();
         if (active !== state || !current(ctx)) return;
@@ -215,7 +214,7 @@ export function createOmpExtension(options: PiOptions = {}) {
         }
         state.checkBudget = false;
       }
-      if (!notice || !enabled(ctx)) return { messages };
+      if (state.unpublished || !notice || !enabled(ctx)) return { messages };
       const canFind = enabled(ctx, 'penro_find');
       if (usesOpenAIResponsesInstructionsNotice(ctx.model)) {
         instructions = pendingNotice(sdk, ctx, core, messages, notice, core.status().requests);
@@ -229,7 +228,7 @@ export function createOmpExtension(options: PiOptions = {}) {
       return { messages: messages.concat({ role: 'user', attribution: 'agent', synthetic: true, content, timestamp: 0 }) };
     });
     pi.on('before_provider_request', (event: Host, ctx: Host) => {
-      if (!instructions || !active || !current(ctx) || !enabled(ctx)) return;
+      if (!instructions || !active || !current(ctx) || active.unpublished || stale(active, ctx.sessionManager) || !enabled(ctx)) return;
       const payload = applyNotice(event.payload, ctx, instructions, active.core, sideReminders);
       if (payload) saveSession(active, true);
       return payload;
