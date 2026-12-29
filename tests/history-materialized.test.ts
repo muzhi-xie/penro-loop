@@ -63,6 +63,34 @@ test('only the first summary in a mixed edit loses the clipped deletion director
   assert.deepEqual(prefix.map(n => n.text), ['mixed fold', folded.messages[1].text]);
 });
 
+test('a replayed fold selects its tool revision instead of the older fork seed', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const anchor = { id: 'anchor', role: 'assistant', content: 'anchor' };
+  const call = { id: 'call', role: 'assistant', content: 'call', calls: ['wire'] };
+  const note = { id: 'note', role: 'user', content: 'private-note' };
+  const result = { id: 'result', role: 'toolResult', content: 'result', resultFor: 'wire' };
+  const [first, stale] = parent.sync([anchor, call, note, result]);
+  const point = { through: result.id };
+  const options = { ...o, directory: join(o.workspace, 'child') };
+  const child = parent.fork({ ...options, point });
+  const [seed] = child.history();
+  const [, clean] = child.sync([anchor, call, result]);
+  const [inner] = child.replace([{ start_id: first.id, end_id: clean.id, text: 'inner' }]).messages;
+  const [outer] = child.replace([{ start_id: inner.id, text: 'outer' }]).messages;
+  assert.deepEqual(child.sync([anchor]).map(n => n.id), [outer.id]);
+
+  const reopened = new PenroLoop(options);
+  assert.deepEqual(reopened.at({ commit: seed, ...point }).map(n => n.id), [first.id, stale.id]);
+  assert.deepEqual(reopened.at(point).map(n => n.id), [first.id, clean.id]);
+  const directory = join(o.workspace, 'descendant');
+  reopened.fork({ ...o, directory, point });
+  const descendant = new PenroLoop({ ...o, directory });
+  assert.deepEqual(descendant.view().map(n => n.messages), [[anchor], [call, result]]);
+  for (const name of ['history.jsonl', 'history.txt'])
+    assert.doesNotMatch(readFileSync(join(directory, name), 'utf8'), /private-note/);
+});
+
 test('a prefix through a published summary drops the absent deletion cue but keeps an independent directory', t => {
   const { core, raw, first, b, later, mixed, child } = fixture(t);
   const [safe] = core.replace([{ start_id: first.id, text: 'safe' }]).messages;

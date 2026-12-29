@@ -8,9 +8,10 @@ export interface HistoryPoint {
 
 /** Read a saved version, or the moment a message first entered the conversation. */
 export function readPoint(current: State, storage: Storage, point: HistoryPoint): State {
-  let state = point.commit ? storage.readVersion(point.commit) : structuredClone(current);
-  if (!point.through) return state;
+  let state = point.commit ? storage.readVersion(point.commit) : current;
+  if (!point.through) return point.commit ? state : structuredClone(current);
   let id = point.through;
+  let seed: State | undefined;
   if (!state.nodes[id]) {
     const matches = Object.values(state.nodes).filter((node) =>
       node.messages?.some((message) => message.id === id),
@@ -23,7 +24,19 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     // assistant starts, the same entry becomes a standalone completed group.
     const base = new Set(state.base);
     const endpoints = eligible.filter(n => n.complete && n.messages!.at(-1)!.id === id);
-    const node = endpoints.find(n => base.has(n.id)) ?? endpoints.at(-1) ?? eligible[0];
+    let node = endpoints.find(n => base.has(n.id));
+    if (!node && !point.commit && endpoints.length > 1) {
+      // A published checkpoint or a replayed fold can retain a revision
+      // the host no longer sends. Follow nested sources before trying a seed.
+      const fromSources = (roots: Set<string>) => {
+        for (const key of roots) for (const source of state.nodes[key].sources) roots.add(source);
+        return endpoints.find(n => roots.has(n.id));
+      };
+      node = fromSources(base);
+      if (!node && state.edits.length) node = fromSources(new Set(currentIds(state)));
+      node ??= endpoints.find(n => (seed = storage.forkSeedThrough(n.id)) !== undefined);
+    }
+    node ??= endpoints.at(-1) ?? eligible[0];
     if (!node && matches.length)
       throw new Error(
         'This assistant message starts tool calls. Choose a completed tool-result message or its current pair ID as the history boundary.',
@@ -42,6 +55,13 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
+    // The seed already isolated this exact prefix, including any fold spanning the raw boundary.
+    seed ??= storage.forkSeedThrough(id);
+    if (seed) {
+      seed.nextId = Math.max(seed.nextId, current.nextId);
+      return seed;
+    }
+    state = structuredClone(current);
     const commit = storage.versionAtNode(id, false);
     const prior = commit ? storage.readVersion(commit) : undefined;
     // Prior edits belong to the snapshot, but the raw prefix may have
