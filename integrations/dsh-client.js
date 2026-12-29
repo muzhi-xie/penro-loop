@@ -116,7 +116,16 @@ window.__ModuleLoader__.load({
               ...(controller ? { signal: controller.signal } : {}),
             },
           );
-          if (!resp.ok) return;
+          if (!resp.ok) {
+            // Cancel or drain non-OK bodies so unconsumed fetch streams do not pin renderer resources.
+            try {
+              if (resp.body) await resp.body.cancel();
+              else if (typeof resp.text === 'function') await resp.text();
+            } catch {
+              // An aborted or already-consumed body needs no further cleanup.
+            }
+            return;
+          }
           const json = await resp.json();
           if (sessionRef.current === targetSession && reqGenRef.current === gen) {
             setData(json);
