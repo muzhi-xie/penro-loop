@@ -356,3 +356,24 @@ test('replace snapshots change inputs once so getters cannot diverge between val
   assert.equal(parsedBig.action, 'find');
   assert.equal(ninthQueryCalled, false);
 });
+
+test('replace explains reserved <penro_directory> tag conflicts with the offending range', (t) => {
+  const loop = new PenroLoop(session(t));
+  const [a, b] = loop.sync([
+    { id: 'u1', role: 'user', content: 'The parser reads the <penro_directory> suffix.' },
+    { id: 'a1', role: 'assistant', content: 'Explained directory suffix.' },
+    { id: 'u2', role: 'user', content: 'latest request' },
+  ]);
+  assert.throws(
+    () => loop.replace([{ start_id: a.id, text: 'Summarized <penro_directory> suffix.' }]),
+    new RegExp(`Invalid summary for ${a.id}: <penro_directory> tags are reserved`),
+  );
+  assert.throws(
+    () => loop.replace([{ start_id: a.id, end_id: b.id, text: 'Ends with </penro_directory>.' }]),
+    new RegExp(`Invalid summary for ${a.id}–${b.id}: <penro_directory> tags are reserved`),
+  );
+  assert.throws(
+    () => loop.replace([{ start_id: a.id, text: '   ' }]),
+    /Supply nonempty plain summary text or null/,
+  );
+});

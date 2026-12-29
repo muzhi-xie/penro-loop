@@ -277,11 +277,17 @@ function normalizeChange(change: unknown, preset: Preset): NormalizedChange {
     throw Error(`Invalid change: end_id must be a current ID such as r000123 (got ${formatGot(endId)}).`);
   }
   const text = own(change, 'text');
-  if (
-    text !== null &&
-    (typeof text !== 'string' || !text.trim() || /<\/?penro_directory\b/.test(text))
-  )
-    throw Error('Supply nonempty plain summary text or null');
+  if (text !== null) {
+    if (typeof text !== 'string' || !text.trim()) {
+      throw Error('Supply nonempty plain summary text or null');
+    }
+    if (/<\/?penro_directory\b/.test(text)) {
+      const range = startId === endId ? startId : `${startId}–${endId}`;
+      throw Error(
+        `Invalid summary for ${range}: <penro_directory> tags are reserved. Describe the directory in plain words without the tags, then retry.`,
+      );
+    }
+  }
   return { start_id: startId, end_id: endId, text, correction, override };
 }
 
