@@ -20,9 +20,10 @@ export function modelSettings(ctx: Host, options: PiOptions, threshold?: number)
 }
 
 type Journal = { length: number; digest: string };
-type Head = {
-  run: string; owner: string; count: number; digest: string; commit?: string;
-  journal?: Journal;
+type Prefix = { count: number; digest: string; journal: Journal };
+type Head = Prefix & {
+  run: string; owner: string; commit?: string;
+  edit?: Prefix;
   // A fresh map authorizes future calls, never a retry of a call that predates it.
   idsFrom: number | null; preset: Preset;
 };
@@ -65,9 +66,16 @@ function journalStamp(branch: Host[], prior?: Journal, length = branch.length): 
   if (!prior || length !== prior.length || digest === prior.digest) return { length, digest };
 }
 
-function verified(core: PenroLoop, head: Head, records: Message[]) {
-  return head.count <= records.length && head.commit === core.history().at(-1) &&
-    head.digest === digest(records, head.count);
+function editPrefix(head: Head, branch: Host[]) {
+  const { edit } = head;
+  if (!head.commit || !head.journal || !edit?.journal || !Number.isSafeInteger(edit.count) ||
+      edit.count <= 0 || edit.count > head.count || edit.journal.length > head.journal.length) return;
+  return journalStamp(branch, edit.journal, edit.journal.length) && edit;
+}
+
+function verified(core: PenroLoop, head: Head, records: Message[], prefix: Prefix = head) {
+  return prefix.count <= records.length && head.commit === core.history().at(-1) &&
+    prefix.digest === digest(records, prefix.count);
 }
 
 function batch(sdk: Host, ctx: Host, core: PenroLoop, callId?: string) {
@@ -154,24 +162,30 @@ function renderer(core: PenroLoop, data: MessageBatch, nodes: Node[], raw?: Mess
 
 export function preview(sdk: Host, ctx: Host, state: OmpSession, request: Host[]) {
   const { core, head } = state;
-  const sm = ctx.sessionManager;
-  if (!stale(state, sm) && head.journal && journalStamp(sm.getModelBranchView(), head.journal, head.journal.length)) {
+  const sm = ctx.sessionManager, branch = sm.getModelBranchView();
+  const prefix = !stale(state, sm) && journalStamp(branch, head.journal, head.journal.length)
+    ? head : editPrefix(head, branch);
+  if (prefix) {
     const data = batch(sdk, ctx, core);
-    if (verified(core, head, data.records))
-      return { messages: renderer(core, data, core.preview(data.records))(request), verified: true };
+    if (verified(core, head, data.records, prefix))
+      return { messages: renderer(core, data, core.preview(data.records))(request), verified: prefix === head };
   }
   const raw = canonical(sdk, ctx, {});
   return { messages: renderer(core, raw, [], raw.records)(request), verified: false };
 }
 
 function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, data: MessageBatch,
-  { run, owner, idsFrom }: Pick<Head, 'run' | 'owner' | 'idsFrom'>, journal: Journal) {
+  prior: Pick<Head, 'run' | 'owner' | 'idsFrom' | 'commit' | 'edit'>, journal: Journal) {
+  const { run, owner, idsFrom } = prior;
   const { core, home } = state, { records } = data;
   const branch = ctx.sessionManager.getModelBranchView();
   const nodes = core.sync(records);
   const render = renderer(core, data, nodes);
   const preset = core.preset, commit = core.history().at(-1);
   const head: Head = { run, owner, idsFrom, preset, count: records.length, digest: digest(records), commit, journal };
+  // Freeze both proofs when the receipt is published, not when a later prompt arrives.
+  if (commit && data.matched)
+    head.edit = prior.commit === commit && prior.edit ? prior.edit : { count: head.count, digest: head.digest, journal };
   if (state.file) writeHead(home, head);
   return { head, retry: failedCall(data, branch), render, records, length: branch.length, tail: branch.at(-1),
     revision: ctx.sessionManager.bodyRevision, model: ctx.model, unpublished: undefined };
@@ -188,29 +202,41 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
     home += '-' + owner;
     head = checkpoint(home);
   }
-  const reset = event.type === 'reset' || event.type === 'session_tree' || event.type === 'session_clear' || event.reason === 'new';
-  let saved = reset ? undefined : head;
-  const journal = saved?.journal && journalStamp(branch, saved.journal);
-  if (!journal) saved = undefined;
-  let run = saved?.run ?? randomUUID();
+  const sameSession = previous?.head.owner === owner && previous.session === session;
+  const clear = event.type === 'session_clear' || event.reason === 'new';
+  const reset = clear || event.type === 'reset' || event.type === 'session_tree';
+  const prior = clear ? undefined : head ?? (!file && sameSession && reset ? previous.head : undefined);
+  const journal = prior?.journal && journalStamp(branch, prior.journal);
+  let saved = !reset && journal ? prior : undefined;
+  const moved = event.type === 'session_tree' && event.oldLeafId !== event.newLeafId;
+  const prefix = prior && (!journal || moved || event.type === 'reset') ? editPrefix(prior, branch) : undefined;
+  const source = saved ?? (prefix ? prior : undefined);
+  let run = source?.run ?? randomUUID();
   const inherited = file && !head && !reset &&
     seed(sdk, ctx, root, event, previous, { session, directory: join(home, run), workspace: ctx.cwd });
-  const sameSession = previous?.head.owner === owner && previous.session === session;
   const preset = head?.preset ?? (inherited || sameSession ? previous?.core.preset : undefined) ?? options.preset;
   const open = () => new PiSession({ ...options, session, directory: join(home, run), workspace: ctx.cwd,
     ...modelSettings(ctx, options), preset });
-  let core = open(), data = batch(sdk, ctx, core);
-  if (saved && !verified(core, saved, data.records)) {
+  let core = prefix && sameSession && previous.home === home && previous.head.run === run ? previous.core : open();
+  let data = batch(sdk, ctx, core), edit = saved?.edit, commit = saved?.commit;
+  if (source && (!saved || !verified(core, saved, data.records))) {
     saved = undefined;
     run = randomUUID();
+    // The live archive includes the abandoned suffix. Only the sealed version predates it.
+    edit = prefix ?? editPrefix(source, branch);
+    if (edit && verified(core, source, data.records, edit)) {
+      const child = core.fork({ session, directory: join(home, run), workspace: ctx.cwd, point: { commit: source.commit } });
+      commit = child.history().at(-1);
+    } else edit = undefined;
     core = open();
     data = batch(sdk, ctx, core);
   }
   const state = { root, session, file, home, core };
   const idsFrom = saved ? saved.idsFrom ?? null : data.records.length ? null : 0;
-  const current = publish(state, ctx, data, { run, owner, idsFrom }, journal ?? journalStamp(branch)!);
+  const current = publish(state, ctx, data, { run, owner, idsFrom, commit, edit }, journal ?? journalStamp(branch)!);
   options.onCore?.(core);
-  return { ...state, ...current, openedAt: current.length, checkBudget: !!data.records.length && !data.matched };
+  const checkBudget = !!data.records.length && (!data.matched || !saved && !inherited);
+  return { ...state, ...current, openedAt: current.length, checkBudget };
 }
 
 export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions, compact?: Host) {

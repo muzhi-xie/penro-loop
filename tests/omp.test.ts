@@ -442,6 +442,76 @@ for (const kind of ['tree', 'clear', 'rewrite', 'offline', 'memory', 'reuse', 'i
   });
 }
 
+async function longEditedSession(t: TestContext) {
+  const h = await host(t, { tokenEstimator: text => text.length });
+  h.branch[1].message.content += 'source '.repeat(3000);
+  h.sm.bodyRevision++;
+  await h.fire('agent_end');
+  await h.replace();
+  const receipt = (await h.view()).at(-1)!.content;
+  assert.match(receipt, /penro_receipt/);
+  const end = h.branch.length;
+  h.push('user', 'private prompt', { attribution: 'user' });
+  h.push('assistant', 'private answer');
+  await h.fire('agent_end');
+  let aborted = 0;
+  h.ctx.abort = () => aborted++;
+  h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 10000 });
+  return { ...h, receipt, end, aborted: () => aborted };
+}
+
+for (const kind of ['session_tree', 'implicit', 'offline']) {
+  test(`${kind} retains a published edit across repeated prompt rewrites without copying the discarded tail`, async t => {
+    const h = await longEditedSession(t);
+    const journal = (archive: string) => readFileSync(join(archive, 'history.jsonl'), 'utf8');
+    for (const prompt of ['first revision', 'second revision']) {
+      const prior = h.core().archive, before = journal(prior);
+      assert.match(before, /private answer/);
+      h.branch.length = h.end;
+      h.push('custom', 'snapshot', { customType: 'eval-state-context', display: false, attribution: 'agent' });
+      h.sm.bodyRevision++;
+      if (kind === 'session_tree') await h.fire('session_tree');
+      h.push('user', prompt, { attribution: 'user' });
+      if (kind === 'offline') await h.open();
+      await h.fire('agent_start');
+      const messages = await h.view(), current = h.core().archive;
+      assert.equal(h.aborted(), 0);
+      assert.ok(hasSummary(messages));
+      assert.ok(messages.some(m => m.content === h.receipt));
+      assert.ok(messages.some(m => m.content === prompt));
+      assert.notEqual(current, prior);
+      const discarded = prompt === 'first revision' ? /private prompt|private answer/ : /private|first revision/;
+      assert.doesNotMatch(journal(current), discarded);
+      await h.open();
+      assert.deepEqual(await h.view(), messages);
+      assert.doesNotMatch(journal(h.core().archive), discarded);
+      assert.equal(journal(prior), before);
+      h.push('assistant', 'private answer');
+      await h.fire('agent_end');
+    }
+  });
+}
+
+for (const changed of ['source', 'receipt', 'oversized prompt']) {
+  test(`rewritten tail still enforces the restored budget: ${changed}`, async t => {
+    const h = await longEditedSession(t);
+    h.branch.length = h.end;
+    if (changed === 'source') h.branch[1].message.content += 'changed';
+    if (changed === 'receipt') h.branch.at(-1)!.message.content = [{ type: 'text', text: 'changed result' }];
+    h.push('user', changed === 'oversized prompt' ? 'new '.repeat(3000) : 'new', { attribution: 'user' });
+    await h.open();
+    assert.deepEqual(await h.view(), []);
+    assert.equal(h.aborted(), 1);
+    h.ctx.isIdle = () => true;
+    const preview = await h.view();
+    if (changed === 'oversized prompt') assert.ok(hasSummary(preview));
+    else {
+      assert.match(preview[1].content, /original-only marker/);
+      assert.doesNotMatch(JSON.stringify(preview), /penro_summary|penro_receipt/);
+    }
+  });
+}
+
 test('a same-model journal rewrite with stable IDs cannot re-publish or inherit old edits', async t => {
   const h = await host(t);
   await h.replace();
