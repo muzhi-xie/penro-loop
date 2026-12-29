@@ -1,9 +1,16 @@
-import { applyEdit, currentIds, type Edit, type State } from './messages.ts';
+import { hasArchiveEntries } from './archive.ts';
+import { applyEdit, currentIds, type Edit, type Node, type State } from './messages.ts';
 import type { Storage } from './storage.ts';
 
 export interface HistoryPoint {
   commit?: string;
   through?: string;
+}
+
+function completedGroup(node: Node): boolean {
+  // Older projections could omit unmatched call IDs while retaining the tool blocks.
+  return node.complete && !node.messages?.some(m =>
+    Array.isArray(m.content) && m.content.filter(b => b.type === 'tool_call').length > (m.calls?.length ?? 0));
 }
 
 /** Read a saved version, or the moment a message first entered the conversation. */
@@ -35,10 +42,7 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       );
     id = node.id;
   }
-  // Older projections could omit unmatched call IDs while retaining the tool
-  // blocks. Never use such a partial revision as a completed fork boundary.
-  if (!state.nodes[id].complete || state.nodes[id].messages?.some(m =>
-    Array.isArray(m.content) && m.content.filter(b => b.type === 'tool_call').length > (m.calls?.length ?? 0)))
+  if (!completedGroup(state.nodes[id]))
     throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
@@ -109,31 +113,12 @@ const directorySuffix = /\n<penro_directory>\n[\s\S]*\n<\/penro_directory>$/;
 type ForkEdit = Edit & { directoryRecipient?: string | null };
 
 function directoryRecipients(state: State, storage?: Storage) {
-  const batches = storage?.editBatches(state);
-  // Older thin forks can lack the original transactions. Where the version
-  // chain has a gap (or no storage), conservatively keep all possible targets.
-  const ambiguous = new Set<string | undefined>([undefined]);
-  if (state.origin && storage) {
-    let previous = 0;
-    for (const version of storage.versions()) {
-      const number = Number(version.slice(1));
-      if (number !== previous + 1) ambiguous.add(version);
-      previous = number;
-    }
-  }
-  // replaceRanges appends all deleted entries to the first non-null change
-  // in request order, not necessarily the first summary in the kept prefix.
-  const primary = new Map<string | undefined, string[]>();
-  for (const edit of state.edits) {
-    if (!edit.replacement || edit.insertAfter) continue;
-    const batch = batches?.get(edit.order);
-    const ids = primary.get(batch);
-    if (!ids) primary.set(batch, [edit.replacement]);
-    else if (ambiguous.has(batch)) ids.push(edit.replacement);
-  }
+  const known = storage?.directoryRecipients(state.commit);
+  let possible: string[] | undefined;
   return (edit: ForkEdit) => {
     if (edit.directoryRecipient !== undefined) return edit.directoryRecipient ? [edit.directoryRecipient] : [];
-    return primary.get(batches?.get(edit.order)) ?? [];
+    return known?.get(edit.order) ?? (possible ??= state.edits.flatMap(e =>
+      e.replacement && !e.insertAfter ? [e.replacement] : []));
   };
 }
 
@@ -149,35 +134,95 @@ export function retainedState(state: State, storage?: Storage): State {
   let flow = [...state.base];
   const edits: ForkEdit[] = [];
   const clipped = new Set<number>();
+  const isolationError = 'Cannot isolate a replacement spanning the historical boundary.';
+  // Replay partial folds by their original IDs, but pass only their retained
+  // inputs to the later deletion. The fold itself cannot enter the archive.
+  let partial: Map<string, string[]> | undefined;
+  const deletionInputs = new Set<string>();
+  // A checkpoint can retain raw inputs absent from the host list. Track
+  // folds that would run again if the host replayed those inputs.
+  let latent: Set<string> | undefined;
   for (const edit of state.edits) {
     const next = applyEdit(flow, edit);
     if (next === flow) {
-      // A host can put a published summary (or a later fold of it) directly
-      // in the base. Keep its otherwise inert creation edit for directory
-      // provenance, including when a descendant fork clips the deletion.
+      if (edit.sources.some(id => keep.has(id) || latent?.has(id))) {
+        if (!edit.replacement) throw Error(isolationError);
+        if (!keep.has(edit.replacement)) (latent ??= new Set()).add(edit.replacement);
+      }
+      // A host may later replay the raw sources of a materialized summary.
+      // Keep its creation edit even if clipping has stripped its directory.
       if (edit.replacement && !edit.insertAfter && keep.has(edit.replacement)) {
         const node = state.nodes[edit.replacement];
-        if (!node.hostKey && directorySuffix.test(node.text ?? '') && edit.sources.every(id => keep.has(id)))
+        if (node.hostKey === undefined && edit.sources.every(id => keep.has(id)))
           edits.push(edit);
       }
-      // A consumed tool call was never part of the archived directory.
-      if (!edit.replacement && edit.sources.some(id => state.nodes[id].complete)) clipped.add(edit.order);
+      if (!edit.replacement && edit.sources.some(id => hasArchiveEntries(state.nodes[id]))) clipped.add(edit.order);
       continue;
     }
     // A branch may contain only part of an earlier deletion. Never copy the
     // missing sources into its archive just because the edit still applies.
     const present = new Set(flow);
-    const sources = edit.sources.filter(id => present.has(id));
-    if (sources.length !== edit.sources.length && edit.replacement)
-      throw new Error('Cannot isolate a replacement spanning the historical boundary.');
-    if (sources.length !== edit.sources.length) clipped.add(edit.order);
+    let sources = edit.sources.filter(id => present.has(id));
+    flow = next;
+    const inherited = partial && sources.some(id => partial?.has(id));
+    if (sources.length !== edit.sources.length || inherited) {
+      if (edit.sources.some(id => !present.has(id) && hasArchiveEntries(state.nodes[id]))) clipped.add(edit.order);
+      if (edit.sources.some(id => !present.has(id) && (keep.has(id) || latent?.has(id))))
+        throw Error(isolationError);
+      if (edit.replacement) {
+        if (edit.insertAfter || state.nodes[edit.replacement].hostKey !== undefined)
+          throw Error(isolationError);
+        (partial ??= new Map()).set(edit.replacement, sources);
+        continue;
+      }
+      if (inherited) {
+        const stack = sources.reverse();
+        sources = [];
+        while (stack.length) {
+          const id = stack.pop()!;
+          // Every sibling in the rewritten deletion must also replay from raw inputs.
+          deletionInputs.add(id);
+          const inputs = partial?.get(id);
+          if (!inputs) sources.push(id);
+          else for (let i = inputs.length - 1; i >= 0; i--) stack.push(inputs[i]);
+        }
+      }
+    }
     edits.push({ ...edit, sources });
     if (edit.replacement) include(edit.replacement);
-    flow = next;
   }
   const affected = new Set<string>();
-  if (clipped.size || edits.some(edit => !edit.replacement)) {
+  if (partial || clipped.size || edits.some(edit => !edit.replacement)) {
     const recipients = directoryRecipients(state, storage);
+    if (partial) {
+      const created = new Set<string>();
+      for (const id of flow) if (partial.has(id)) throw Error(isolationError);
+      for (const id of partial.keys()) if (keep.has(id)) throw Error(isolationError);
+      for (const { replacement, insertAfter } of state.edits)
+        if (replacement && !insertAfter) created.add(replacement);
+      for (const id of deletionInputs) {
+        const node = state.nodes[id];
+        if (!completedGroup(node) || node.hostKey !== undefined || (!node.messages && !created.has(id)))
+          throw Error(isolationError);
+        if (!partial.has(id)) for (const source of node.sources) deletionInputs.add(source);
+      }
+
+      // Native unwrapping can drop a directory's creation edit. Only follow
+      // directories that can reach the fork, including via mixed deletions.
+      const indexed = new Set(keep);
+      for (let i = state.edits.length - 1; i >= 0; i--) {
+        const edit = state.edits[i];
+        if (edit.replacement) {
+          if (edit.insertAfter || !indexed.has(edit.replacement) || !hasArchiveEntries(state.nodes[edit.replacement])) continue;
+        } else if (!recipients(edit).some(id => indexed.has(id))) continue;
+        for (const id of edit.sources) if (hasArchiveEntries(state.nodes[id])) indexed.add(id);
+      }
+      for (const id of indexed) {
+        const node = state.nodes[id];
+        if (node.hostKey === undefined && !created.has(id) && directorySuffix.test(node.text ?? ''))
+          throw Error(isolationError);
+      }
+    }
     for (const edit of edits) {
       if (edit.replacement) continue;
       const ids = recipients(edit);
@@ -187,9 +232,11 @@ export function retainedState(state: State, storage?: Storage): State {
     // summary instead transfers those entries to the deletion's recipient.
     const visited = new Set<string[]>();
     for (const edit of state.edits) {
-      if (!clipped.has(edit.order) && !edit.sources.some(id => affected.has(id))) continue;
-      if (edit.replacement) affected.add(edit.replacement);
-      else {
+      if (!clipped.has(edit.order) && !edit.sources.some(id => affected.has(id) && hasArchiveEntries(state.nodes[id])))
+        continue;
+      if (edit.replacement) {
+        if (!edit.insertAfter) affected.add(edit.replacement);
+      } else {
         const ids = recipients(edit);
         if (visited.has(ids)) continue;
         visited.add(ids);

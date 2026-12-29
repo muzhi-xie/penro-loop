@@ -184,12 +184,21 @@ export type Replacement = {
   correction?: boolean;
 };
 
+const directoryOf = (group: Group) => group.text?.match(/<penro_directory>\n([\s\S]*?)\n<\/penro_directory>$/)?.[1];
+const entryLine = /^- (.*) \[(\d+)\] → (.+)$/;
+
+/** Raw groups generate spans; summaries can only pass on existing entries. */
+export function hasArchiveEntries(group: Group): boolean {
+  if (group.text === undefined) return group.complete;
+  return directoryOf(group)?.split('\n').some(line => entryLine.test(line)) ?? false;
+}
+
 function inherited(group: Group, root: string, prefix: string): Entry[] {
-  const directory = group.text?.match(/<penro_directory>\n([\s\S]*?)\n<\/penro_directory>$/)?.[1];
+  const directory = directoryOf(group);
   if (!directory) return [];
   function parse(body: string): Entry[] {
     return body.split('\n').flatMap((line) => {
-      const match = /^- (.*) \[(\d+)\] → (.+)$/.exec(line);
+      const match = entryLine.exec(line);
       return match ? [{ cue: match[1], count: Number(match[2]), ref: match[3] }] : [];
     });
   }

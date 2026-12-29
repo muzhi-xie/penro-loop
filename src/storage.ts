@@ -23,6 +23,8 @@ type Event =
   | { kind: 'version'; value: Version }
   | { kind: 'adopt'; version?: string; restaged?: string };
 
+const versionId = (number: number) => `v${String(number).padStart(6, '0')}`;
+
 export class Storage {
   readonly directory: string;
   private facts = new Map<string, Node>();
@@ -166,7 +168,7 @@ export class Storage {
     const batch: Event[] = [];
     const staged = new Map<string, Node>();
     const refs = Object.fromEntries(Object.entries(nodes).map(([id, node]) => [id, this.stageNode(node, staged, batch)]));
-    const id = `v${String(this.lastVersion + 1).padStart(6, '0')}`;
+    const id = versionId(this.lastVersion + 1);
     batch.push({
       kind: 'version',
       value: { id, parent: this.active, meta: structuredClone(meta), refs },
@@ -246,17 +248,35 @@ export class Storage {
     return prior;
   }
 
-  /** Associate edits with their original transaction, including legacy logs.
-   * A thin fork may only know that several edits arrived in the same seed. */
-  editBatches(state: State): Map<number, string> {
-    const batches = new Map<number, string>();
-    let i = 0;
-    for (const id of this.chain(state.commit)) {
-      const { nextId } = this.saved.get(id)!.meta;
-      while (i < state.edits.length && state.edits[i].order < nextId)
-        batches.set(state.edits[i++].order, id);
+  /** Use the original request order even if a native cut later unwraps a summary. */
+  directoryRecipients(commit?: string) {
+    const recipients = new Map<number, string[]>();
+    let firstOrder = 0;
+    let previous = 0;
+    for (const id of this.chain(commit)) {
+      let gap = false;
+      const number = Number(id.slice(1));
+      // A discarded draft is a known sibling, not missing ancestry.
+      for (let version = previous + 1; version < number; version++) {
+        if (this.saved.has(versionId(version))) continue;
+        gap = true;
+        break;
+      }
+      previous = number;
+      const { edits, nextId } = this.saved.get(id)!.meta;
+      let i = edits.length;
+      while (i && edits[i - 1].order >= firstOrder) i--;
+      // replaceRanges transfers every deleted cue to the first summary.
+      // A legacy seed with missing transactions can have several candidates.
+      const ids: string[] = [];
+      for (; i < edits.length; i++) {
+        const edit = edits[i];
+        if (!edit.replacement) recipients.set(edit.order, ids);
+        else if (!edit.insertAfter && (!ids.length || gap)) ids.push(edit.replacement);
+      }
+      firstOrder = nextId;
     }
-    return batches;
+    return recipients;
   }
 
   canExtend(id: string): boolean {
@@ -280,12 +300,30 @@ export class Storage {
     const staged = new Map<string, Node>();
     for (const node of Object.values(state.nodes)) this.stageNode(node, staged, batch);
     let activeId = this.active;
+    const start = batch.length;
+    let gap = false;
     for (const id of parent.chain(state.origin?.commit)) {
       const version = parent.saved.get(id)!;
       if (!Object.values(version.refs).every((key) => this.facts.has(key) || staged.has(key))) continue;
       batch.push({ kind: 'version', value: { ...version, parent: activeId } });
       batch.push({ kind: 'adopt', version: id });
+      if (Number(id.slice(1)) !== Number(activeId?.slice(1) ?? 0) + 1) gap = true;
       activeId = id;
+    }
+    // A skipped draft looks like a missing transaction in the child.
+    // Preserve known recipients on copied snapshots, not just the new seed.
+    if (gap) {
+      const recipients = parent.directoryRecipients(state.origin?.commit);
+      for (let i = start; i < batch.length; i++) {
+        const event = batch[i];
+        if (event.kind !== 'version') continue;
+        const { meta } = event.value;
+        const edits = meta.edits.map(edit => {
+          const ids = recipients.get(edit.order);
+          return ids && ids.length <= 1 ? { directoryRecipient: ids[0] ?? null, ...edit } : edit;
+        });
+        event.value.meta = { ...meta, edits };
+      }
     }
     this.appendEvents(batch);
     this.append(
