@@ -10,7 +10,7 @@ import {
   sanitizeInstructionsNotice,
   usesOpenAIResponsesInstructionsNotice,
 } from '../integrations/pi.ts';
-import type { HostOptions, PenroLoop } from '../src/spi.ts';
+import { PenroLoop, type HostOptions } from '../src/spi.ts';
 import { session } from './session.ts';
 
 test('Pi footer settings apply immediately, survive reload and restore defaults', async t => {
@@ -1780,4 +1780,613 @@ test('both CLI --fork and interactive /fork inherit summaries and deletions from
     assert.ok(!out.some((m: any) => m.content === 'BRANCH_B_DELETED_NOISE'), `${mode} fork must keep deleted message hidden`);
     assert.doesNotMatch(serialized, /Branch A summary|BRANCH_A_ONLY_SECRET/, `${mode} fork must not leak Branch A`);
   }
+});
+
+test('Pi excludes mid-session system deltas from archive nodes, preserves prompt order, and keeps fork/compaction compatible', async (t) => {
+  const o = session(t);
+  let sessionId = 'mid-sys-parent';
+  let header: Record<string, unknown> = { type: 'session', id: sessionId };
+  const sys0 = { role: 'system', content: '', sections: { preamble: 'base', model: 'm1' } };
+  const sysDelta1 = { role: 'system', content: '', sections: { model: 'm2' } };
+  const sysDelta2 = { role: 'system', content: '', sections: { model: 'm3' } };
+  const u1 = { role: 'user', content: 'turn 1 question' };
+  const a1 = { role: 'assistant', content: [{ type: 'text', text: 'turn 1 answer' }] };
+  const u2 = { role: 'user', content: 'turn 2 after model switch' };
+  const a2 = { role: 'assistant', content: [{ type: 'text', text: 'turn 2 answer' }] };
+  const u3 = { role: 'user', content: 'turn 3 latest request' };
+  let entries: any[] = [
+    { sourceEntry: { id: 's0' }, messages: [sys0] },
+    { sourceEntry: { id: 'e1' }, messages: [u1] },
+    { sourceEntry: { id: 'e2' }, messages: [a1] },
+    { sourceEntry: { id: 's1' }, messages: [sysDelta1] },
+    { sourceEntry: { id: 'e3' }, messages: [u2] },
+    { sourceEntry: { id: 'e4' }, messages: [a2] },
+    { sourceEntry: { id: 's2' }, messages: [sysDelta2] },
+    { sourceEntry: { id: 'e5' }, messages: [u3] },
+  ];
+  const ctx = {
+    cwd: o.workspace,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getHeader: () => header,
+      buildSessionProjection: () => ({
+        entries,
+        messages: entries.flatMap((e) => e.messages),
+      }),
+    },
+  };
+  const mount = () => {
+    const hooks: Record<string, Function> = {};
+    let toolDef: any;
+    let core!: PenroLoop;
+    createPiExtension({ agentDir: o.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool(def: any) {
+        toolDef = def;
+      },
+    });
+    return { hooks, tool: () => toolDef, core: () => core };
+  };
+
+  const inst = mount();
+  inst.hooks.session_start({ reason: 'startup' }, ctx);
+  // 1. Uncompacted context with full system deltas preserves exact chronological order and excludes system nodes from archive.
+  const uncompacted = inst.hooks.context({ messages: entries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.deepEqual(uncompacted, [sys0, u1, a1, sysDelta1, u2, a2, sysDelta2, u3]);
+  assert.ok(
+    inst.core().view().every((n) => n.messages?.every((m) => m.role !== 'system')),
+    'system deltas must never enter Penro archive nodes',
+  );
+  assert.deepEqual(
+    inst.core().view().flatMap((n) => n.messages?.map((m) => m.id) ?? []),
+    ['e1:0', 'e2:0', 'e3:0', 'e4:0', 'e5:0'],
+  );
+
+  // 2. Summarize across sysDelta1 and delete a2 before sysDelta2 (simulating penro_context reading full projection),
+  // then verify both full-system context (order preserved) and Pi 1.10+ stripped context (summary survives cleanly).
+  const [nU1, , nU2, nA2] = inst.core().view();
+  const callArgs = {
+    action: 'replace',
+    changes: [
+      { start_id: nU1.id, end_id: nU2.id, text: 'Summary spanning model switch 1' },
+      { start_id: nA2.id, text: null },
+    ],
+  };
+  const callMsg = {
+    role: 'assistant',
+    content: [{ type: 'toolCall', id: 'call-mid-sys', name: 'penro_context', arguments: callArgs }],
+  };
+  entries = [...entries, { sourceEntry: { id: 'e6' }, messages: [callMsg] }];
+  const res = await inst.tool().execute('call-mid-sys', callArgs, null, null, ctx);
+  assert.equal(res.details.status, 'replaced');
+  const receiptToolMsg = {
+    role: 'toolResult',
+    toolCallId: 'call-mid-sys',
+    content: res.content,
+    details: res.details,
+  };
+  entries = [...entries, { sourceEntry: { id: 'e7' }, messages: [receiptToolMsg] }];
+
+  const withSys = inst.hooks.context({ messages: entries.flatMap((e) => e.messages) }, ctx).messages;
+  assert.equal(withSys[0], sys0);
+  assert.match(withSys[1].content, /Summary spanning model switch 1/);
+  assert.equal(withSys[2], sysDelta1, 'mid-session system delta inside summarized span must survive after summary');
+  assert.equal(withSys[3], sysDelta2, 'mid-session system delta after deleted span must survive before kept message');
+  assert.equal(withSys[4], u3);
+  assert.equal(withSys.length, 6, 'receipt must follow kept user message');
+
+  // Pi 1.10+ strips all role === 'system' before calling context hooks, while agent_settled reads full projection.
+  const stripped = entries.flatMap((e) => e.messages).filter((m) => m.role !== 'system');
+  const outStripped = inst.hooks.context({ messages: stripped }, ctx).messages;
+  assert.equal(outStripped.length, 3);
+  assert.match(outStripped[0].content, /Summary spanning model switch 1/);
+  assert.equal(outStripped[1], u3);
+  inst.hooks.agent_settled({}, ctx);
+  assert.ok(
+    inst.core().view().every((n) => !n.messages || n.messages.every((m) => m.role !== 'system')),
+    'agent_settled with full projection must not inject system nodes into archive',
+  );
+
+  // 3. Forking immediately after a trailing mid-session system delta must still anchor on e7:0 and inherit summary.
+  const trailingSys = { role: 'system', content: '', sections: { model: 'm4' } };
+  entries = [...entries, { sourceEntry: { id: 's3' }, messages: [trailingSys] }];
+  const parentFile = join(o.workspace, 'mid-sys-parent.jsonl');
+  writeFileSync(parentFile, JSON.stringify({ type: 'session', id: 'mid-sys-parent' }) + '\n');
+  sessionId = 'mid-sys-fork';
+  header = { type: 'session', id: sessionId, parentSession: parentFile };
+  const forked = mount();
+  forked.hooks.session_start({ reason: 'startup' }, ctx);
+  const forkOut = forked.hooks.context({ messages: stripped }, ctx).messages;
+  assert.equal(forkOut.length, 3);
+  assert.match(forkOut[0].content, /Summary spanning model switch 1/);
+  assert.equal(forkOut[1], u3);
+
+  // 4. session_before_compact straddle snap skips pure-system entry when a real entry follows, and excludes system IDs.
+  const o2 = session(t);
+  const hooks2: Record<string, Function> = {};
+  let core2!: PenroLoop;
+  const cEntries: any[] = [
+    { sourceEntry: { id: 'cs0' }, messages: [sys0] },
+    { sourceEntry: { id: 'ce1' }, messages: [u1] },
+    { sourceEntry: { id: 'ce2' }, messages: [a1] },
+    { sourceEntry: { id: 'cs1' }, messages: [sysDelta1] },
+    { sourceEntry: { id: 'ce3' }, messages: [u2] },
+  ];
+  const ctx2 = {
+    cwd: o2.workspace,
+    sessionManager: {
+      getSessionId: () => o2.session,
+      buildSessionProjection: () => ({ entries: cEntries, messages: cEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  createPiExtension({ agentDir: o2.workspace, onCore: (c) => (core2 = c) })({
+    on: (name: string, fn: Function) => (hooks2[name] = fn),
+    registerTool() {},
+  });
+  hooks2.context({ messages: cEntries.flatMap((e) => e.messages) }, ctx2);
+  const [c1, c2] = core2.view();
+  core2.replace([{ start_id: c1.id, end_id: c2.id, text: 'Compact summary C' }]);
+  const prep: any = { firstKeptEntryId: 'ce2', messagesToSummarize: [u1], isSplitTurn: false };
+  hooks2.session_before_compact({ reason: 'manual', preparation: prep }, ctx2);
+  assert.equal(prep.firstKeptEntryId, 'ce3', 'straddle snap must advance past pure-system delta to next conversation entry');
+  assert.equal(prep.messagesToSummarize.length, 1);
+  assert.match(prep.messagesToSummarize[0].content, /Compact summary C/);
+  const compEntry = { id: 'ccmp', firstKeptEntryId: 'ce3', summary: 'Native compact over C' };
+  cEntries.splice(0, 4, { sourceEntry: compEntry, messages: [sysDelta1, { role: 'compactionSummary', summary: compEntry.summary }] });
+  hooks2.session_compact({ compactionEntry: compEntry }, ctx2);
+  assert.deepEqual(
+    core2.recover(core2.replacementFor('ccmp:1')!).map((m) => m.id),
+    ['ce1:0', 'ce2:0'],
+  );
+});
+
+test('Pi handles legacy system-node archives, zero-clone hot paths, folded native spans, append ordering, and native-summary forks', (t) => {
+  const sys0 = { role: 'system', content: '', sections: { preamble: 'base', model: 'm1' } };
+  const sysDelta = { role: 'system', content: '', sections: { model: 'm2' } };
+
+  // 1. Legacy upgrade compatibility: an archive written before system-delta exclusion containing
+  // a historical role==="system" source inside a summary + a deletion must stay active on reload.
+  const oLegacy = session(t);
+  const legacyDir = join(oLegacy.workspace, '.penro', oLegacy.session);
+  const legacySeed = new PenroLoop({ session: oLegacy.session, directory: legacyDir, workspace: oLegacy.workspace });
+  legacySeed.sync([
+    { id: 'u1:0', role: 'user', content: 'legacy turn 1' },
+    { id: 's0:0', role: 'system', content: '' },
+    { id: 'a1:0', role: 'assistant', content: 'legacy answer 1' },
+    { id: 'd1:0', role: 'assistant', content: 'LEGACY_SECRET_DELETED' },
+    { id: 'u2:0', role: 'user', content: 'legacy latest' },
+  ]);
+  const [lu1, , la1, ld1] = legacySeed.view();
+  legacySeed.replace([
+    { start_id: lu1.id, end_id: la1.id, text: 'Legacy summary spanning system node' },
+    { start_id: ld1.id, text: null },
+  ]);
+  const legacyEntries = [
+    { sourceEntry: { id: 's0' }, messages: [sys0] },
+    { sourceEntry: { id: 'u1' }, messages: [{ role: 'user', content: 'legacy turn 1' }] },
+    { sourceEntry: { id: 's1' }, messages: [sysDelta] },
+    { sourceEntry: { id: 'a1' }, messages: [{ role: 'assistant', content: 'legacy answer 1' }] },
+    { sourceEntry: { id: 'd1' }, messages: [{ role: 'assistant', content: 'LEGACY_SECRET_DELETED' }] },
+    { sourceEntry: { id: 'u2' }, messages: [{ role: 'user', content: 'legacy latest' }] },
+  ];
+  const legacyHooks: Record<string, Function> = {};
+  const legacyCtx = {
+    cwd: oLegacy.workspace,
+    sessionManager: {
+      getSessionId: () => oLegacy.session,
+      buildSessionProjection: () => ({ entries: legacyEntries, messages: legacyEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  createPiExtension({ agentDir: oLegacy.workspace })({
+    on: (name: string, fn: Function) => (legacyHooks[name] = fn),
+    registerTool() {},
+  });
+  legacyHooks.session_start({ reason: 'startup' }, legacyCtx);
+  const reloaded = legacyHooks.context(
+    { messages: legacyEntries.flatMap((e) => e.messages).filter((m) => m.role !== 'system') },
+    legacyCtx,
+  ).messages;
+  assert.equal(reloaded.length, 2, 'legacy archive must stay active on reload instead of resetting');
+  assert.match(reloaded[0].content, /Legacy summary spanning system node/);
+  assert.ok(!reloaded.some((m: any) => m.content === 'LEGACY_SECRET_DELETED'), 'deleted legacy message must stay hidden');
+  // Adding a new turn after upgrading a legacy archive and then forking must preserve both summary and deletion.
+  legacyEntries.push({ sourceEntry: { id: 'u3' }, messages: [{ role: 'user', content: 'legacy post-upgrade turn' }] });
+  legacyHooks.context(
+    { messages: legacyEntries.flatMap((e) => e.messages).filter((m) => m.role !== 'system') },
+    legacyCtx,
+  );
+  const legacyParentFile = join(oLegacy.workspace, 'legacy-parent.jsonl');
+  writeFileSync(legacyParentFile, JSON.stringify({ type: 'session', id: oLegacy.session }) + '\n');
+  const legacyForkHooks: Record<string, Function> = {};
+  const legacyForkCtx = {
+    cwd: oLegacy.workspace,
+    sessionManager: {
+      getSessionId: () => 'legacy-fork',
+      getHeader: () => ({ type: 'session', id: 'legacy-fork', parentSession: legacyParentFile }),
+      buildSessionProjection: () => ({ entries: legacyEntries, messages: legacyEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  createPiExtension({ agentDir: oLegacy.workspace })({
+    on: (name: string, fn: Function) => (legacyForkHooks[name] = fn),
+    registerTool() {},
+  });
+  legacyForkHooks.session_start({ reason: 'startup' }, legacyForkCtx);
+  const legacyForkOut = legacyForkHooks.context(
+    { messages: legacyEntries.flatMap((e) => e.messages).filter((m) => m.role !== 'system') },
+    legacyForkCtx,
+  ).messages;
+  assert.equal(legacyForkOut.length, 3, 'fork after upgrading legacy archive must keep summary and deletion');
+  assert.match(legacyForkOut[0].content, /Legacy summary spanning system node/);
+  assert.ok(!legacyForkOut.some((m: any) => m.content === 'LEGACY_SECRET_DELETED'));
+  assert.doesNotMatch(
+    readFileSync(join(oLegacy.workspace, '.penro', 'legacy-fork', 'history.jsonl'), 'utf8'),
+    /"role":"system"/,
+    'pruned legacy system node must not be copied into forked child archive',
+  );
+
+  // Non-empty archived system content must never bypass compatibility checks on fork (even with an ID-less entry).
+  const oNonEmptySys = session(t);
+  const nonEmptyParentDir = join(oNonEmptySys.workspace, '.penro', 'nonempty-sys-parent');
+  const nonEmptySeed = new PenroLoop({ session: 'nonempty-sys-parent', directory: nonEmptyParentDir, workspace: oNonEmptySys.workspace });
+  nonEmptySeed.sync([
+    { id: 'nu1:0', role: 'user', content: 'shared q' },
+    { id: 'ns1:0', role: 'system', content: 'PRIVATE_ARCHIVED_SYSTEM_PROMPT' },
+    { id: 'na1:0', role: 'assistant', content: 'shared a' },
+    { id: 'nu2:0', role: 'user', content: 'fork point' },
+  ]);
+  const [nU, , nA] = nonEmptySeed.view();
+  nonEmptySeed.replace([{ start_id: nU.id, end_id: nA.id, text: 'Summary with non-empty system' }]);
+  const nonEmptyParentFile = join(oNonEmptySys.workspace, 'nonempty-sys-parent.jsonl');
+  writeFileSync(nonEmptyParentFile, JSON.stringify({ type: 'session', id: 'nonempty-sys-parent' }) + '\n');
+  const nonEmptyEntries: any[] = [
+    { messages: [{ role: 'system', content: 'id-less initial system' }] },
+    { sourceEntry: { id: 'nu1' }, messages: [{ role: 'user', content: 'shared q' }] },
+    { sourceEntry: { id: 'na1' }, messages: [{ role: 'assistant', content: 'shared a' }] },
+    { sourceEntry: { id: 'nu2' }, messages: [{ role: 'user', content: 'fork point' }] },
+  ];
+  const nonEmptyForkHooks: Record<string, Function> = {};
+  let nonEmptyForkCore!: PenroLoop;
+  const nonEmptyForkCtx = {
+    cwd: oNonEmptySys.workspace,
+    sessionManager: {
+      getSessionId: () => 'nonempty-sys-fork',
+      getHeader: () => ({ type: 'session', id: 'nonempty-sys-fork', parentSession: nonEmptyParentFile }),
+      buildSessionProjection: () => ({ entries: nonEmptyEntries, messages: nonEmptyEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  createPiExtension({ agentDir: oNonEmptySys.workspace, onCore: (c) => (nonEmptyForkCore = c) })({
+    on: (name: string, fn: Function) => (nonEmptyForkHooks[name] = fn),
+    registerTool() {},
+  });
+  nonEmptyForkHooks.session_start({ reason: 'startup' }, nonEmptyForkCtx);
+  assert.equal(nonEmptyForkCore.view().length, 0, 'fork must reject parent archive containing missing non-empty system content');
+
+  // 2. Hot-path & folded native summary ordering + native-summary fork + no snap onto trailing system-only tail.
+  const oNat = session(t);
+  let natSession = 'nat-parent';
+  let natHeader: Record<string, unknown> = { type: 'session', id: natSession };
+  let natEntries: any[] = [
+    { sourceEntry: { id: 'ns0' }, messages: [sys0] },
+    { sourceEntry: { id: 'ne1' }, messages: [{ role: 'user', content: 'archived 1' }] },
+    { sourceEntry: { id: 'ne2' }, messages: [{ role: 'assistant', content: 'archived 2' }] },
+    { sourceEntry: { id: 'ne3' }, messages: [{ role: 'assistant', content: 'archived 3' }] },
+  ];
+  const natCtx = {
+    cwd: oNat.workspace,
+    sessionManager: {
+      getSessionId: () => natSession,
+      getHeader: () => natHeader,
+      buildSessionProjection: () => ({ entries: natEntries, messages: natEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  const mountNat = () => {
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    createPiExtension({ agentDir: oNat.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+    });
+    return { hooks, core: () => core };
+  };
+  const nat = mountNat();
+  nat.hooks.session_start({ reason: 'startup' }, natCtx);
+  nat.hooks.context({ messages: natEntries.flatMap((e) => e.messages) }, natCtx);
+  // Compaction straddle snap must NOT snap past the last conversational entry onto a trailing system-only entry.
+  const [, n2, n3] = nat.core().view();
+  nat.core().replace([{ start_id: n2.id, end_id: n3.id, text: 'Assistant work summary' }]);
+  natEntries.push({ sourceEntry: { id: 'ns_tail' }, messages: [sysDelta] });
+  const tailPrep: any = { firstKeptEntryId: 'ne3', messagesToSummarize: [natEntries[1].messages[0], natEntries[2].messages[0]], isSplitTurn: false };
+  nat.hooks.session_before_compact({ reason: 'manual', preparation: tailPrep }, natCtx);
+  assert.equal(tailPrep.firstKeptEntryId, 'ne3', 'must not snap past last conversational entry onto trailing system entry');
+
+  // Now perform native compaction over all 3 messages (firstKeptEntryId: ns_tail) leaving [sys0, compactionSummary],
+  // and verify (a) forking right on a native compactionSummary inherits parent archive & recovery,
+  // (b) zero core.sources() clones on agent_settled & context with mid-session delta,
+  // and (c) folded native summary keeps a later mid-session system delta after the fold.
+  nat.hooks.session_before_compact(
+    { reason: 'manual', preparation: { firstKeptEntryId: 'ns_tail', messagesToSummarize: natEntries.slice(1, 4).flatMap((e) => e.messages), isSplitTurn: false } },
+    natCtx,
+  );
+  const compEntry = { id: 'ncmp', firstKeptEntryId: 'ns_tail', summary: 'Native checkpoint' };
+  const compMsg = { role: 'compactionSummary', summary: compEntry.summary };
+  natEntries = [{ sourceEntry: compEntry, messages: [sys0, compMsg] }];
+  nat.hooks.session_compact({ compactionEntry: compEntry }, natCtx);
+  assert.ok(nat.core().replacementFor('ncmp:1'));
+
+  // Fork right after native compactionSummary (last non-system entry is ncmp:1).
+  const natParentFile = join(oNat.workspace, 'nat-parent.jsonl');
+  writeFileSync(natParentFile, JSON.stringify({ type: 'session', id: 'nat-parent' }) + '\n');
+  natSession = 'nat-fork';
+  natHeader = { type: 'session', id: natSession, parentSession: natParentFile };
+  const natFork = mountNat();
+  natFork.hooks.session_start({ reason: 'startup' }, natCtx);
+  assert.ok(natFork.core().replacementFor('ncmp:1'), 'fork right after native compaction must inherit replacement mapping');
+  assert.equal(natFork.core().recover(natFork.core().replacementFor('ncmp:1')!).length, 3);
+
+  // Switch back to nat-parent, add a message + mid-session system delta + fold native checkpoint + message.
+  natSession = 'nat-parent';
+  natHeader = { type: 'session', id: natSession };
+  const afterCompAsst = { role: 'assistant', content: 'after compaction' };
+  const afterDeltaUser = { role: 'user', content: 'after delta' };
+  natEntries = [
+    { sourceEntry: compEntry, messages: [sys0, compMsg] },
+    { sourceEntry: { id: 'ne4' }, messages: [afterCompAsst] },
+    { sourceEntry: { id: 'ns2' }, messages: [sysDelta] },
+    { sourceEntry: { id: 'ne5' }, messages: [afterDeltaUser] },
+  ];
+  let sourceCalls = 0;
+  const origSources = nat.core().sources.bind(nat.core());
+  nat.core().sources = (id: string) => {
+    sourceCalls++;
+    return origSources(id);
+  };
+  nat.hooks.agent_settled({}, natCtx);
+  const [cmpNode, afterNode] = nat.core().view();
+  nat.core().replace([{ start_id: cmpNode.id, end_id: afterNode.id, text: 'Folded native + afterComp' }]);
+  sourceCalls = 0;
+  nat.hooks.agent_settled({}, natCtx);
+  const foldedOut = nat.hooks.context({ messages: natEntries.flatMap((e) => e.messages) }, natCtx).messages;
+  assert.equal(sourceCalls, 0, 'agent_settled and context with mid-session delta must never clone archived core.sources()');
+  assert.equal(foldedOut[0], sys0);
+  assert.match(foldedOut[1].content, /Folded native \+ afterComp/);
+  assert.equal(foldedOut[2], sysDelta, 'mid-session delta after folded native checkpoint must stay after the folded summary');
+  assert.equal(foldedOut[3], afterDeltaUser);
+
+  // Recompacting across a folded native checkpoint must pass the folded summary wording (not raw fallback).
+  const recompactPrep: any = {
+    firstKeptEntryId: 'ne5',
+    messagesToSummarize: [afterCompAsst],
+    isSplitTurn: false,
+  };
+  nat.hooks.session_before_compact({ reason: 'manual', preparation: recompactPrep }, natCtx);
+  assert.equal(recompactPrep.messagesToSummarize.length, 1);
+  assert.match(recompactPrep.messagesToSummarize[0].content, /Folded native \+ afterComp/);
+
+  // 2b. Immediate fork after ordinary native compaction WITH retained turns (including an earlier aborted tool call)
+  // inherits checkpoint mapping + recovery, while an earlier fork before a later deleted turn stays isolated.
+  const oRet = session(t);
+  let retSession = 'ret-parent';
+  let retHeader: Record<string, unknown> = { type: 'session', id: retSession };
+  let retEntries: any[] = [
+    { sourceEntry: { id: 'rs0' }, messages: [sys0] },
+    { sourceEntry: { id: 're1' }, messages: [{ role: 'user', content: 'old question' }] },
+    { sourceEntry: { id: 're2' }, messages: [{ role: 'assistant', content: 'old answer' }] },
+    { sourceEntry: { id: 're3' }, messages: [{ role: 'user', content: 'kept question' }] },
+    {
+      sourceEntry: { id: 'rabrt' },
+      messages: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'abrt-1', name: 'read', arguments: {} }], stopReason: 'aborted' }],
+    },
+    { sourceEntry: { id: 'rretry' }, messages: [{ role: 'user', content: 'retry prompt' }] },
+    { sourceEntry: { id: 're4' }, messages: [{ role: 'assistant', content: 'kept answer' }] },
+  ];
+  const retCtx = {
+    cwd: oRet.workspace,
+    sessionManager: {
+      getSessionId: () => retSession,
+      getHeader: () => retHeader,
+      buildSessionProjection: () => ({ entries: retEntries, messages: retEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  const mountRet = () => {
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    createPiExtension({ agentDir: oRet.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+    });
+    return { hooks, core: () => core };
+  };
+  const ret = mountRet();
+  ret.hooks.session_start({ reason: 'startup' }, retCtx);
+  ret.hooks.context({ messages: retEntries.flatMap((e) => e.messages) }, retCtx);
+  ret.hooks.session_before_compact(
+    { reason: 'manual', preparation: { firstKeptEntryId: 're3', messagesToSummarize: retEntries.slice(1, 3).flatMap((e) => e.messages), isSplitTurn: false } },
+    retCtx,
+  );
+  const retComp = { id: 'rcmp', firstKeptEntryId: 're3', summary: 'Native checkpoint with kept turns' };
+  retEntries = [
+    { sourceEntry: retComp, messages: [sys0, { role: 'compactionSummary', summary: retComp.summary }] },
+    ...retEntries.slice(3),
+  ];
+  ret.hooks.session_compact({ compactionEntry: retComp }, retCtx);
+  const retParentFile = join(oRet.workspace, 'ret-parent.jsonl');
+  writeFileSync(retParentFile, JSON.stringify({ type: 'session', id: 'ret-parent' }) + '\n');
+  retSession = 'ret-fork';
+  retHeader = { type: 'session', id: retSession, parentSession: retParentFile };
+  const retFork = mountRet();
+  retFork.hooks.session_start({ reason: 'startup' }, retCtx);
+  assert.ok(retFork.core().replacementFor('rcmp:1'), 'tip fork after compaction with retained aborted turn must inherit checkpoint');
+  assert.deepEqual(
+    retFork.core().recover(retFork.core().replacementFor('rcmp:1')!).map((m) => m.id),
+    ['re1:0', 're2:0'],
+  );
+  // A later post-compaction summary OR deletion of a retained message must never leak into an earlier fork at the compaction prefix.
+  const retCompPrefix = retEntries.slice();
+  retSession = 'ret-parent';
+  retHeader = { type: 'session', id: retSession };
+  retEntries = [
+    ...retEntries,
+    { sourceEntry: { id: 're5' }, messages: [{ role: 'user', content: 'later post-compaction turn' }] },
+  ];
+  ret.hooks.context({ messages: retEntries.flatMap((e) => e.messages) }, retCtx);
+  const keptQNode = ret.core().view().find((n) => n.messages?.some((m) => m.id === 're3:0'))!;
+  const keptANode = ret.core().view().find((n) => n.messages?.some((m) => m.id === 're4:0'))!;
+  ret.core().replace([
+    { start_id: keptQNode.id, text: 'POST_COMPACTION_FUTURE_SECRET_778' },
+    { start_id: keptANode.id, text: null },
+  ]);
+  retEntries = retCompPrefix;
+  retSession = 'ret-fork-pre-later-summary';
+  retHeader = { type: 'session', id: retSession, parentSession: retParentFile };
+  const retForkPre = mountRet();
+  retForkPre.hooks.session_start({ reason: 'startup' }, retCtx);
+  const retForkPreOut = retForkPre.hooks.context({ messages: retEntries.flatMap((e) => e.messages) }, retCtx).messages;
+  assert.ok(retForkPre.core().replacementFor('rcmp:1'), 'earlier post-compaction fork must still inherit checkpoint');
+  assert.ok(retForkPreOut.some((m: any) => m.content === 'kept answer'), 'earlier fork must still display later-deleted retained message');
+  assert.doesNotMatch(JSON.stringify(retForkPreOut), /POST_COMPACTION_FUTURE_SECRET_778/);
+  assert.doesNotMatch(
+    readFileSync(join(oRet.workspace, '.penro', 'ret-fork-pre-later-summary', 'history.jsonl'), 'utf8'),
+    /POST_COMPACTION_FUTURE_SECRET_778/,
+  );
+
+  // Forking directly at a trailing aborted tool call after compaction must still inherit checkpoint recovery.
+  retEntries = retCompPrefix.slice(0, 3); // [rcmp, re3, rabrt(aborted toolCall)]
+  retSession = 'ret-fork-ending-aborted';
+  retHeader = { type: 'session', id: retSession, parentSession: retParentFile };
+  const retForkAbrt = mountRet();
+  retForkAbrt.hooks.session_start({ reason: 'startup' }, retCtx);
+  assert.ok(retForkAbrt.core().replacementFor('rcmp:1'), 'fork ending on aborted tool call must inherit checkpoint');
+  assert.deepEqual(
+    retForkAbrt.core().recover(retForkAbrt.core().replacementFor('rcmp:1')!).map((m) => m.id),
+    ['re1:0', 're2:0'],
+  );
+
+  // Earlier fork before a later deleted turn must never inherit deleted future tool output into child archive files.
+  const oIso = session(t);
+  let isoSession = 'iso-parent';
+  let isoHeader: Record<string, unknown> = { type: 'session', id: isoSession };
+  let isoEntries: any[] = [
+    { sourceEntry: { id: 'is0' }, messages: [sys0] },
+    { sourceEntry: { id: 'ie1' }, messages: [{ role: 'user', content: 'early turn' }] },
+    { sourceEntry: { id: 'ie2' }, messages: [{ role: 'assistant', content: 'early reply' }] },
+    { sourceEntry: { id: 'ie3' }, messages: [{ role: 'assistant', content: 'FUTURE_SECRET_DELETED_TOOL' }] },
+    { sourceEntry: { id: 'ie4' }, messages: [{ role: 'user', content: 'later user' }] },
+  ];
+  const isoCtx = {
+    cwd: oIso.workspace,
+    sessionManager: {
+      getSessionId: () => isoSession,
+      getHeader: () => isoHeader,
+      buildSessionProjection: () => ({ entries: isoEntries, messages: isoEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  const mountIso = () => {
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    createPiExtension({ agentDir: oIso.workspace, onCore: (c) => (core = c) })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+    });
+    return { hooks, core: () => core };
+  };
+  const isoParent = mountIso();
+  isoParent.hooks.session_start({ reason: 'startup' }, isoCtx);
+  isoParent.hooks.context({ messages: isoEntries.flatMap((e) => e.messages) }, isoCtx);
+  const [, , futureNode] = isoParent.core().view();
+  isoParent.core().replace([{ start_id: futureNode.id, text: null }]);
+  const isoParentFile = join(oIso.workspace, 'iso-parent.jsonl');
+  writeFileSync(isoParentFile, JSON.stringify({ type: 'session', id: 'iso-parent' }) + '\n');
+  isoEntries = isoEntries.slice(0, 3);
+  isoSession = 'iso-fork';
+  isoHeader = { type: 'session', id: isoSession, parentSession: isoParentFile };
+  const isoFork = mountIso();
+  isoFork.hooks.session_start({ reason: 'startup' }, isoCtx);
+  isoFork.hooks.context({ messages: isoEntries.flatMap((e) => e.messages) }, isoCtx);
+  const childArchiveText = readFileSync(join(oIso.workspace, '.penro', 'iso-fork', 'history.jsonl'), 'utf8');
+  assert.doesNotMatch(childArchiveText, /FUTURE_SECRET_DELETED_TOOL/, 'earlier fork must not copy future deleted content');
+
+  // 2c. Pre-existing already-compacted session (raw compactionSummary) folded + recompacted preserves folded wording,
+  // and cancelled threshold compaction returns before touching preparation or traversing summaries.
+  const oPre = session(t);
+  const preHooks: Record<string, Function> = {};
+  let preCore!: PenroLoop;
+  const preAsst = { role: 'assistant', content: [{ type: 'text', text: 'tiny' }], stopReason: 'length' };
+  const preEntries: any[] = [
+    { sourceEntry: { id: 'pcmp' }, messages: [sys0, { role: 'compactionSummary', summary: 'Pre-existing native summary' }] },
+    { sourceEntry: { id: 'pe1' }, messages: [{ role: 'assistant', content: 'after pre-existing' }] },
+    { sourceEntry: { id: 'pe2' }, messages: [{ role: 'user', content: 'latest user' }] },
+    { sourceEntry: { id: 'pe3' }, messages: [preAsst] },
+  ];
+  const preCtx = {
+    cwd: oPre.workspace,
+    sessionManager: {
+      getSessionId: () => oPre.session,
+      buildSessionProjection: () => ({ entries: preEntries, messages: preEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  createPiExtension({ agentDir: oPre.workspace, onCore: (c) => (preCore = c) })({
+    on: (name: string, fn: Function) => (preHooks[name] = fn),
+    registerTool() {},
+  });
+  preHooks.session_start({ reason: 'startup' }, preCtx);
+  preHooks.context({ messages: preEntries.flatMap((e) => e.messages) }, preCtx);
+  const [rawCmpNode, afterPreNode] = preCore.view();
+  preCore.replace([{ start_id: rawCmpNode.id, end_id: afterPreNode.id, text: 'Folded pre-existing + pe1' }]);
+  const prePrep: any = { firstKeptEntryId: 'pe2', messagesToSummarize: [preEntries[1].messages[0]], isSplitTurn: false };
+  preHooks.session_before_compact({ reason: 'manual', preparation: prePrep }, preCtx);
+  assert.equal(prePrep.messagesToSummarize.length, 1);
+  assert.match(prePrep.messagesToSummarize[0].content, /Folded pre-existing \+ pe1/);
+  // Cancelled threshold compaction must short-circuit without traversing summarySpan or liveSummaryLeafStatus.
+  let spanOrLeafCalls = 0;
+  const origHist = preCore.historicalNode.bind(preCore);
+  preCore.historicalNode = (id: string) => {
+    const stack = new Error().stack ?? '';
+    if (stack.includes('summarySpan') || stack.includes('liveSummaryLeafStatus')) spanOrLeafCalls++;
+    return origHist(id);
+  };
+  const cancelPrep: any = { firstKeptEntryId: 'pe1', messagesToSummarize: [], isSplitTurn: false };
+  const cancelRes = preHooks.session_before_compact({ reason: 'threshold', preparation: cancelPrep }, preCtx);
+  assert.deepEqual(cancelRes, { cancel: true });
+  assert.equal(cancelPrep.firstKeptEntryId, 'pe1');
+  assert.equal(spanOrLeafCalls, 0, 'cancelled threshold compaction must not traverse summary spans or compaction slices');
+
+  // 3. Zero-source append correction keeps its anchor before a following mid-session system delta.
+  const oCorr = session(t);
+  const corrHooks: Record<string, Function> = {};
+  let corrCore!: PenroLoop;
+  const cU1 = { role: 'user', content: 'early turn' };
+  const cA1 = { role: 'assistant', content: 'early answer' };
+  const cU2 = { role: 'user', content: 'anchor turn' };
+  const cU3 = { role: 'user', content: 'later turn' };
+  const corrEntries: any[] = [
+    { sourceEntry: { id: 'zs0' }, messages: [sys0] },
+    { sourceEntry: { id: 'ze0' }, messages: [cU1] },
+    { sourceEntry: { id: 'ze0a' }, messages: [cA1] },
+    { sourceEntry: { id: 'ze1' }, messages: [cU2] },
+  ];
+  const corrCtx = {
+    cwd: oCorr.workspace,
+    sessionManager: {
+      getSessionId: () => oCorr.session,
+      buildSessionProjection: () => ({ entries: corrEntries, messages: corrEntries.flatMap((e) => e.messages) }),
+    },
+  };
+  createPiExtension({ agentDir: oCorr.workspace, preset: 'experimental', onCore: (c) => (corrCore = c) })({
+    on: (name: string, fn: Function) => (corrHooks[name] = fn),
+    registerTool() {},
+  });
+  corrHooks.session_start({ reason: 'startup' }, corrCtx);
+  corrHooks.context({ messages: corrEntries.flatMap((e) => e.messages) }, corrCtx);
+  const [cN0, cN0a] = corrCore.view();
+  corrCore.replace([{ start_id: cN0.id, end_id: cN0a.id, text: 'Early summary' }]);
+  const [earlySummary] = corrCore.view();
+  corrCore.replace([{ start_id: earlySummary.id, text: 'Appended correction note', correction: true }]);
+  corrEntries.push({ sourceEntry: { id: 'zs1' }, messages: [sysDelta] }, { sourceEntry: { id: 'ze2' }, messages: [cU3] });
+  const corrOut = corrHooks.context({ messages: corrEntries.flatMap((e) => e.messages) }, corrCtx).messages;
+  assert.equal(corrOut[0], sys0);
+  assert.match(corrOut[1].content, /Early summary/);
+  assert.equal(corrOut[2], cU2);
+  assert.match(corrOut[3].content, /Appended correction note/, 'zero-source correction must stay ahead of later system delta');
+  assert.equal(corrOut[4], sysDelta);
+  assert.equal(corrOut[5], cU3);
 });

@@ -176,6 +176,7 @@ export function retainedState(state: State, storage?: Storage): State {
   // Replay partial folds by their original IDs, but pass only their retained
   // inputs to the later deletion. The fold itself cannot enter the archive.
   let partial: Map<string, string[]> | undefined;
+  let prunedNodeSources: Map<string, string[]> | undefined;
   const deletionInputs = new Set<string>();
   // A checkpoint can retain raw inputs absent from the host list. Track
   // folds that would run again if the host replayed those inputs.
@@ -202,10 +203,19 @@ export function retainedState(state: State, storage?: Storage): State {
     const present = new Set(flow);
     let sources = edit.sources.filter(id => present.has(id));
     flow = next;
+    // Legacy Pi 1.10+ archives could include empty standalone role==="system" delta nodes
+    // inside an edit's sources; pruning those dead nodes on upgrade is not a branch split,
+    // and stripping them from the retained summary ensures excluded nodes never enter child archives.
+    const isEmptySystemNode = (id: string) => {
+      const msgs = state.nodes[id]?.messages;
+      return msgs?.length === 1 && msgs[0].role === 'system' && msgs[0].content === '';
+    };
+    const missingNonSystem = edit.sources.filter(id => !present.has(id) && !isEmptySystemNode(id));
+    const prunedSystem = edit.sources.length !== sources.length && !missingNonSystem.length;
     const inherited = partial && sources.some(id => partial?.has(id));
-    if (sources.length !== edit.sources.length || inherited) {
-      if (edit.sources.some(id => !present.has(id) && hasArchiveEntries(state.nodes[id]))) clipped.add(edit.order);
-      if (edit.sources.some(id => !present.has(id) && (keep.has(id) || latent?.has(id))))
+    if (missingNonSystem.length || inherited) {
+      if (missingNonSystem.some(id => hasArchiveEntries(state.nodes[id]))) clipped.add(edit.order);
+      if (missingNonSystem.some(id => keep.has(id) || latent?.has(id)))
         throw Error(isolationError);
       if (edit.replacement) {
         if (edit.insertAfter || state.nodes[edit.replacement].hostKey !== undefined)
@@ -227,7 +237,15 @@ export function retainedState(state: State, storage?: Storage): State {
       }
     }
     edits.push({ ...edit, sources });
-    if (edit.replacement) include(edit.replacement);
+    if (edit.replacement) {
+      if (prunedSystem) {
+        (prunedNodeSources ??= new Map()).set(edit.replacement, sources);
+        keep.add(edit.replacement);
+        sources.forEach(include);
+      } else {
+        include(edit.replacement);
+      }
+    }
   }
   const affected = new Set<string>();
   if (partial || clipped.size || edits.some(edit => !edit.replacement)) {
@@ -283,7 +301,9 @@ export function retainedState(state: State, storage?: Storage): State {
     }
   }
   const nodes = Object.fromEntries([...keep].map((id) => {
-    const node = state.nodes[id];
+    let node = state.nodes[id];
+    const pruned = prunedNodeSources?.get(id);
+    if (pruned) node = { ...node, sources: pruned };
     // A mixed edit can transfer deleted spans to another summary's index,
     // including through later folds. Its directory is not part of the summary
     // body and cannot safely be copied when its source range was truncated.

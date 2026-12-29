@@ -235,6 +235,9 @@ function identities(ctx: Host) {
   for (const entry of projectionEntries(ctx)) {
     if (!entry.sourceEntry?.id) continue;
     entry.messages?.forEach((m: AgentMessage, i: number) => {
+      // Pi system messages (initial prompt and mid-session model/tool deltas) carry prompt
+      // state outside Penro conversation nodes; excluding them keeps entry IDs aligned.
+      if (m?.role === 'system') return;
       const key = messageKey(m),
         values = ids.get(key) ?? [];
       values.push(entry.sourceEntry.id + ':' + i);
@@ -249,13 +252,13 @@ function liveEntryMessageIds(ctx: Host): { liveIds: Set<string>; entryIds: strin
   const liveIds = new Set<string>();
   const entryIds: string[] = [];
   for (const entry of entries) {
+    const msgs: AgentMessage[] = Array.isArray(entry?.messages) ? entry.messages : [];
+    if (!msgs.length || msgs.every((m) => m?.role === 'system')) continue;
     const id = entry?.sourceEntry?.id;
     if (typeof id !== 'string' || !id) return undefined;
-    const msgs: AgentMessage[] = Array.isArray(entry.messages) ? entry.messages : [];
-    if (!msgs.length) continue;
     let added = false;
     msgs.forEach((m, i) => {
-      if (m?.role === 'system' && !liveIds.size) return;
+      if (m?.role === 'system') return;
       liveIds.add(`${id}:${i}`);
       added = true;
     });
@@ -274,7 +277,14 @@ function nodeCoveredByLive(
   const node = core.historicalNode(nodeId);
   if (!node) return false;
   if (node.hostKey !== undefined) return liveIds.has(node.hostKey);
-  if (node.messages?.length) return node.messages.every((m) => liveIds.has(m.id));
+  if (node.messages?.length) {
+    // Allow legacy standalone empty system delta nodes persisted before system-delta exclusion,
+    // while keeping strict live coverage checks for every conversational or non-empty message.
+    return (
+      (node.messages.length === 1 && node.messages[0].role === 'system' && node.messages[0].content === '') ||
+      node.messages.every((m) => liveIds.has(m.id))
+    );
+  }
   // Zero-source tail corrections follow their anchor node; other summaries require all sources covered.
   return !node.sources.length || node.sources.every((srcId) => nodeCoveredByLive(core, srcId, liveIds, seen));
 }
@@ -295,7 +305,9 @@ function isArchiveCompatibleWithLive(
       continue;
     }
     if (checkRawNodes && node.messages?.length) {
-      if (node.messages.some((m) => !liveIds.has(m.id))) return false;
+      const isLegacyEmptySystem =
+        node.messages.length === 1 && node.messages[0].role === 'system' && node.messages[0].content === '';
+      if (!isLegacyEmptySystem && node.messages.some((m) => !liveIds.has(m.id))) return false;
     }
   }
   return true;
@@ -319,18 +331,60 @@ function previousSession(path: string) {
     return undefined;
   }
 }
-function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
+function summarySpan(
+  core: PenroLoop,
+  nodeId: string,
+  recordOrder: ReadonlyMap<string, number>,
+): [number, number] | undefined {
+  let minIdx = Infinity,
+    maxIdx = -1;
+  const seen = new Set<string>();
+  const stack = [nodeId];
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const node = core.historicalNode(id);
+    if (!node) continue;
+    if (node.hostKey !== undefined) {
+      const pos = recordOrder.get(node.hostKey);
+      if (pos !== undefined) {
+        if (pos < minIdx) minIdx = pos;
+        if (pos > maxIdx) maxIdx = pos;
+        // Stop at live native checkpoints so compacted pre-checkpoint history is never expanded.
+        continue;
+      }
+    }
+    if (node.messages?.length) {
+      for (const m of node.messages) {
+        const pos = recordOrder.get(m.id);
+        if (pos !== undefined) {
+          if (pos < minIdx) minIdx = pos;
+          if (pos > maxIdx) maxIdx = pos;
+        }
+      }
+      continue;
+    }
+    for (const src of node.sources) stack.push(src);
+  }
+  return maxIdx >= 0 ? [minIdx, maxIdx] : undefined;
+}
+function syncContext(messages: AgentMessage[], core: PenroLoop, ctx: Host, captureRender: boolean) {
   const ids = identities(ctx);
   const prefix: AgentMessage[] = [],
     originals = new Map<string, AgentMessage>(),
     counts = new Map<string, number>();
+  let midSystems: { afterIndex: number; message: AgentMessage }[] | undefined;
   const receipts = core.receipts;
   const records: Message[] = [];
   const calls = new Map<string, Host>();
   let owner: string | undefined;
   for (const original of messages) {
-    if (original.role === 'system' && !records.length) {
-      prefix.push(original);
+    if (original.role === 'system') {
+      if (captureRender) {
+        if (!records.length) prefix.push(original);
+        else (midSystems ??= []).push({ afterIndex: records.length - 1, message: original });
+      }
       continue;
     }
     const key = messageKey(original),
@@ -348,7 +402,7 @@ function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
       const receipt = call && matchedReceipt(call, original, receipts, owner);
       if (receipt) message = { role: 'user', content: receiptMessage(receipt), timestamp: original.timestamp };
     }
-    originals.set(id, message);
+    if (captureRender) originals.set(id, message);
     const record = publicMessage(message, id);
     if (original.role === 'compactionSummary') record.replacement = core.replacementFor(id);
     records.push(record);
@@ -356,14 +410,105 @@ function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host) {
   // Pi completes a batch before starting another assistant turn.
   separateToolBatches(records);
   const nodes = core.sync(records);
-  return [
-    ...prefix,
-    ...renderMessages(nodes, originals, (node) => ({
+  return { nodes, prefix, midSystems, originals, records };
+}
+function liveSummaryLeafStatus(
+  core: PenroLoop,
+  nodeId: string,
+  sliceMsgById: ReadonlyMap<string, AgentMessage>,
+  prevCompactionKey?: string,
+): { allCovered: boolean; coveredMsgs: AgentMessage[]; hasPrevCompaction: boolean } {
+  let allCovered = true;
+  let hasPrevCompaction = false;
+  const coveredMsgs: AgentMessage[] = [];
+  const seen = new Set<string>();
+  const stack = [nodeId];
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const node = core.historicalNode(id);
+    if (!node) {
+      allCovered = false;
+      continue;
+    }
+    if (node.hostKey !== undefined && node.hostKey === prevCompactionKey) {
+      hasPrevCompaction = true;
+      continue;
+    }
+    if (node.messages?.length) {
+      for (const m of node.messages) {
+        if (m.role === 'system') continue;
+        if (prevCompactionKey !== undefined && m.id === prevCompactionKey) {
+          hasPrevCompaction = true;
+          continue;
+        }
+        const orig = sliceMsgById.get(m.id);
+        if (orig) coveredMsgs.push(orig);
+        else allCovered = false;
+      }
+      continue;
+    }
+    for (let i = node.sources.length - 1; i >= 0; i--) stack.push(node.sources[i]);
+  }
+  return { allCovered, coveredMsgs, hasPrevCompaction };
+}
+function syncMessages(messages: AgentMessage[], core: PenroLoop, ctx: Host): void {
+  syncContext(messages, core, ctx, false);
+}
+function exchange(messages: AgentMessage[], core: PenroLoop, ctx: Host, interleaveMidSystems = true) {
+  const { nodes, prefix, midSystems, originals, records } = syncContext(messages, core, ctx, true);
+  if (!midSystems || !interleaveMidSystems) {
+    const rendered = renderMessages(nodes, originals, (node) => ({
       role: 'user',
       content: summaryMessage(node),
       timestamp: 0,
-    })),
-  ];
+    }));
+    return midSystems ? [...prefix, ...rendered, ...midSystems.map((item) => item.message)] : [...prefix, ...rendered];
+  }
+  // Preserve mid-session system deltas (e.g. Pi model/tool prompt patches) in chronological
+  // order without letting them enter replaceable archive nodes or lose their prompt state.
+  const recordOrder = new Map<string, number>();
+  records.forEach((record, index) => recordOrder.set(record.id, index));
+  const spans: ([number, number] | undefined)[] = [];
+  const rendered = renderMessages(
+    nodes,
+    originals,
+    (node) => {
+      spans.push(summarySpan(core, node.id, recordOrder));
+      return {
+        role: 'user',
+        content: summaryMessage(node),
+        timestamp: 0,
+      };
+    },
+    (original, selected) => {
+      let minIdx = Infinity,
+        maxIdx = -1;
+      for (const part of selected) {
+        const pos = recordOrder.get(part.id);
+        if (pos !== undefined) {
+          if (pos < minIdx) minIdx = pos;
+          if (pos > maxIdx) maxIdx = pos;
+        }
+      }
+      spans.push(maxIdx >= 0 ? [minIdx, maxIdx] : undefined);
+      return original;
+    },
+  );
+  const out: AgentMessage[] = [...prefix];
+  let midIdx = 0;
+  for (let i = 0; i < rendered.length; i++) {
+    const span = spans[i];
+    if (span) {
+      while (midIdx < midSystems.length && midSystems[midIdx].afterIndex < span[0]) {
+        out.push(midSystems[midIdx++].message);
+      }
+    }
+    out.push(rendered[i]);
+  }
+  while (midIdx < midSystems.length) out.push(midSystems[midIdx++].message);
+  return out;
 }
 function observe(core: PenroLoop, m: Host) {
   if (m?.role !== 'assistant' || !m.usage || ['error', 'aborted'].includes(m.stopReason)) return;
@@ -588,9 +733,22 @@ export function createPiExtension(options: PiOptions = {}) {
           (typeof headerParent === 'string' && headerParent ? headerParent : undefined);
         if (forkSourceFile && !existsSync(join(directory, 'history.jsonl'))) {
           const entries = projectionEntries(ctx);
-          const last = entries.findLast((e: Host) => e.sourceEntry?.id && e.messages?.length);
-          const parent = last ? previousSession(forkSourceFile) : undefined;
-          if (last && parent && parent !== session) {
+          let lastPointId: string | undefined;
+          for (let i = entries.length - 1; i >= 0 && !lastPointId; i--) {
+            const entry = entries[i];
+            if (!entry?.sourceEntry?.id || !Array.isArray(entry.messages)) continue;
+            for (let j = entry.messages.length - 1; j >= 0; j--) {
+              const msg = entry.messages[j];
+              // Skip system prompt deltas and trailing aborted/open assistant tool calls,
+              // which cannot serve as completed history boundaries in readPoint().
+              if (msg?.role === 'system') continue;
+              if (msg?.role === 'assistant' && blocks(msg).some((b) => b.type === 'toolCall')) continue;
+              lastPointId = `${entry.sourceEntry.id}:${j}`;
+              break;
+            }
+          }
+          const parent = lastPointId ? previousSession(forkSourceFile) : undefined;
+          if (lastPointId && parent && parent !== session) {
             try {
               const parentDir = dirFor(parent);
               const savedParentBranch = readSavedBranch(parentDir);
@@ -598,7 +756,6 @@ export function createPiExtension(options: PiOptions = {}) {
                 savedParentBranch && savedParentBranch !== parent && savedParentBranch !== session
                   ? [savedParentBranch, parent]
                   : [parent];
-              const point: HistoryPoint = { through: last.sourceEntry.id + ':' + (last.messages.length - 1) };
               for (const candidateId of candidateIds) {
                 const candidateDir = dirFor(candidateId);
                 if (!existsSync(join(candidateDir, 'history.jsonl'))) continue;
@@ -609,15 +766,47 @@ export function createPiExtension(options: PiOptions = {}) {
                     directory: candidateDir,
                     workspace,
                   });
-                  if (!live || isArchiveCompatibleWithLive(source, live.liveIds, false, point)) {
-                    source.fork({
-                      session,
-                      directory,
-                      workspace,
-                      point,
-                    });
-                    break;
+                  // Try the message's historical entry point first so earlier forks never see
+                  // later edits; if that predates a live native compaction checkpoint, fall
+                  // back to slicing that exact checkpoint's commit (never a later commit).
+                  const resolvedThrough = source.replacementFor(lastPointId) ?? lastPointId;
+                  let checkpointCommit: string | undefined;
+                  for (let i = entries.length - 1; i >= 0 && !checkpointCommit; i--) {
+                    const row = entries[i];
+                    if (!row?.sourceEntry?.id || !Array.isArray(row.messages)) continue;
+                    const compIdx = row.messages.findIndex((m: AgentMessage) => m?.role === 'compactionSummary');
+                    if (compIdx >= 0) {
+                      const repId = source.replacementFor(`${row.sourceEntry.id}:${compIdx}`);
+                      if (repId) {
+                        try {
+                          checkpointCommit = source.at({ through: repId })[0]?.commit;
+                        } catch {
+                          // Ignore unresolvable checkpoints and fall back to default boundary.
+                        }
+                      }
+                    }
                   }
+                  const points: HistoryPoint[] = checkpointCommit
+                    ? [{ through: resolvedThrough }, { commit: checkpointCommit, through: resolvedThrough }]
+                    : [{ through: resolvedThrough }];
+                  let forked = false;
+                  for (const point of points) {
+                    try {
+                      if (live && isArchiveCompatibleWithLive(source, live.liveIds, true, point)) {
+                        source.fork({
+                          session,
+                          directory,
+                          workspace,
+                          point,
+                        });
+                        forked = true;
+                        break;
+                      }
+                    } catch {
+                      // Try next point when the first boundary predates a live compaction checkpoint.
+                    }
+                  }
+                  if (forked) break;
                 } catch {
                   // Try fallback candidate if the saved branch archive does not match this fork point.
                 }
@@ -725,7 +914,7 @@ export function createPiExtension(options: PiOptions = {}) {
       pendingPrefix = undefined;
       const core = coreFor(ctx, undefined, { fromTreeSwitch: true });
       const messages = projection(ctx);
-      if (messages) exchange(messages, core, ctx);
+      if (messages) syncMessages(messages, core, ctx);
       refresh(ctx, core, display);
     });
     on('before_agent_start', (event, ctx) => {
@@ -839,8 +1028,16 @@ export function createPiExtension(options: PiOptions = {}) {
       const raw = projection(ctx);
       if (!raw?.length) return;
       const core = coreFor(ctx),
-        messages = exchange(raw, core, ctx),
+        messages = e.reason === 'threshold' ? exchange(raw, core, ctx, false) : (syncMessages(raw, core, ctx), undefined),
         window = ctx.model?.contextWindow ?? 128000;
+      if (
+        e.reason === 'threshold' &&
+        messages &&
+        ((deferStaleThreshold(e, core.receipts) && hasRoom(messages, window, options.tokenEstimator)) ||
+          phantomLengthThreshold(messages, window, options.tokenEstimator))
+      ) {
+        return { cancel: true };
+      }
       const kept = e.preparation?.firstKeptEntryId;
       const entries = projectionEntries(ctx);
       const index = kept ? entries.findIndex((row: Host) => row.sourceEntry?.id === kept) : -1;
@@ -854,35 +1051,45 @@ export function createPiExtension(options: PiOptions = {}) {
         if (canMutatePreparation) {
           const view = core.view();
           const entryIndexByMsgId = new Map<string, number>();
+          let lastConvIdx = -1;
           entries.forEach((row: Host, rowIdx: number) => {
             if (!row.sourceEntry?.id) return;
-            row.messages?.forEach((_: unknown, i: number) => entryIndexByMsgId.set(`${row.sourceEntry.id}:${i}`, rowIdx));
+            row.messages?.forEach((m: AgentMessage, i: number) => {
+              if (m?.role === 'system') return;
+              entryIndexByMsgId.set(`${row.sourceEntry.id}:${i}`, rowIdx);
+              lastConvIdx = rowIdx;
+            });
           });
-          // Snap the host cut boundary past any straddling Penro summary so Pi compacts whole logical summaries.
+          // Snap the host cut boundary past any straddling Penro summary so Pi compacts whole logical summaries,
+          // while ensuring at least one real conversational entry remains in the kept tail.
           const penroSummaries = view.filter((n) => n.text !== undefined && !n.hostKey);
           let snapped = true;
           while (snapped) {
             snapped = false;
             for (const s of penroSummaries) {
-              let minIdx = Infinity,
-                maxIdx = -1;
-              for (const src of core.sources(s.id)) {
-                const pos = entryIndexByMsgId.get(src.id);
-                if (pos !== undefined) {
-                  if (pos < minIdx) minIdx = pos;
-                  if (pos > maxIdx) maxIdx = pos;
-                }
-              }
-              if (minIdx < effectiveIndex && effectiveIndex <= maxIdx && maxIdx + 1 < entries.length) {
-                effectiveIndex = maxIdx + 1;
+              const span = summarySpan(core, s.id, entryIndexByMsgId);
+              if (span && span[0] < effectiveIndex && effectiveIndex <= span[1] && span[1] < lastConvIdx) {
+                effectiveIndex = span[1] + 1;
                 snapped = true;
               }
             }
           }
+          if (effectiveIndex !== index) {
+            while (
+              effectiveIndex < lastConvIdx &&
+              entries[effectiveIndex]?.messages?.length > 0 &&
+              entries[effectiveIndex].messages.every((m: AgentMessage) => m?.role === 'system')
+            ) {
+              effectiveIndex++;
+            }
+          }
           let boundaryStart = 0;
+          let prevCompactionKey: string | undefined;
           for (let i = effectiveIndex - 1; i >= 0; i--) {
-            if (entries[i]?.messages?.some((m: AgentMessage) => m?.role === 'compactionSummary')) {
+            const compIdx = entries[i]?.messages?.findIndex((m: AgentMessage) => m?.role === 'compactionSummary') ?? -1;
+            if (compIdx >= 0) {
               boundaryStart = i + 1;
+              if (entries[i]?.sourceEntry?.id) prevCompactionKey = `${entries[i].sourceEntry.id}:${compIdx}`;
               break;
             }
           }
@@ -891,7 +1098,7 @@ export function createPiExtension(options: PiOptions = {}) {
           const sliceMsgKeys = new Set<string>();
           for (const row of sliceEntries) {
             row.messages?.forEach((m: AgentMessage, i: number) => {
-              if (m?.role === 'system' && !sliceMsgById.size && boundaryStart === 0) return;
+              if (m?.role === 'system') return;
               if (row.sourceEntry?.id) sliceMsgById.set(`${row.sourceEntry.id}:${i}`, m);
               sliceMsgKeys.add(messageKey(m));
             });
@@ -901,7 +1108,7 @@ export function createPiExtension(options: PiOptions = {}) {
             : undefined;
           const allRepresented =
             !origToSummarize ||
-            origToSummarize.every((m) => (m?.role === 'system' && !sliceMsgKeys.size) || sliceMsgKeys.has(messageKey(m)));
+            origToSummarize.every((m) => m?.role === 'system' || sliceMsgKeys.has(messageKey(m)));
           if (allRepresented) {
             const nextKeptId = entries[effectiveIndex]?.sourceEntry?.id;
             if (effectiveIndex !== index && nextKeptId) e.preparation.firstKeptEntryId = nextKeptId;
@@ -913,15 +1120,12 @@ export function createPiExtension(options: PiOptions = {}) {
                     const orig = sliceMsgById.get(m.id);
                     if (orig) logical.push(orig);
                   }
-                } else if (node.text !== undefined) {
-                  const srcs = core.sources(node.id);
-                  if (srcs.length && srcs.every((m) => sliceMsgById.has(m.id))) {
+                } else if (node.text !== undefined && !node.hostKey) {
+                  const status = liveSummaryLeafStatus(core, node.id, sliceMsgById, prevCompactionKey);
+                  if (status.allCovered && (status.coveredMsgs.length > 0 || status.hasPrevCompaction)) {
                     logical.push({ role: 'user', content: summaryMessage(node), timestamp: 0 });
                   } else {
-                    for (const m of srcs) {
-                      const orig = sliceMsgById.get(m.id);
-                      if (orig) logical.push(orig);
-                    }
+                    for (const orig of status.coveredMsgs) logical.push(orig);
                   }
                 }
               }
@@ -934,7 +1138,11 @@ export function createPiExtension(options: PiOptions = {}) {
         const idsFor = (end: number) =>
           entries
             .slice(0, end)
-            .flatMap((row: Host) => (row.messages ?? []).map((_: unknown, i: number) => `${row.sourceEntry.id}:${i}`));
+            .flatMap((row: Host) =>
+              (row.messages ?? []).flatMap((m: AgentMessage, i: number) =>
+                m?.role === 'system' ? [] : [`${row.sourceEntry.id}:${i}`],
+              ),
+            );
         const effectiveKept = entries[effectiveIndex]?.sourceEntry?.id ?? kept;
         pendingPrefix = {
           core,
@@ -943,12 +1151,6 @@ export function createPiExtension(options: PiOptions = {}) {
           ...(effectiveKept !== kept ? { fallback: { ids: idsFor(index), kept } } : {}),
         };
       }
-      if (e.reason !== 'threshold') return;
-      if (
-        (deferStaleThreshold(e, core.receipts) && hasRoom(messages, window, options.tokenEstimator)) ||
-        phantomLengthThreshold(messages, window, options.tokenEstimator)
-      )
-        return { cancel: true };
     });
     on('session_compact', (event, ctx) => {
       pendingInstructionsNotice = undefined;
@@ -970,7 +1172,7 @@ export function createPiExtension(options: PiOptions = {}) {
           : undefined,
       );
       const messages = projection(ctx);
-      if (messages) exchange(messages, core, ctx);
+      if (messages) syncMessages(messages, core, ctx);
       nativeCompaction(ctx, core, display);
       refresh(ctx, core, display);
     });
@@ -978,7 +1180,7 @@ export function createPiExtension(options: PiOptions = {}) {
       pendingInstructionsNotice = undefined;
       const messages = projection(ctx);
       const core = coreFor(ctx);
-      if (messages) exchange(messages, core, ctx);
+      if (messages) syncMessages(messages, core, ctx);
       display.noticeKind = '';
       refresh(ctx, core, display);
     });
@@ -1029,7 +1231,7 @@ export function createPiExtension(options: PiOptions = {}) {
         const parsed = parsePenroContextArgs(args);
         const core = coreFor(ctx),
           messages = projection(ctx);
-        if (messages) exchange(messages, core, ctx);
+        if (messages) syncMessages(messages, core, ctx);
         if (parsed.action === 'find') return findResult(core, callId, parsed.queries as string[]);
         const changes = parsed.changes as Replacement[];
         const result = core.replace(changes, callId);
