@@ -12,6 +12,7 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   if (!point.through) return point.commit ? state : structuredClone(current);
   let id = point.through;
   let seed: State | undefined;
+  let rawBase: string[] | undefined;
   if (!state.nodes[id]) {
     const matches = Object.values(state.nodes).filter((node) =>
       node.messages?.some((message) => message.id === id),
@@ -28,13 +29,15 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     if (!node && !point.commit && endpoints.length > 1) {
       // A published checkpoint or a replayed fold can retain a revision
       // the host no longer sends. Follow nested sources before trying a seed.
+      const located = (key: string) => (rawBase = storage.baseThrough(key)) !== undefined;
       const fromSources = (roots: Set<string>) => {
         for (const key of roots) for (const source of state.nodes[key].sources) roots.add(source);
-        return endpoints.find(n => roots.has(n.id));
+        return endpoints.find(n => roots.has(n.id) && located(n.id));
       };
       node = fromSources(base);
       if (!node && state.edits.length) node = fromSources(new Set(currentIds(state)));
       node ??= endpoints.find(n => (seed = storage.forkSeedThrough(n.id)) !== undefined);
+      node ??= endpoints.findLast(n => located(n.id));
     }
     node ??= endpoints.at(-1) ?? eligible[0];
     if (!node && matches.length)
@@ -61,13 +64,15 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       seed.nextId = Math.max(seed.nextId, current.nextId);
       return seed;
     }
+    rawBase ??= storage.baseThrough(id);
+    if (!rawBase) throw new Error(`No historical message position: ${id}`);
     state = structuredClone(current);
     const commit = storage.versionAtNode(id, false);
     const prior = commit ? storage.readVersion(commit) : undefined;
     // Prior edits belong to the snapshot, but the raw prefix may have
     // completed a pending tail since then. Do not rewind those facts.
     if (prior) for (const [key, node] of Object.entries(prior.nodes)) state.nodes[key] ??= node;
-    state.base = storage.baseThrough(id);
+    state.base = rawBase;
     state.edits = prior?.edits ?? [];
     state.omittedCalls = prior?.omittedCalls;
     state.receipts = prior?.receipts;

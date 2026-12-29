@@ -21,7 +21,16 @@ type Event =
   | { kind: 'original'; id: string; key: string }
   | { kind: 'live'; value: Live }
   | { kind: 'version'; value: Version }
-  | { kind: 'adopt'; version?: string; restaged?: string };
+  | { kind: 'adopt'; version?: string; restaged?: string; forkSeed?: boolean };
+
+function legacyForkSeed({ id, meta: { origin, edits, nextId } }: Version): boolean {
+  const last = edits.at(-1);
+  if (!last) return true;
+  if (!origin?.commit) return false;
+  // An edit consumes the last ID and comes at least two versions after
+  // the selected commit (seed, then edit). A gap alone proves neither.
+  return last.order < nextId - 1 || Number(id.slice(1)) === Number(origin.commit.slice(1)) + 1;
+}
 
 export class Storage {
   readonly directory: string;
@@ -67,12 +76,12 @@ export class Storage {
         this.forkSeeds.add(id);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
     } else if (event.kind === 'adopt') {
-      // Copied ancestors arrive as version/adopt pairs before the first live projection.
-      // Only a fork starts a new origin; subsequent edits inherit its selected commit.
+      // Copies precede the first live projection. Losing an ancestor can make
+      // any later edit parentless without changing its inherited origin.
       if (!this.live && event.version) {
-        const { parent, meta } = this.saved.get(event.version)!;
-        if (meta.origin?.through && (!parent || this.saved.get(parent)!.meta.origin?.commit !== meta.origin.commit))
-          this.forkSeeds.add(event.version);
+        const copy = this.saved.get(event.version)!;
+        if (copy.meta.origin?.through && (event.forkSeed ?? legacyForkSeed(copy)))
+          this.forkSeeds.add(copy.id);
       }
       this.active = event.version;
       this.restaged = event.restaged;
@@ -253,7 +262,9 @@ export class Storage {
       if (!node?.complete || !node.messages) continue;
       // As in readPoint, a node ID takes precedence over a host message ID.
       if (through !== (Object.hasOwn(seed.refs, through) ? id : node.messages.at(-1)?.id)) continue;
-      if (seed.meta.base.includes(id)) return this.readVersion(seed.id);
+      if (!seed.meta.base.includes(id)) continue;
+      const state = this.readVersion(seed.id);
+      if (currentIds(state).at(-1) === id) return state;
     }
   }
 
@@ -289,12 +300,21 @@ export class Storage {
     return !this.historicalPrefixes.has(id);
   }
 
-  baseThrough(id: string): string[] {
+  baseThrough(id: string): string[] | undefined {
     for (const live of this.liveHistory) {
       const position = live.base.indexOf(id);
       if (position >= 0) return live.base.slice(0, position + 1);
     }
-    throw new Error(`No historical message position: ${id}`);
+    // A published fold can retain a tool revision but not its live event.
+    // Recover only the raw position, never the edits made at that version.
+    const key = this.originals.get(id);
+    if (!key) return;
+    for (const commit of this.versions()) {
+      const { refs, meta } = this.saved.get(commit)!;
+      if (refs[id] !== key) continue;
+      const position = meta.base.indexOf(id);
+      if (position >= 0) return meta.base.slice(0, position + 1);
+    }
   }
 
   seed(state: State, parent: Storage): string {
@@ -310,7 +330,8 @@ export class Storage {
       const version = parent.saved.get(id)!;
       if (!Object.values(version.refs).every((key) => this.facts.has(key) || staged.has(key))) continue;
       batch.push({ kind: 'version', value: { ...version, parent: activeId } });
-      batch.push({ kind: 'adopt', version: id });
+      const forkSeed = version.meta.origin?.through ? parent.forkSeeds.has(id) : undefined;
+      batch.push({ kind: 'adopt', version: id, forkSeed });
       activeId = id;
     }
     this.appendEvents(batch);
