@@ -88,6 +88,45 @@ export function ompArguments<T extends object>(tool: string, args: T, details?: 
   }).filter(Boolean).join(';'));
 }
 
+// OMP 19.8.16 session-persistence.ts drops duplicate Responses signatures on disk, not in memory.
+function persistedContent({ content, providerPayload: payload }: Host) {
+  if (payload?.type !== 'openaiResponsesHistory' || !Array.isArray(payload.items) || !Array.isArray(content) ||
+      !content.some(b => b.type === 'thinking' && b.thinkingSignature)) return content;
+  const encrypted = new Set<string>(), ids = new Set<string>();
+  for (const item of payload.items) {
+    if (item?.type !== 'reasoning') continue;
+    if (typeof item.encrypted_content === 'string' && item.encrypted_content) encrypted.add(item.encrypted_content);
+    if (typeof item.id === 'string' && item.id) ids.add(item.id);
+  }
+  let persisted: Host[] | undefined;
+  for (let i = 0; i < content.length; i++) {
+    const block = content[i];
+    if (block.type !== 'thinking' || typeof block.thinkingSignature !== 'string') continue;
+    let item;
+    try { item = JSON.parse(block.thinkingSignature); } catch { continue; }
+    if (item?.type !== 'reasoning') continue;
+    const covered = typeof item.encrypted_content === 'string' && item.encrypted_content
+      ? encrypted.has(item.encrypted_content) : ids.has(item.id);
+    if (covered) (persisted ??= content.slice())[i] = { ...block, thinkingSignature: undefined };
+  }
+  return persisted ?? content;
+}
+
+export function journalMessage(id: string, m: Host) {
+  if (m.role === 'assistant') return JSON.stringify([id, m.role, persistedContent(m), m.excludeFromContext]);
+  const details = m.details;
+  if (m.role !== 'toolResult' || !details) return JSON.stringify([id, m]);
+  const artifact = details.meta?.truncation?.artifactId;
+  const spilled = typeof details.serverName === 'string' && typeof details.mcpToolName === 'string' &&
+    typeof artifact === 'string' && artifact.length > 0;
+  const jobs = m.toolName === 'wait' && Array.isArray(details.jobs) ? details.jobs : undefined;
+  return JSON.stringify([id, m], function (key, value) {
+    if (key === 'jsonlEvents' || key === 'structuredContent' && this === details && spilled) return undefined;
+    if (this === jobs && value?.type === 'bash' && Object.hasOwn(value, 'widget')) return { ...value, widget: undefined };
+    return value;
+  });
+}
+
 export function replacesPrefix(payload?: Host): boolean {
   return payload?.type === 'openaiResponsesHistory' && !payload.dt;
 }

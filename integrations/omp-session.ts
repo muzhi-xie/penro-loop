@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { qualifyModelId } from '../src/policy-types.ts';
 import type { Preset } from '../src/presets.ts';
 import { sessionDirectory, type Message, type Node, type PenroLoop } from '../src/spi.ts';
+import { journalMessage } from './omp-compat.ts';
 import { blocks, canonical, isPenroTool, projection, type Host, type MessageBatch } from './omp-messages.ts';
 import { PiSession } from './pi-session.ts';
 import type { PiOptions } from './pi.ts';
@@ -53,9 +54,7 @@ function journalStamp(branch: Host[], prior?: Journal, length = branch.length): 
     if (i === prior?.length && hash.copy().digest('hex') !== prior.digest) return;
     const row = branch[i], m = row.message;
     if (row.type === 'message') {
-      hash.update(JSON.stringify(m.role === 'assistant'
-        ? [row.id, m.role, m.content, m.excludeFromContext]
-        : [row.id, m]));
+      hash.update(journalMessage(row.id, m));
     } else if (row.type === 'compaction') {
       hash.update(JSON.stringify([row.id, row.type, row.summary, row.firstKeptEntryId, row.providerReplayThroughEntryId]));
     } else if (row.type === 'custom_message' || row.type === 'branch_summary' || row.type === 'reset_boundary') {

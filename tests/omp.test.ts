@@ -442,6 +442,63 @@ for (const kind of ['tree', 'clear', 'rewrite', 'offline', 'memory', 'reuse', 'i
   });
 }
 
+for (const change of ['persistence only', 'rewritten tail', 'different ciphertext', 'malformed signature', 'non-bash widget', 'unspilled MCP']) {
+  test(`OMP cold reopen after dropping duplicate signatures and transient tool details: ${change}`, async t => {
+    const h = await host(t);
+    const items = [{ type: 'reasoning', id: 'rs1' }, { type: 'reasoning', id: 'rs2', encrypted_content: 'sealed' }];
+    const thinking: Host[] = items.map(item => ({
+      type: 'thinking', thinking: 'plan', thinkingSignature: JSON.stringify(item),
+    }));
+    if (change === 'different ciphertext') thinking[1].thinkingSignature = JSON.stringify({ ...items[1], encrypted_content: 'other' });
+    if (change === 'malformed signature') thinking[1].thinkingSignature = '{broken';
+    const calls = ['wait', 'mcp_lookup'].map(name => ({ type: 'toolCall', id: name, name, arguments: {} }));
+    h.push('assistant', [...thinking, ...calls], {
+      stopReason: 'toolUse', providerPayload: { type: 'openaiResponsesHistory', dt: true, items },
+    });
+    const wait: Host = { jobs: [{ type: change === 'non-bash widget' ? 'task' : 'bash', widget: 'running' }],
+      trace: { jsonlEvents: ['started'] } };
+    const mcp: Host = { serverName: 'search', mcpToolName: 'lookup', structuredContent: { found: true } };
+    if (change !== 'unspilled MCP') mcp.meta = { truncation: { artifactId: 'result.txt' } };
+    h.push('toolResult', 'done', { toolName: 'wait', toolCallId: 'wait', details: wait });
+    h.push('toolResult', 'found', { toolName: 'mcp_lookup', toolCallId: 'mcp_lookup', details: mcp });
+    const hot = structuredClone(h.branch);
+    await h.replace();
+    const receipt = (await h.view()).at(-1)!.content;
+    assert.match(receipt, /penro_receipt/);
+    assert.deepEqual(h.branch.slice(0, hot.length), hot);
+    const prior = h.core().archive;
+    if (change === 'rewritten tail') {
+      h.push('user', 'discarded prompt');
+      h.push('assistant', 'discarded answer');
+      await h.fire('agent_end');
+      assert.match(h.history(), /discarded answer/);
+      h.branch.splice(-2);
+      h.push('user', 'revised prompt');
+    }
+    for (const block of thinking) delete block.thinkingSignature;
+    delete wait.trace.jsonlEvents;
+    delete wait.jobs[0].widget;
+    delete mcp.structuredContent;
+    await h.open();
+    if (change === 'rewritten tail') await h.fire('agent_start');
+    const messages = await h.view();
+    if (change !== 'persistence only' && change !== 'rewritten tail') {
+      assert.notEqual(h.core().archive, prior);
+      assert.doesNotMatch(JSON.stringify(messages), /penro_summary|penro_receipt/);
+      assert.match(messages[1].content, /original-only marker/);
+      return;
+    }
+    assert.ok(hasSummary(messages));
+    assert.ok(messages.some(m => m.content === receipt));
+    if (change === 'persistence only') assert.equal(h.core().archive, prior);
+    else {
+      assert.notEqual(h.core().archive, prior);
+      assert.equal(messages.at(-1)!.content, 'revised prompt');
+      assert.doesNotMatch(h.history(), /discarded/);
+    }
+  });
+}
+
 async function longEditedSession(t: TestContext) {
   const h = await host(t, { tokenEstimator: text => text.length });
   h.branch[1].message.content += 'source '.repeat(3000);
