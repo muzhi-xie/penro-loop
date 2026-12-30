@@ -21,16 +21,7 @@ type Event =
   | { kind: 'original'; id: string; key: string }
   | { kind: 'live'; value: Live }
   | { kind: 'version'; value: Version }
-  | { kind: 'adopt'; version?: string; restaged?: string; forkSeed?: boolean };
-
-function legacyForkSeed({ id, meta: { origin, edits, nextId } }: Version): boolean {
-  const last = edits.at(-1);
-  if (!last) return true;
-  if (!origin?.commit) return false;
-  // An edit consumes the last ID and comes at least two versions after
-  // the selected commit (seed, then edit). A gap alone proves neither.
-  return last.order < nextId - 1 || Number(id.slice(1)) === Number(origin.commit.slice(1)) + 1;
-}
+  | { kind: 'adopt'; version?: string; restaged?: string };
 
 const versionId = (number: number) => `v${String(number).padStart(6, '0')}`;
 
@@ -78,8 +69,8 @@ export class Storage {
         this.forkSeeds.add(id);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
     } else if (event.kind === 'adopt') {
-      // Copies precede the first live projection. Losing an ancestor can make
-      // any later edit parentless without changing its inherited origin.
+      // Copied ancestors arrive as version/adopt pairs before the first live projection.
+      // Only a fork starts a new origin; subsequent edits inherit its selected commit.
       if (!this.live && event.version) {
         const { parent, meta } = this.saved.get(event.version)!;
         const parentOrigin = parent ? this.saved.get(parent)!.meta.origin : undefined;
@@ -260,13 +251,22 @@ export class Storage {
       const seed = this.saved.get(commit)!;
       commit = seed.parent;
       if (!this.forkSeeds.has(seed.id)) continue;
-      const through = seed.meta.origin?.through;
-      if (!through) continue;
+      const origin = seed.meta.origin;
+      if (!origin?.through) continue;
+      const { through } = origin;
       const node = this.facts.get(seed.refs[id]);
       if (!node?.complete || !node.messages) continue;
       // As in readPoint, a node ID takes precedence over a host message ID.
       if (through !== (Object.hasOwn(seed.refs, through) ? id : node.messages.at(-1)?.id)) continue;
       if (!seed.meta.base.includes(id)) continue;
+      // A thin copy can lose the seed but keep a later edit with its origin.
+      // Only an explicitly selected version can include edits after this endpoint.
+      const last = seed.meta.edits.at(-1);
+      if (last && last.order >= Number(id.slice(1))) {
+        if (!origin.commit || Number(origin.commit.slice(1)) >= Number(seed.id.slice(1))) continue;
+        const selected = this.saved.get(origin.commit);
+        if (selected && last.order >= selected.meta.nextId) continue;
+      }
       const state = this.readVersion(seed.id);
       if (currentIds(state).at(-1) === id) return state;
     }
@@ -286,9 +286,14 @@ export class Storage {
         break;
       }
     }
-    if (!hasGap && !this.forkSeeds.has(next)) return undefined;
+    const seed = this.forkSeeds.has(next);
+    if (!hasGap && !seed) return undefined;
     const snapshot = this.saved.get(next)!;
-    if (snapshot.meta.nextId <= Number(id.slice(1)) || !snapshot.meta.base.includes(id)) return undefined;
+    if (snapshot.meta.nextId <= Number(id.slice(1))) return undefined;
+    // A seed keeps only selected facts. A materialized checkpoint may have
+    // retained the exact group as a source rather than a base entry.
+    if (!snapshot.meta.base.includes(id) &&
+        !(seed && snapshot.refs[id] && snapshot.refs[id] === this.originals.get(id))) return undefined;
     return this.readVersion(next);
   }
 
@@ -355,7 +360,11 @@ export class Storage {
       const { refs, meta } = this.saved.get(commit)!;
       if (refs[id] !== key) continue;
       const position = meta.base.indexOf(id);
-      if (position >= 0) return meta.base.slice(0, position + 1);
+      if (position < 0) continue;
+      // Re-publishing an older group can put a newer checkpoint before it.
+      const order = Number(id.slice(1));
+      for (let i = 0; i < position; i++) if (Number(meta.base[i].slice(1)) > order) return;
+      return meta.base.slice(0, position + 1);
     }
   }
 
