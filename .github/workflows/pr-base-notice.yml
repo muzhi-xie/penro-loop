@@ -1,0 +1,56 @@
+name: Community PR base-branch notice
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  remind-ai-preview:
+    if: github.event.pull_request.head.repo != null && github.event.pull_request.head.repo.full_name != github.repository
+    name: Remind external PRs to target ai-preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post one-time base-branch reminder
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr || pr.base?.ref !== 'main') return;
+            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
+            if (!pr.head?.repo || pr.head.repo.full_name === repoFullName) return;
+            if (['OWNER', 'MEMBER', 'COLLABORATOR'].includes(pr.author_association)) return;
+
+            const marker = '<!-- penro-loop:base-branch-notice -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            if (comments.some((c) => typeof c.body === 'string' && c.body.includes(marker))) return;
+
+            const body = [
+              marker,
+              'Thanks for contributing to Penro Loop! Community pull requests target `ai-preview` first so changes can soak under real usage before maintainers promote them to `main` with merge commits (preserving your commits and authorship).',
+              '',
+              'Could you switch this PR\'s base branch to `ai-preview` (click **Edit** next to the title above -> change base to `ai-preview`) and rebase onto the latest `ai-preview` if needed?',
+              '',
+              '---',
+              '',
+              '感谢向 Penro Loop 贡献代码！社区 PR 统一先提向 `ai-preview` 分支观察验证，之后由维护者以普通合并（不压扁，保留您的提交与作者署名）推进 `main`。',
+              '',
+              '请点击上方标题右侧的 **Edit**，将本 PR 的目标分支（base）切换为 `ai-preview`（如有需要请同步基于最新 `ai-preview` rebase）。',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body,
+            });
