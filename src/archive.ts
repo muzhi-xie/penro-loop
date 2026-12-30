@@ -184,12 +184,21 @@ export type Replacement = {
   correction?: boolean;
 };
 
+const directoryOf = (group: Group) => group.text?.match(/<penro_directory>\n([\s\S]*?)\n<\/penro_directory>$/)?.[1];
+const entryLine = /^- (.*) \[(\d+)\] → (.+)$/;
+
+/** Raw groups generate spans; summaries can only pass on existing entries. */
+export function hasArchiveEntries(group: Group): boolean {
+  if (group.text === undefined) return group.complete;
+  return directoryOf(group)?.split('\n').some(line => entryLine.test(line)) ?? false;
+}
+
 function inherited(group: Group, root: string, prefix: string): Entry[] {
-  const directory = group.text?.match(/<penro_directory>\n([\s\S]*?)\n<\/penro_directory>$/)?.[1];
+  const directory = directoryOf(group);
   if (!directory) return [];
   function parse(body: string): Entry[] {
     return body.split('\n').flatMap((line) => {
-      const match = /^- (.*) \[(\d+)\] → (.+)$/.exec(line);
+      const match = entryLine.exec(line);
       return match ? [{ cue: match[1], count: Number(match[2]), ref: match[3] }] : [];
     });
   }
@@ -268,11 +277,17 @@ function normalizeChange(change: unknown, preset: Preset): NormalizedChange {
     throw Error(`Invalid change: end_id must be a current ID such as r000123 (got ${formatGot(endId)}).`);
   }
   const text = own(change, 'text');
-  if (
-    text !== null &&
-    (typeof text !== 'string' || !text.trim() || /<\/?penro_directory\b/.test(text))
-  )
-    throw Error('Supply nonempty plain summary text or null');
+  if (text !== null) {
+    if (typeof text !== 'string' || !text.trim()) {
+      throw Error('Supply nonempty plain summary text or null');
+    }
+    if (/<\/?penro_directory\b/.test(text)) {
+      const range = startId === endId ? startId : `${startId}–${endId}`;
+      throw Error(
+        `Invalid summary for ${range}: <penro_directory> tags are reserved. Describe the directory in plain words without the tags, then retry.`,
+      );
+    }
+  }
   return { start_id: startId, end_id: endId, text, correction, override };
 }
 

@@ -563,6 +563,7 @@ export class Runtime {
 
   fork(options: { session: string; directory: string; point: HistoryPoint }): void {
     const selected = retainedState(readPoint(this.state, this.storage, options.point), this.storage);
+    selected.nextId = Math.max(selected.nextId, this.state.nextId);
     const retained = Object.values(selected.nodes).flatMap((node) => node.messages ?? []);
     const sharedEnvelopes = new Set(retained.map((message) => message.id));
     const retainedParts = new Set(retained.map(messageIdentity));
