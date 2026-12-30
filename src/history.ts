@@ -47,7 +47,19 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       }
       node ??= fromSources(base);
       node ??= endpoints.find(n => (seed = storage.forkSeedThrough(n.id)) !== undefined);
-      node ??= endpoints.findLast(n => located(n.id));
+      if (!node) {
+        const current = new Set(currentIds(state));
+        for (const key of current) for (const source of state.nodes[key].sources) current.add(source);
+        const represented = endpoints.filter(n => current.has(n.id));
+        const covered = new Set(represented.flatMap(n => n.messages!.map(m => m.id)));
+        node = endpoints.findLast(n => located(n.id));
+        if (
+          node &&
+          represented.length &&
+          node.messages!.some(m => !m.calls?.length && !m.resultFor && !m.resultContents && !covered.has(m.id))
+        )
+          throw Error('Ambiguous tool history. Choose an explicit group.');
+      }
     }
     node ??= endpoints.at(-1) ?? eligible[0];
     if (!node && matches.length)

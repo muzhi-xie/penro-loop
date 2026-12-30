@@ -230,6 +230,48 @@ for (const copied of [true, false]) test('published tool revisions require a his
   assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /"excluded"|"boundary"/);
 });
 
+test('a missing checkpoint base rejects an alternate tool group carrying an extra message unless selected explicitly', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const a = { id: 'A', role: 'assistant', content: 'A' };
+  const call = { id: 'call', role: 'assistant', content: 'call', calls: ['wire'] };
+  const result = { id: 'result', role: 'toolResult', content: 'result', resultFor: 'wire' };
+  const note = { id: 'note', role: 'user', content: 'branch-note' };
+  const turn = { id: 'turn', role: 'user', content: 'next-question' };
+  const tail = { id: 'tail', role: 'assistant', content: 'tail' };
+  parent.sync([a, call, result, turn, tail]);
+  parent.nativeCompacted({ key: 'checkpoint', summary: 'checkpoint', prefixIds: [a.id, call.id, result.id] });
+  const checkpoint = {
+    id: 'checkpoint',
+    role: 'compactionSummary',
+    content: 'checkpoint',
+    replacement: parent.replacementFor('checkpoint'),
+  };
+  parent.sync([checkpoint, turn, tail]);
+  parent.sync([checkpoint, turn]);
+
+  const childOptions = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  const child = parent.fork({ ...childOptions, point: {} });
+  const [first, alternate] = child.sync([a, call, note, result]);
+  child.sync([checkpoint, turn]);
+
+  const reopened = new PenroLoop(childOptions);
+  assert.throws(() => reopened.at({ through: result.id }), /Ambiguous tool history/);
+  const descendantDir = join(o.workspace, 'descendant');
+  assert.throws(() => reopened.fork({ ...o, session: 'descendant', directory: descendantDir, point: { through: result.id } }), /Ambiguous tool history/);
+  assert.equal(existsSync(descendantDir), false);
+
+  const explicitDir = join(o.workspace, 'explicit');
+  const explicit = reopened.fork({ ...o, session: 'explicit', directory: explicitDir, point: { through: alternate.id } });
+  assert.deepEqual(explicit.view().map(n => n.id), [first.id, alternate.id]);
+  const explicitReopened = new PenroLoop({ ...o, session: 'explicit', directory: explicitDir });
+  assert.deepEqual(explicitReopened.view().map(n => n.id), [first.id, alternate.id]);
+  assert.deepEqual(explicitReopened.view().map(n => n.messages?.map(m => m.id)), [[a.id], [call.id, note.id, result.id]]);
+  assert.ok(explicitReopened.historicalNode(alternate.id));
+  assert.match(readFileSync(join(explicitDir, 'history.jsonl'), 'utf8'), /branch-note/);
+  assert.match(readFileSync(join(explicitDir, 'history.txt'), 'utf8'), /branch-note/);
+});
+
 test('a saved tool position recovers the skipped deletion but not the later fold', t => {
   const o = session(t);
   const parent = new PenroLoop(o);
