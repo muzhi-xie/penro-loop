@@ -216,7 +216,7 @@ export function createOmpExtension(options: PiOptions = {}) {
           ? tokenizer.countMessages(messages)
           : messages.reduce((n, m) => n + estimate(typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? m)), 0));
         if (tokens > usableWindow) {
-          ctx.ui?.notify?.('Penro: the restored history exceeds the input budget. Run /compact before retrying.', 'error');
+          ctx.ui?.notify?.(`Penro: restored history exceeds the input budget (${tokens} > ${usableWindow}). Request stopped. Check the history or rewind further.`, 'error');
           ctx.abort();
           return { messages: [] };
         }
