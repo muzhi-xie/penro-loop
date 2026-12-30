@@ -308,6 +308,24 @@ for (const kind of ['native', 'rewrite', 'correction', 'mixed', 'retained']) tes
   if (!retained.length) assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /private-cue/);
 });
 
+test('deleting a materialized checkpoint alone cannot expose its raw input in a prefix fork', t => {
+  const o = session(t);
+  const parent = new PenroLoop(o);
+  const [a, boundary] = ['a', 'boundary'].map(id => ({ id, role: 'assistant', content: id }));
+  parent.sync([a]);
+  parent.nativeCompacted({ key: 'checkpoint', summary: 'native', prefixIds: [a.id] });
+  const native = parent.replacementFor('checkpoint')!;
+  parent.replace([{ start_id: native, text: null }]);
+  const checkpoint = { id: 'checkpoint', role: 'compactionSummary', content: 'native', replacement: native };
+  const [end] = parent.sync([checkpoint, boundary]);
+
+  const directory = join(o.workspace, 'child');
+  const point = { through: boundary.id };
+  assert.throws(() => parent.fork({ ...o, session: 'child', directory, point }), /spanning the historical boundary/);
+  assert.ok(!existsSync(directory));
+  assert.deepEqual(parent.sync([a, boundary]), [end]);
+});
+
 for (const mode of ['range', 'checkpoint first', 'fold first']) for (const nested of [false, true])
 test(`a partial fold deletion cannot lose a sibling checkpoint, ${mode}, nested: ${nested}`, t => {
   const o = session(t);
@@ -346,13 +364,36 @@ for (const materialized of [false, true]) test(`separate deletions survive raw r
   assert.deepEqual(parent.sync([materialized ? published(parent, sibling) : a, b]), []);
 
   const directory = join(o.workspace, 'child');
-  const child = parent.fork({ ...o, session: 'child', directory, point: {} });
+  const options = { ...o, session: 'child', directory };
+  parent.fork({ ...options, point: {} });
+  const child = new PenroLoop(options);
   assert.deepEqual(child.sync([a, b]), []);
   assert.equal(child.historicalNode(fold.id), undefined);
   assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /excluded-cue/);
 });
 
-test('a deleted partial fold cannot flatten a materialized native checkpoint', t => {
+test('deleting a published correction beside a clipped fold does not require the omitted anchor', t => {
+  const o = session(t);
+  const parent = new PenroLoop({ ...o, preset: 'experimental' });
+  const [a, b, c] = ['a', 'excluded-cue', 'anchor'].map(id => ({ id, role: 'assistant', content: id }));
+  const [start, end, last] = parent.sync([a, b, c]);
+  const [fold, target] = parent.replace([
+    { start_id: start.id, end_id: end.id, text: 'fold' },
+    { start_id: last.id, text: 'target' },
+  ]).messages;
+  const note = parent.replace([{ start_id: target.id, text: 'note', correction: true }]).messages.at(-1)!;
+  parent.replace([{ start_id: fold.id, text: null }, { start_id: note.id, text: null }]);
+  assert.deepEqual(parent.sync([a, published(parent, note)]), []);
+
+  const options = { ...o, session: 'child', directory: join(o.workspace, 'child') };
+  parent.fork({ ...options, point: {} });
+  const child = new PenroLoop(options);
+  assert.deepEqual(child.sync([a]), []);
+  assert.equal(child.historicalNode(target.id), undefined);
+  assert.doesNotMatch(readFileSync(join(options.directory, 'history.jsonl'), 'utf8'), /excluded-cue/);
+});
+
+for (const clipped of [false, true]) test(`a deleted fold cannot lose a materialized checkpoint, clipped: ${clipped}`, t => {
   const o = session(t);
   const parent = new PenroLoop(o);
   const [a, b] = ['a', 'b'].map(id => ({ id, role: 'assistant', content: id }));
@@ -361,9 +402,8 @@ test('a deleted partial fold cannot flatten a materialized native checkpoint', t
   const native = parent.replacementFor('checkpoint')!;
   const [fold] = parent.replace([{ start_id: native, end_id: end.id, text: 'fold' }]).messages;
   parent.replace([{ start_id: fold.id, text: null }]);
-  assert.deepEqual(parent.sync([{
-    id: 'checkpoint', role: 'compactionSummary', content: 'native', replacement: native,
-  }]), []);
+  const checkpoint = { id: 'checkpoint', role: 'compactionSummary', content: 'native', replacement: native };
+  assert.deepEqual(parent.sync(clipped ? [checkpoint] : [checkpoint, b]), []);
 
   const directory = join(o.workspace, 'child');
   assert.throws(() => parent.fork({ ...o, session: 'child', directory, point: {} }), /spanning the historical boundary/);

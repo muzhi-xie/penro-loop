@@ -263,15 +263,6 @@ export function retainedState(state: State, storage?: Storage): State {
         if (!partial.has(id)) for (const source of node.sources) deletionInputs.add(source);
       }
 
-      // Separate deletions also need their whole creation chain on raw replay.
-      // A materialized checkpoint can be present even when its edit was dropped.
-      const replayable = new Set<string>();
-      for (const edit of edits) {
-        if (edit.sources.every(id => state.nodes[id].messages || replayable.has(id))) {
-          if (edit.replacement) replayable.add(edit.replacement);
-        } else if (!edit.replacement) throw Error(isolationError);
-      }
-
       // Native unwrapping can drop a directory's creation edit. Only follow
       // directories that can reach the fork, including via mixed deletions.
       const indexed = new Set(keep);
@@ -288,11 +279,20 @@ export function retainedState(state: State, storage?: Storage): State {
           throw Error(isolationError);
       }
     }
-    for (const edit of edits) {
-      if (edit.replacement) continue;
-      const ids = recipients(edit);
-      if (ids.length <= 1) edit.directoryRecipient = keep.has(ids[0]) ? ids[0] : null;
+    // A materialized checkpoint can outlive its creation edit. Trace deletions
+    // back through retained edits only; raw groups and appended notes have no sources.
+    const neededCreators = new Set<string>();
+    for (let i = edits.length - 1; i >= 0; i--) {
+      const edit = edits[i];
+      if (edit.replacement) {
+        if (!neededCreators.delete(edit.replacement)) continue;
+      } else {
+        const ids = recipients(edit);
+        if (ids.length <= 1) edit.directoryRecipient = keep.has(ids[0]) ? ids[0] : null;
+      }
+      for (const id of edit.sources) if (state.nodes[id].sources.length) neededCreators.add(id);
     }
+    if (neededCreators.size) throw Error(isolationError);
     // A later fold inherits its own sources' directories. Deleting a folded
     // summary instead transfers those entries to the deletion's recipient.
     const visited = new Set<string[]>();
