@@ -19,6 +19,7 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
   if (!point.through) return point.commit ? state : structuredClone(current);
   let id = point.through;
   let seed: State | undefined;
+  let rawBase: string[] | undefined;
   if (!state.nodes[id]) {
     const matches = Object.values(state.nodes).filter((node) =>
       node.messages?.some((message) => message.id === id),
@@ -30,18 +31,23 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     // A retry may first have been part of an open batch. Once a later
     // assistant starts, the same entry becomes a standalone completed group.
     const base = new Set(state.base);
-    const endpoints = eligible.filter(n => n.complete && n.messages!.at(-1)!.id === id);
+    const endpoints = eligible.filter(n => completedGroup(n) && n.messages!.at(-1)!.id === id);
     let node = endpoints.find(n => base.has(n.id));
-    if (!node && !point.commit && endpoints.length > 1) {
-      // A published checkpoint or a replayed fold can retain a revision
-      // the host no longer sends. Follow nested sources before trying a seed.
+    if (!point.commit && endpoints.length > 1) {
+      // A deleted checkpoint may still be in the raw base. Prefer the
+      // visible revision, but require an actual position for its source.
+      const located = (key: string) => (rawBase = storage.baseThrough(key)) !== undefined;
       const fromSources = (roots: Set<string>) => {
         for (const key of roots) for (const source of state.nodes[key].sources) roots.add(source);
-        return endpoints.find(n => roots.has(n.id));
+        return endpoints.find(n => roots.has(n.id) && located(n.id));
       };
-      node = fromSources(base);
-      if (!node && state.edits.length) node = fromSources(new Set(currentIds(state)));
+      if (state.edits.length) {
+        const visible = new Set(currentIds(state));
+        node = endpoints.find(n => visible.has(n.id)) ?? fromSources(visible) ?? node;
+      }
+      node ??= fromSources(base);
       node ??= endpoints.find(n => (seed = storage.forkSeedThrough(n.id)) !== undefined);
+      node ??= endpoints.findLast(n => located(n.id));
     }
     node ??= endpoints.at(-1) ?? eligible[0];
     if (!node && matches.length)
@@ -65,6 +71,8 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
       seed.nextId = Math.max(seed.nextId, current.nextId);
       return seed;
     }
+    rawBase ??= storage.baseThrough(id);
+    if (!rawBase) throw new Error(`No historical message position: ${id}`);
     state = structuredClone(current);
     const commit = storage.versionAtNode(id, false);
     const prior = commit ? storage.readVersion(commit) : undefined;
@@ -73,7 +81,7 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     // across skipped ancestors by a fork seed), without rewinding completed tails.
     if (seedAfter) for (const [key, node] of Object.entries(seedAfter.nodes)) state.nodes[key] ??= node;
     if (prior) for (const [key, node] of Object.entries(prior.nodes)) state.nodes[key] ??= node;
-    state.base = storage.baseThrough(id);
+    state.base = rawBase;
     const nodeOrder = Number(id.slice(1));
     const seedRecipients = seedAfter ? storage.directoryRecipients(seedAfter.commit) : undefined;
     const seedEdits = seedAfter

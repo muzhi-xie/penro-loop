@@ -251,13 +251,24 @@ export class Storage {
       const seed = this.saved.get(commit)!;
       commit = seed.parent;
       if (!this.forkSeeds.has(seed.id)) continue;
-      const through = seed.meta.origin?.through;
-      if (!through) continue;
+      const origin = seed.meta.origin;
+      if (!origin?.through) continue;
+      const { through } = origin;
       const node = this.facts.get(seed.refs[id]);
       if (!node?.complete || !node.messages) continue;
       // As in readPoint, a node ID takes precedence over a host message ID.
       if (through !== (Object.hasOwn(seed.refs, through) ? id : node.messages.at(-1)?.id)) continue;
-      if (seed.meta.base.includes(id)) return this.readVersion(seed.id);
+      if (!seed.meta.base.includes(id)) continue;
+      // A thin copy can lose the seed but keep a later edit with its origin.
+      // Only an explicitly selected version can include edits after this endpoint.
+      const last = seed.meta.edits.at(-1);
+      if (last && last.order >= Number(id.slice(1))) {
+        if (!origin.commit || Number(origin.commit.slice(1)) >= Number(seed.id.slice(1))) continue;
+        const selected = this.saved.get(origin.commit);
+        if (selected && last.order >= selected.meta.nextId) continue;
+      }
+      const state = this.readVersion(seed.id);
+      if (currentIds(state).at(-1) === id) return state;
     }
   }
 
@@ -275,9 +286,14 @@ export class Storage {
         break;
       }
     }
-    if (!hasGap && !this.forkSeeds.has(next)) return undefined;
+    const seed = this.forkSeeds.has(next);
+    if (!hasGap && !seed) return undefined;
     const snapshot = this.saved.get(next)!;
-    if (snapshot.meta.nextId <= Number(id.slice(1)) || !snapshot.meta.base.includes(id)) return undefined;
+    if (snapshot.meta.nextId <= Number(id.slice(1))) return undefined;
+    // A seed keeps only selected facts. A materialized checkpoint may have
+    // retained the exact group as a source rather than a base entry.
+    if (!snapshot.meta.base.includes(id) &&
+        !(seed && snapshot.refs[id] && snapshot.refs[id] === this.originals.get(id))) return undefined;
     return this.readVersion(next);
   }
 
@@ -331,12 +347,25 @@ export class Storage {
     return !this.historicalPrefixes.has(id);
   }
 
-  baseThrough(id: string): string[] {
+  baseThrough(id: string): string[] | undefined {
     for (const live of this.liveHistory) {
       const position = live.base.indexOf(id);
       if (position >= 0) return live.base.slice(0, position + 1);
     }
-    throw new Error(`No historical message position: ${id}`);
+    // A published fold can retain a tool revision but not its live event.
+    // Recover only the raw position, never the edits made at that version.
+    const key = this.originals.get(id);
+    if (!key) return;
+    for (const commit of this.versions()) {
+      const { refs, meta } = this.saved.get(commit)!;
+      if (refs[id] !== key) continue;
+      const position = meta.base.indexOf(id);
+      if (position < 0) continue;
+      // Re-publishing an older group can put a newer checkpoint before it.
+      const order = Number(id.slice(1));
+      for (let i = 0; i < position; i++) if (Number(meta.base[i].slice(1)) > order) return;
+      return meta.base.slice(0, position + 1);
+    }
   }
 
   seed(state: State, parent: Storage): string {
