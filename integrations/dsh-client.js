@@ -119,7 +119,7 @@ window.__ModuleLoader__.load({
           if (!resp.ok) {
             // Cancel or drain non-OK bodies so unconsumed fetch streams do not pin renderer resources.
             try {
-              if (resp.body) await resp.body.cancel();
+              if (typeof resp.body?.cancel === 'function') await resp.body.cancel();
               else if (typeof resp.text === 'function') await resp.text();
             } catch {
               // An aborted or already-consumed body needs no further cleanup.
@@ -238,11 +238,11 @@ window.__ModuleLoader__.load({
             if (sessionRef.current !== targetSession) return;
             if (resp.ok && json) {
               if (reqGenRef.current === gen) setData(json);
-            } else {
+            } else if (actionGenRef.current === actionGen) {
               setActionError((json && json.error) || 'Action failed (' + resp.status + ')');
             }
           } catch {
-            if (sessionRef.current === targetSession) {
+            if (sessionRef.current === targetSession && actionGenRef.current === actionGen) {
               setActionError('Network error while updating Penro Loop');
             }
           } finally {

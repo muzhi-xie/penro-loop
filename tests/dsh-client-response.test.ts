@@ -94,6 +94,7 @@ function clientHarness() {
   };
 
   const hooks: Array<{ value?: unknown; deps?: unknown[]; cleanup?: () => void }> = [];
+  const cleanups: Array<() => void> = [];
   const effects: Array<() => void> = [];
   const requests: RequestRecord[] = [];
   let cursor = 0;
@@ -135,10 +136,13 @@ function clientHarness() {
     },
     useEffect(effect: () => (() => void) | void, deps: unknown[]) {
       const i = cursor++;
-      if (!same(hooks[i]?.deps, deps)) effects.push(() => {
-        hooks[i]?.cleanup?.();
-        hooks[i] = { deps, cleanup: effect() ?? undefined };
-      });
+      if (!same(hooks[i]?.deps, deps)) {
+        const prev = hooks[i]?.cleanup;
+        if (prev) cleanups.push(prev);
+        effects.push(() => {
+          hooks[i] = { deps, cleanup: effect() ?? undefined };
+        });
+      }
     },
   };
   vm.runInNewContext(source, sandbox);
@@ -173,6 +177,7 @@ function clientHarness() {
     cursor = 0;
     dirty = false;
     tree = Component({ ...props });
+    while (cleanups.length) cleanups.shift()!();
     while (effects.length) effects.shift()!();
     return tree;
   }
@@ -249,6 +254,11 @@ test('a non-OK response resolving after session change still cancels its body', 
   client.render(liveProps('session-b'));
   await client.flush();
   assert.equal(client.requests.length, 2, 'session change issues a poll for the new session');
+  assert.equal((client.requests[0]!.options.signal as AbortSignal).aborted, true, 'previous session poll is aborted');
+  assert.equal((client.requests[1]!.options.signal as AbortSignal).aborted, false, 'new session poll stays active');
+  client.tick();
+  await client.flush();
+  assert.equal(client.requests.length, 2, 'active poll on new session keeps inFlight guard engaged');
   const stale = trackedResponse(JSON.stringify({ error: 'Session not found' }), 404);
   client.requests[0]!.resolve(stale.response);
   await client.flush();
@@ -279,5 +289,10 @@ test('non-OK cleanup tolerates missing body or cancel() rejection without wedgin
   client.tick();
   await client.flush();
   assert.equal(client.requests.length, 3, 'inFlight flag is released even when body cleanup throws');
+
+  let fallbackTextCalls = 0;
+  client.requests[2]!.resolve({ ok: false, status: 403, body: {}, text: async () => { fallbackTextCalls += 1; return 'denied'; } });
+  await client.flush();
+  assert.equal(fallbackTextCalls, 1, 'non-stream body without cancel() falls back to text()');
   client.unmount();
 });
