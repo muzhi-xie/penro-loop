@@ -68,6 +68,87 @@ test('OMP keeps only the approved directive and its restored reference out of ed
   }
 });
 
+test('OMP protects the approved RPC proposal batch, not earlier proposals or results quoting the plan', () => {
+  const path = 'local://run.md', content = [{ type: 'text', text: `Plan approved.\n<plan path="${path}">\nrun\n</plan>` }];
+  const approval = { type: 'mode_change', mode: 'none', id: 'approval', data: { approvedPlanFilePath: path } };
+  const details = { planFilePath: path, planExists: true, title: 'run' };
+  const note = { role: 'custom', customType: 'status', content: 'working' };
+  const other = { ...success, toolName: read.name, content, details };
+  for (const name of ['propose', 'bash']) {
+    const propose = { type: 'toolCall', id: 'plan', name, arguments: {} };
+    const call = { role: 'assistant', content: [read, propose] };
+    const result = { ...success, toolName: name, toolCallId: 'plan', content, details: name === 'propose' ? details
+      : { toolCommands: [{ mode: 'execute', tool: 'propose', exitCode: 0, inner: details }] } };
+    const exchange = [call, result, note, other];
+    const messages = [...structuredClone(exchange), ...exchange, { ...note, content: 'finished' }];
+    const branch = context(messages).sessionManager.getModelBranchView();
+    branch.splice(5, 0, approval);
+    const { records, originals } = canonical(sdk, context(messages, branch), {});
+    const summary = { id: 'x1', sources: ['r1'], text: 'earlier work', complete: true };
+    const view = projection(originals, [summary], () => records)(structuredClone(messages));
+    assert.match(view[0].content, /earlier work/);
+    assert.deepEqual(view.slice(1), exchange);
+    for (const wrong of [{ ...result, isError: true }, { ...result, content: 'not approved' },
+      { ...result, details: { ...details, planFilePath: 'local://other.md' } }, { ...other, toolCallId: 'plan' }]) {
+      const frames = [call, wrong, other];
+      const rows = context(frames).sessionManager.getModelBranchView();
+      rows.splice(1, 0, approval);
+      const rejected = canonical(sdk, context(frames, rows), {});
+      assert.deepEqual(projection(rejected.originals, [], unexpectedSource)(frames), []);
+    }
+  }
+});
+
+test('OMP uses the live model view and its readable boundary without reloading compacted bodies', () => {
+  const model = { id: 'reader' };
+  const old = { type: 'compaction', id: 'old', summary: 'readable', timestamp: new Date(10).toISOString() };
+  const incompatible = { ...old, id: 'new', summary: 'unreadable' };
+  const frame = { role: 'compactionSummary', timestamp: 10, summary: old.summary,
+    providerPayload: { items: ['opaque'] }, blocks: [{ type: 'image', data: 'opaque' }] };
+  const cold = { role: 'assistant', timestamp: 1, get content(): never { throw Error('cold history'); } };
+  const prompt = { role: 'user', content: 'retained request' };
+  const answer = { role: 'assistant', timestamp: 20, content: 're-expanded answer' };
+  const branch = context([cold, prompt, answer]).sessionManager.getModelBranchView();
+  branch.splice(2, 0, old);
+  branch.push(incompatible);
+  const messages = [frame, prompt, { role: 'custom', customType: 'notebook', content: 'ephemeral' }, answer];
+  const ctx = { ...context([cold], branch), agent: { id: 'main' }, model };
+  const session = { sessionManager: ctx.sessionManager, buildDisplaySessionContext(reader: Host) {
+    assert.equal(reader, model);
+    return { messages };
+  } };
+  const live = { ...sdk, AgentRegistry: { global: () => ({ get: (id: string) => id === 'main' ? { session } : undefined }) },
+    getReadableCompactionEntry(path: Host[], reader: Host) {
+      assert.equal(path, branch);
+      assert.equal(reader, model);
+      return old;
+    } };
+  const { records, originals, native } = canonical(live, ctx, {});
+  assert.equal(native, old);
+  assert.deepEqual(records.map(m => m.id), ['m1:0', 'm2:0']);
+  assert.equal(projection(originals, [], unexpectedSource)(messages)[0], frame);
+  assert.equal(canonical({ ...live, getReadableCompactionEntry: () => null }, ctx, {}).native, undefined);
+  assert.equal(canonical({ ...live, getReadableCompactionEntry: () => incompatible }, ctx, {}).native, undefined);
+});
+
+test('OMP requires a matching emitted compaction after reset and never guesses between identical boundaries', () => {
+  const saved = { type: 'compaction', id: 'one', summary: 'native' };
+  const second = { ...saved, id: 'two' };
+  const reset = { type: 'reset_boundary', id: 'reset' };
+  const frame = { role: 'compactionSummary', summary: saved.summary };
+  const selected = { ...sdk, getReadableCompactionEntry: () => saved };
+  for (const host of [sdk, selected]) {
+    assert.equal(canonical(host, context([], [saved]), {}).native, undefined);
+    assert.equal(canonical(host, context([frame], [saved, reset]), {}).native, undefined);
+  }
+  assert.equal(canonical(selected, context([frame], [saved, second]), {}).native, saved);
+  assert.equal(canonical(sdk, context([frame], [saved, second]), {}).native, undefined);
+  assert.equal(canonical(sdk, context([frame], [saved, reset, second]), {}).native, second);
+  const different = { ...second, timestamp: new Date(12).toISOString() };
+  const first = { ...saved, timestamp: new Date(11).toISOString() };
+  assert.equal(canonical(sdk, context([{ ...frame, timestamp: 11 }], [first, different]), {}).native, first);
+});
+
 test('OMP resolves rebuilt custom envelopes, keeps native and interrupted controls, excludes private output', () => {
   const interrupted = { role: 'assistant', stopReason: 'aborted', content: [{ type: 'thinking', thinking: 'partial' }] };
   const note = { role: 'custom', customType: 'interrupted-thinking', content: 'resume', excludeFromContext: true };
@@ -136,6 +217,24 @@ test('OMP uses the scoped retained window and the complete pending batch, namesp
   assert.equal(records[1].resultFor, 'm1:0:wire');
   assert.equal(records[3].content, '<penro_receipt>edited</penro_receipt>');
   assert.equal(originals.get(records[3].id), success);
+});
+
+test('OMP retries a missing in-flight batch through the manager but prefers the complete live view', () => {
+  const pending = { role: 'assistant', content: [find, { ...read, id: 'sibling' }] };
+  const model = { id: 'reader' }, messages: Host[] = [];
+  const sessionManager = { ...context([pending]).sessionManager, buildSessionContext(options: Host) {
+    assert.equal(options.model, model);
+    assert.equal(options.retainedMessageTokenBudget, 42);
+    assert.deepEqual(options.inFlightToolCallIds, new Set(['wire', 'sibling']));
+    return { messages: [pending] };
+  } };
+  const ctx = { agent: { id: 'main' }, sessionManager, model };
+  const session = { sessionManager, buildDisplaySessionContext: () => ({ messages }), settings: { rawValue: () => 42 } };
+  const live = { ...sdk, AgentRegistry: { global: () => ({ get: () => ({ session }) }) } };
+  assert.equal(canonical(live, ctx, {}, 'wire').callId, 'm0:0:wire');
+  messages.push(pending);
+  session.settings.rawValue = () => { throw Error('unexpected rebuild'); };
+  assert.deepEqual(canonical(live, ctx, {}, 'wire').records[0].calls, ['m0:0:wire', 'm0:0:sibling']);
 });
 
 test('OMP normalizes only core call metadata, keeping split and legacy calls distinct for replay', () => {
@@ -414,4 +513,17 @@ test('OMP archives all converted execution and file-mention frames without inlin
     [{ type: 'text', text: 'memo' }, { type: 'text', text: 'movie' }, { type: 'video', mimeType: 'video/mp4' }],
   ]);
   assert.deepEqual(projection(originals, [raw(...records)], unexpectedSource)(messages), messages);
+});
+
+test('OMP ignores only the context history index on execution clones', () => {
+  const index = Symbol('agent.message.contextHistoryIndex');
+  const bash = { role: 'bashExecution', command: 'pwd', output: '/project', timestamp: 1 };
+  const clone = { ...bash, [index]: 4 };
+  const host = { ...sdk, convertToLlm: () => [{ content: [{ type: 'text', text: bash.output }] }] };
+  const { originals } = canonical(host, context([bash]), {});
+  const render = projection(originals, [], unexpectedSource);
+  assert.deepEqual(render([clone]), []);
+  assert.equal(clone[index], 4);
+  for (const changed of [{ ...clone, output: 'different' }, { ...clone, [Symbol('other')]: true }])
+    assert.deepEqual(render([changed]), [changed]);
 });

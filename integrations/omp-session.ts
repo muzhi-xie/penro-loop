@@ -2,13 +2,14 @@ import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { groupMessages } from '../src/messages.ts';
 import { qualifyModelId } from '../src/policy-types.ts';
 import type { Preset } from '../src/presets.ts';
 import { sessionDirectory, type Message, type Node, type PenroLoop } from '../src/spi.ts';
 import { journalMessage } from './omp-compat.ts';
 import { approvalPath, blocks, canonical, isPenroTool, projection, type Host, type MessageBatch } from './omp-messages.ts';
 import { PiSession } from './pi-session.ts';
-import { publicMessage, type PiOptions } from './pi.ts';
+import type { PiOptions } from './pi.ts';
 
 // OMP 19.8.16 packages/agent/src/compaction/compaction.ts: resolveBudgetReserveTokens and DEFAULT_THRESHOLD_CEILING_TOKENS.
 export function modelSettings(ctx: Host, options: PiOptions, threshold?: number) {
@@ -21,12 +22,11 @@ export function modelSettings(ctx: Host, options: PiOptions, threshold?: number)
     usableWindow: options.usableWindow ?? Math.max(1, usable) };
 }
 
-type Journal = { length: number; digest: string; sources?: string; approvals?: string | null };
-type Pruned = Map<string, Host>;
-type Prefix = { count: number; digest: string; journal: Journal };
+type Journal = { length: number; digest: string; approvals?: string | null };
+type Prefix = { count: number; digest: string; journal: Journal; native?: string | null };
 type Head = Prefix & {
   run: string; owner: string; commit?: string;
-  edit?: Prefix & { earlier?: string };
+  edit?: Prefix & { earlier?: string; commit?: string };
   // A fresh map authorizes future calls, never a retry of a call that predates it.
   idsFrom: number | null; preset: Preset;
 };
@@ -55,125 +55,176 @@ function earlier(home: string, head: Head) {
   const prior = checkpoint(home, edit.earlier);
   if (prior?.owner === head.owner && prior.edit?.journal && prior.edit.journal.length < edit.journal.length) return prior;
 }
-function digest(records: Message[], count = records.length, before?: Pruned) {
+function digest(records: Message[], count = records.length) {
   const hash = createHash('sha256');
-  for (let i = 0; i < count; i++) {
-    const record = records[i], original = before?.get(record.id);
-    hash.update(JSON.stringify(original && record.role === 'toolResult'
-      ? { ...record, content: publicMessage(original, record.id).content } : record));
-  }
+  for (let i = 0; i < count; i++) hash.update(JSON.stringify(records[i]));
   return hash.digest('hex');
 }
 
-// Model context omits native-compacted sources. Bind the checkpoint to the journal before those cuts.
-function journalStamp(sm: Host, prior?: Journal, length?: number, before?: Pruned): Journal | undefined {
-  const branch: Host[] = sm.getModelBranchView();
+// OMP may evict pre-compaction bodies. Only warm appends can reuse their proof;
+// reopening, seeding and changing branches must read the actual source again.
+type ColdPrefix = { length: number; tail: Host; revision: number; hash: Hash; approvals?: Hash };
+const coldPrefixes = new WeakMap<Host, ColdPrefix>();
+
+function journalStamp(sm: Host, prior?: Journal, length?: number, warm = false): Journal | undefined {
+  const branch: Host[] = sm.getBranchView?.() ?? sm.getModelBranchView();
+  if (prior && sm.getBranchView && branch.length !== sm.getModelBranchView().length) return;
   length ??= branch.length;
   if (length > branch.length || prior && (!Number.isSafeInteger(prior.length) || prior.length < 0 || prior.length > length)) return;
-  const hash = createHash('sha256');
-  let sources: Hash | undefined, approvals: Hash | undefined;
-  const matches = (stamp: Journal) => !prior || stamp.digest === prior.digest &&
-    (!prior.sources || stamp.sources === prior.sources) &&
-    (prior.approvals === undefined || stamp.approvals === prior.approvals);
-  for (let i = 0; i < length; i++) {
-    if (i === prior?.length && !matches({ length: i, digest: hash.copy().digest('hex'),
-      sources: sources?.copy().digest('hex'), approvals: approvals?.copy().digest('hex') ?? null })) return;
+  const cached = warm && prior && coldPrefixes.get(sm);
+  const prefix = cached && cached.revision === sm.bodyRevision && cached.length <= prior!.length &&
+    branch[cached.length - 1] === cached.tail ? cached : undefined;
+  const hash = prefix?.hash.copy() ?? createHash('sha256');
+  let approvals = prefix?.approvals?.copy();
+  const matches = () => !prior || hash.copy().digest('hex') === prior.digest &&
+    (prior.approvals === undefined || (approvals?.copy().digest('hex') ?? null) === prior.approvals);
+  for (let i = prefix?.length ?? 0; i < length; i++) {
+    if (i === prior?.length && !matches()) return;
     const row = branch[i];
     if (row.type === 'message') {
-      const m = before?.get(row.id + ':0') ?? row.message;
-      hash.update(journalMessage(row.id, m));
-      if (m.prunedAt !== undefined) {
-        const raw = sm.getEntry?.(row.id);
-        if (raw?.type === 'message') (sources ??= createHash('sha256')).update(journalMessage(row.id, raw.message));
-      }
+      hash.update(journalMessage(row.id, row.message));
     } else if (row.type === 'compaction') {
       hash.update(JSON.stringify([row.id, row.type, row.summary, row.firstKeptEntryId, row.providerReplayThroughEntryId]));
+      if (row.preserveData?.openaiRemoteCompaction) hash.update(JSON.stringify(row.preserveData.openaiRemoteCompaction));
+      coldPrefixes.set(sm, { length: i + 1, tail: branch[i], revision: sm.bodyRevision,
+        hash: hash.copy(), approvals: approvals?.copy() });
+    } else if (row.type === 'custom' && row.customType === 'shake-delta-v1') {
+      hash.update(JSON.stringify(row));
     } else if (approvalPath(row)) {
       (approvals ??= createHash('sha256')).update(JSON.stringify([i, row.id, row.data.approvedPlanFilePath]));
     } else if (row.type === 'custom_message' || row.type === 'branch_summary' || row.type === 'reset_boundary') {
       hash.update(JSON.stringify(row));
     }
   }
-  const stamp = { length, digest: hash.digest('hex'), sources: sources?.digest('hex'), approvals: approvals?.digest('hex') ?? null };
-  if (length !== prior?.length || matches(stamp)) return stamp;
+  if (length === prior?.length && !matches()) return;
+  return { length, digest: hash.digest('hex'), approvals: approvals?.digest('hex') ?? null };
 }
 
-// OMP appends the delta, but replaces each earlier result in the model view. Undo only
-// that exact projection for both old proofs; the archive and the wire use the new view.
-function prunedResults(sm: Host, start: number) {
+// The raw prefix authenticates the originals, including previous deltas. OMP owns
+// the actual projection; only an applied delta addressing that prefix can revise it.
+function revisedPrefix(sm: Host, start: number) {
   const branch: Host[] = sm.getModelBranchView();
-  if (!sm.getEntry || !Number.isSafeInteger(start) || start < 0 || start >= branch.length) return;
-  let ops: Map<string, { at: number; call: string; notice: string }> | undefined;
+  if (!sm.getEntry) return false;
+  let targets: Map<string, Host> | undefined;
   for (let i = start; i < branch.length; i++) {
     const row = branch[i];
     if (row.type !== 'custom' || row.customType !== 'shake-delta-v1:applied') continue;
-    if (row.data !== undefined) return;
     const delta = sm.getEntry(row.id), data = delta?.data;
-    if (delta?.type !== 'custom' || delta.customType !== 'shake-delta-v1' || delta.id !== row.id ||
-        !Number.isSafeInteger(data?.at) || data.at < 0 || data.anchor || !Array.isArray(data.ops)) return;
-    ops ??= new Map();
-    for (const op of data.ops) {
-      if (op?.kind !== 'prune' || typeof op.toolCallId !== 'string' || typeof op.notice !== 'string' ||
-          typeof op.entryId !== 'string' || ops.has(op.entryId)) return;
-      ops.set(op.entryId, { at: data.at, call: op.toolCallId, notice: op.notice });
-    }
+    if (row.data !== undefined || delta?.type !== 'custom' || delta.customType !== 'shake-delta-v1' ||
+        delta.id !== row.id || !Number.isSafeInteger(data?.at) || data.at < 0 || !Array.isArray(data.ops)) return false;
+    targets ??= new Map();
+    for (const op of data.ops) if (typeof op?.entryId === 'string') targets.set(op.entryId, { op, at: data.at });
   }
-  if (!ops?.size) return;
-  const before: Pruned = new Map();
+  if (!targets?.size) return false;
+  let revised = false;
   for (let i = 0; i < start; i++) {
-    const row = branch[i], op = ops.get(row.id);
-    if (!op) continue;
-    const raw = sm.getEntry(row.id), m = raw?.message;
-    if (raw?.type !== 'message' || raw.id !== row.id || row.type !== 'message' ||
-        m?.role !== 'toolResult' || m.toolCallId !== op.call || isPenroTool(m.toolName) ||
-        m.collapsedAt || m.collapsedStub || m.prunedAt !== undefined ||
-        !isDeepStrictEqual(row.message, { ...m, content: [{ type: 'text', text: op.notice }], prunedAt: op.at })) return;
-    before.set(row.id + ':0', m);
+    const row = branch[i], change = targets.get(row.id);
+    if (!change) continue;
+    const raw = sm.getEntry(row.id);
+    if (!raw || raw.id !== row.id || raw.type !== row.type) return false;
+    if (raw === row) continue;
+    const { op, at } = change;
+    if (op.kind === 'prune' && (raw.message?.role !== 'toolResult' || raw.message.toolCallId !== op.toolCallId ||
+        isPenroTool(raw.message.toolName) || !isDeepStrictEqual(row.message, { ...raw.message,
+          content: [{ type: 'text', text: op.notice }], prunedAt: at }))) return false;
+    revised = true;
   }
-  if (before.size) return before;
+  return revised;
 }
 
-function matchJournal(sm: Host, prior: Journal, length?: number) {
-  const before = prunedResults(sm, prior.length);
-  if (before && !journalStamp(sm, prior, prior.length, before)) return;
-  const journal = journalStamp(sm, before ? undefined : prior, length);
-  return journal && { journal, before };
+function matchJournal(sm: Host, prior: Journal, length?: number, warm = false) {
+  const journal = journalStamp(sm, prior, length, warm);
+  return journal && { journal, revised: revisedPrefix(sm, prior.length) };
 }
 
 function editPrefix(head: Head, sm: Host) {
   const { edit } = head;
   if (!head.commit || !head.journal || !edit?.journal || !Number.isSafeInteger(edit.count) ||
-      edit.count <= 0 || edit.count > head.count || edit.journal.length > head.journal.length) return;
+      edit.count <= 0 || edit.journal.length > head.journal.length) return;
   const branch: Host[] = sm.getModelBranchView();
   if (!Number.isSafeInteger(edit.journal.length) || edit.journal.length <= 0 || edit.journal.length > branch.length) return;
   for (let i = edit.journal.length; i < branch.length; i++)
     if (branch[i].type === 'compaction' || branch[i].type === 'reset_boundary') return;
   const match = matchJournal(sm, edit.journal, edit.journal.length);
-  return match && { edit, before: match.before };
+  return match && { edit, revised: match.revised };
 }
 
-function verified(core: PenroLoop, head: Head, records: Message[], prefix: Prefix = head, before?: Pruned,
-  version: 'active' | 'sealed' = 'active') {
-  if (prefix.count > records.length) return false;
+function changedView(prefix: Prefix, data: Batch) {
+  return prefix.native !== undefined && prefix.native !== data.viewKey;
+}
+
+function verified(core: PenroLoop, head: Head, data: Batch, prefix: Prefix = head, revised = false,
+  sealed?: string) {
   const history = core.history();
-  if (version === 'active' ? head.commit !== history.at(-1) : !head.commit || !history.includes(head.commit)) return false;
-  return prefix.digest === digest(records, prefix.count, before);
+  if (sealed ? !history.includes(sealed) : head.commit !== history.at(-1)) return false;
+  return revised || changedView(prefix, data) ||
+    prefix.count <= data.records.length && prefix.digest === digest(data.records, prefix.count);
 }
 
-function batch(sdk: Host, ctx: Host, core: PenroLoop, callId?: string) {
-  const data = canonical(sdk, ctx, core.receipts, callId);
-  const saved = ctx.sessionManager.getModelBranchView().findLast((e: Host) => e.type === 'compaction' || e.type === 'reset_boundary');
-  if (saved?.type === 'compaction') {
-    const id = saved.id + ':0', replacement = core.replacementFor(id);
-    if (replacement) data.records.unshift({ id, role: 'compactionSummary', content: saved.summary, replacement });
+type Batch = MessageBatch & { viewKey: string | null };
+
+function nativeCut(branch: Host[], previous: Message[], data: MessageBatch, receipts: Record<string, string>) {
+  const saved = data.native!;
+  const eligible = new Set<string>();
+  for (const row of branch) {
+    if (row.id === saved.id) {
+      if (saved.firstKeptEntryId || saved.providerReplayThroughEntryId) return;
+      break;
+    }
+    if (row.id === saved.firstKeptEntryId) break;
+    const id = row.id + ':0';
+    if (!data.originals.has(id)) eligible.add(id);
+    if (row.id === saved.providerReplayThroughEntryId && !saved.firstKeptEntryId) break;
   }
-  return data;
+  const consumed = new Set<string>();
+  for (const m of previous) if (m.calls?.some(call => Object.hasOwn(receipts, call))) consumed.add(m.id);
+  const prefixIds: string[] = [];
+  for (const group of groupMessages(previous, consumed))
+    if (group.every(m => eligible.has(m.id))) for (const m of group) prefixIds.push(m.id);
+  if (prefixIds.length) return { key: saved.id + ':0', summary: saved.summary, prefixIds };
+}
+
+function batch(sdk: Host, ctx: Host, core: PenroLoop, callId?: string, cut?: { entry: Host; previous: Message[] }): Batch {
+  const receipts = core.receipts;
+  const data = canonical(sdk, ctx, receipts, callId);
+  const saved = data.native;
+  const rollover = saved?.details?.kind === 'experimental-context-rollover';
+  const reversible = rollover || saved?.preserveData?.openaiRemoteCompaction;
+  const branch: Host[] = ctx.sessionManager.getModelBranchView();
+  // Remote replay depends on the reader; rollover may re-emit earlier requests
+  // under another prompt budget. Neither is a permanent Penro replacement.
+  if (cut) core.nativeCompacted(saved?.id === cut.entry.id && saved?.summary && !reversible
+    ? nativeCut(branch, cut.previous, data, receipts) : undefined);
+  let viewKey = saved?.id ?? null;
+  if (saved) {
+    if (rollover) {
+      const prompts: string[] = [];
+      for (const row of branch) {
+        if (row.id === saved.id || row.id === saved.firstKeptEntryId) break;
+        if (data.originals.has(row.id + ':0')) prompts.push(row.id);
+      }
+      viewKey = JSON.stringify([saved.id, prompts]);
+    }
+    const id = saved.id + ':0', replacement = !reversible && core.replacementFor(id);
+    if (replacement) data.records.unshift({ id, role: 'compactionSummary', content: saved.summary, replacement });
+    else if (Object.keys(receipts).length) {
+      // Core edits match any surviving source. A view-only cut must instead
+      // leave the visible part of a straddling fold intact until the rest returns.
+      for (const node of core.preview(editable(data))) {
+        if (node.text === undefined) continue;
+        const sources = core.sources(node.id);
+        if (!node.hostKey && sources.every(m => data.originals.has(m.id))) continue;
+        for (const m of sources) if (data.originals.has(m.id)) (data.originals.protected ??= new Set()).add(m.id);
+      }
+    }
+  }
+  return Object.assign(data, { viewKey });
 }
 
 // Checkpoints and native cuts use the full sequence, even across a change of approved plan.
 function editable({ records, originals }: MessageBatch) {
-  const plans = originals.plans;
-  return plans ? records.filter(m => !plans.has(m.id)) : records;
+  const protectedIds = originals.protected;
+  return protectedIds ? records.filter(m => !protectedIds.has(m.id)) : records;
 }
 
 type Retry = { id: string; key: string; count: number; digest: string; journal: Journal };
@@ -195,7 +246,7 @@ export function saveSession(state: OmpSession, idsKnown = false) {
 }
 
 function seed(sdk: Host, ctx: Host, root: string, event: Host, previous: OmpSession | undefined,
-  child: { session: string; directory: string; workspace: string }) {
+  child: { session: string; directory: string; workspace: string }, home: string, run: string, owner: string) {
   if (event.type !== 'session_switch' || event.reason !== 'fork' || !ctx.isIdle() ||
       !previous?.file || previous.file !== event.previousSessionFile || previous.root !== root ||
       previous.session === child.session || previous.unpublished || !previous.head.commit) return;
@@ -203,18 +254,30 @@ function seed(sdk: Host, ctx: Host, root: string, event: Host, previous: OmpSess
   if (header?.parentSession !== previous.session || header.forkTrigger !== 'fork') return;
   const { core, head } = previous;
   if (!head.journal || !journalStamp(sm, head.journal, head.journal.length)) return;
-  const { records } = batch(sdk, ctx, core);
-  if (records.length !== head.count || !verified(core, head, records)) return;
+  const data = batch(sdk, ctx, core);
+  if (data.records.length !== head.count || changedView(head, data) || !verified(core, head, data)) return;
   // A message-arrival boundary would roll back later native compaction even on an exact fork.
-  core.fork({ ...child, point: {} });
-  return true;
+  const fork = core.fork({ ...child, point: {} });
+  const history = fork.history(), commits = new Set(history);
+  // A seed may contain a later tail than its last receipt. Only copied ancestor
+  // commits can serve as that receipt's rewind point in the child's archive.
+  const points: Head[] = [];
+  for (let point: Head | undefined = head; point?.edit; point = earlier(previous.home, point)) {
+    const commit = point.edit.commit ?? point.commit;
+    if (commit && commits.has(commit)) points.push({ ...point, run, owner, commit, idsFrom: null });
+  }
+  let prior: Head | undefined;
+  for (const point of points.reverse()) {
+    point.edit = { ...point.edit!, commit: point.commit, earlier: prior && writeHead(home, prior, 'earlier') };
+    prior = point;
+  }
+  return { edit: prior?.edit, commit: history.at(-1) };
 }
 
 export function stale(state: OmpSession, sm: Host) {
-  const branch = sm.getModelBranchView(), pending = state.unpublished, tail = branch[state.length - 1];
-  const projected = branch.length > state.length && tail?.message?.prunedAt !== undefined &&
-    sm.getEntry?.(tail.id) === state.tail;
-  return state.revision !== sm.bodyRevision || (state.length > 0 && tail !== state.tail && !projected) ||
+  const branch = sm.getModelBranchView(), pending = state.unpublished;
+  const tail = (sm.getBranchView?.() ?? branch)[state.length - 1];
+  return state.revision !== sm.bodyRevision || (state.length > 0 && tail !== state.tail) ||
     !!pending && branch[pending.index] !== pending.row;
 }
 
@@ -254,12 +317,13 @@ function renderer(core: PenroLoop, data: MessageBatch, nodes: Node[], raw?: Mess
 export function preview(sdk: Host, ctx: Host, state: OmpSession, request: Host[]) {
   const { core, head } = state;
   const sm = ctx.sessionManager;
-  const match = !stale(state, sm) && matchJournal(sm, head.journal, head.journal.length);
-  const prefix = match ? { edit: head, before: match.before } : editPrefix(head, sm);
+  const match = !stale(state, sm) && matchJournal(sm, head.journal, head.journal.length, true);
+  const prefix = match ? { edit: head, revised: match.revised } : editPrefix(head, sm);
   if (prefix) {
     const data = batch(sdk, ctx, core);
-    if (verified(core, head, data.records, prefix.edit, prefix.before))
-      return { messages: renderer(core, data, core.preview(editable(data)))(request), verified: prefix.edit === head && !prefix.before };
+    if (verified(core, head, data, prefix.edit, prefix.revised))
+      return { messages: renderer(core, data, core.preview(editable(data)))(request),
+        verified: prefix.edit === head && !prefix.revised && !changedView(head, data) };
   }
   const raw = canonical(sdk, ctx, {});
   return { messages: renderer(core, raw, [], raw.records)(request), verified: false };
@@ -267,7 +331,7 @@ export function preview(sdk: Host, ctx: Host, state: OmpSession, request: Host[]
 
 type Publication = { count: number; length: number; previous: Head };
 
-function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, data: MessageBatch,
+function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, data: Batch,
   prior: Pick<Head, 'run' | 'owner' | 'idsFrom' | 'commit' | 'edit'>, journal: Journal, publication?: Publication) {
   const { run, owner, idsFrom } = prior;
   const { core, home } = state, { records } = data;
@@ -275,18 +339,20 @@ function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, d
   const nodes = core.sync(editable(data));
   const render = renderer(core, data, nodes);
   const preset = core.preset, commit = core.history().at(-1);
-  const head: Head = { run, owner, idsFrom, preset, count: records.length, digest: digest(records), commit, journal };
-  if (commit && data.matched) {
+  const native = data.viewKey;
+  const head: Head = { run, owner, idsFrom, preset, count: records.length, digest: digest(records), commit, journal, native };
+  if (commit && (data.matched || prior.commit === commit && prior.edit)) {
     if (publication) {
       const { count, length, previous } = publication;
       // Both hashes bind the scoped call and its result, not a later prompt already queued by OMP.
-      head.edit = { count, digest: count === head.count ? head.digest : digest(records, count),
+      head.edit = { count, commit, native, digest: count === head.count ? head.digest : digest(records, count),
         journal: length === journal.length ? journal : journalStamp(ctx.sessionManager, undefined, length)!,
         earlier: previous.edit && writeHead(home, previous, 'earlier') };
-    } else head.edit = prior.commit === commit ? prior.edit : { count: head.count, digest: head.digest, journal };
+    } else head.edit = prior.commit === commit ? prior.edit : { count: head.count, digest: head.digest, journal, native, commit };
   }
   if (state.file) writeHead(home, head);
-  return { head, retry: failedCall(data, ctx.sessionManager), render, records, length: branch.length, tail: branch.at(-1),
+  const tail = (ctx.sessionManager.getBranchView?.() ?? branch).at(-1);
+  return { head, retry: failedCall(data, ctx.sessionManager), render, records, length: branch.length, tail,
     revision: ctx.sessionManager.bodyRevision, model: ctx.model, unpublished: undefined };
 }
 
@@ -302,7 +368,8 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
   }
   const sameSession = previous?.head.owner === owner && previous.session === session;
   const clear = event.type === 'session_clear' || event.reason === 'new';
-  const reset = clear || event.type === 'reset' || event.type === 'session_tree';
+  const sameLeaf = event.oldLeafId && event.oldLeafId === event.newLeafId && sm.getModelBranchView().at(-1)?.id === event.newLeafId;
+  const reset = clear || event.type === 'reset' || event.type === 'session_tree' && !sameLeaf;
   const prior = clear ? undefined : head ?? (!file && sameSession && reset ? previous.head : undefined);
   const match = prior?.journal && matchJournal(sm, prior.journal);
   let saved = !reset && match ? prior : undefined;
@@ -310,14 +377,15 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
   const recover = !match || moved || event.type === 'reset';
   const source = saved ?? (recover && prior?.edit ? prior : undefined);
   let run = source?.run ?? randomUUID();
-  const inherited = file && !head && !reset &&
-    seed(sdk, ctx, root, event, previous, { session, directory: join(home, run), workspace: ctx.cwd });
+  const inherited = file && !head && !reset
+    ? seed(sdk, ctx, root, event, previous, { session, directory: join(home, run), workspace: ctx.cwd }, home, run, owner)
+    : undefined;
   const preset = head?.preset ?? (inherited || sameSession ? previous?.core.preset : undefined) ?? options.preset;
   const open = (id: string) => new PiSession({ ...options, session, directory: join(home, id), workspace: ctx.cwd,
     ...modelSettings(ctx, options), preset });
   let core = !saved && sameSession && previous.home === home && previous.head.run === run ? previous.core : open(run);
-  let data = batch(sdk, ctx, core), edit = saved?.edit, commit = saved?.commit;
-  if (source && (!saved || !verified(core, saved, data.records, saved, match?.before))) {
+  let data = batch(sdk, ctx, core), edit = saved?.edit ?? inherited?.edit, commit = saved?.commit ?? inherited?.commit;
+  if (source && (!saved || !verified(core, saved, data, saved, match?.revised))) {
     saved = undefined;
     edit = commit = undefined;
     let archive = run;
@@ -325,14 +393,15 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
     // Only sealed versions can exclude the abandoned suffix. A fork can refer back to an older run.
     for (let point: Head | undefined = source; point; point = earlier(home, point)) {
       const proof = editPrefix(point, sm);
-      if (!proof || !point.commit) continue;
+      const sealed = proof?.edit.commit ?? point.commit;
+      if (!proof || !sealed) continue;
       if (archive !== point.run) {
         archive = point.run;
         core = open(archive);
         data = batch(sdk, ctx, core);
       }
-      if (!verified(core, point, data.records, proof.edit, proof.before, 'sealed')) continue;
-      const child = core.fork({ session, directory: join(home, run), workspace: ctx.cwd, point: { commit: point.commit } });
+      if (!verified(core, point, data, proof.edit, proof.revised, sealed)) continue;
+      const child = core.fork({ session, directory: join(home, run), workspace: ctx.cwd, point: { commit: sealed } });
       edit = proof.edit;
       commit = child.history().at(-1);
       break;
@@ -341,7 +410,7 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
     data = batch(sdk, ctx, core);
   }
   const state = { root, session, file, home, core };
-  const idsFrom = saved && !match?.before ? saved.idsFrom ?? null : data.records.length ? null : 0;
+  const idsFrom = saved && !match?.revised && !changedView(saved, data) ? saved.idsFrom ?? null : data.records.length ? null : 0;
   const current = publish(state, ctx, data, { run, owner, idsFrom, commit, edit }, match?.journal ?? journalStamp(sm)!);
   options.onCore?.(core);
   return { ...state, ...current, openedAt: current.length, checkBudget: current.length > 0 };
@@ -354,7 +423,7 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
     if (!pending && state.retry && matchesRetry(state, sm, batch(sdk, ctx, state.core, state.retry.id))) return state;
     return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
   }
-  let receipt: number | undefined;
+  let receipt: number | undefined, found = false;
   if (pending) {
     // A tool can write to core before its outcome enters the journal.
     let i = pending.index + 1;
@@ -369,7 +438,8 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
         return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
       return state;
     }
-    if (pending.name === 'penro_replace') {
+    if (pending.name === 'penro_find') found = !result.isError && result.details?.status === 'context_lookup';
+    else if (pending.name === 'penro_replace') {
       const commit = state.core.history().at(-1);
       if (commit && commit !== state.head.commit) {
         if (result.isError || result.details?.commit !== commit || result.details.status !== 'replaced')
@@ -379,21 +449,19 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
     }
   }
   if (!compact && state.length === branch.length && state.model === ctx.model) return state;
-  const match = matchJournal(sm, pending?.journal ?? state.head.journal);
+  const match = matchJournal(sm, pending?.journal ?? state.head.journal, undefined, true);
   if (!match) return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
-  if (compact) {
-    const kept = state.records.findIndex(m => m.id === compact.firstKeptEntryId + ':0');
-    const prefixIds = kept > 0 ? state.records.slice(0, kept).map(m => m.id) : [];
-    state.core.nativeCompacted(compact.id && compact.summary && prefixIds.length
-      ? { key: compact.id + ':0', summary: compact.summary, prefixIds } : undefined);
-    if (state.head.idsFrom !== null) state.head.idsFrom = 0;
-  }
-  const data = batch(sdk, ctx, state.core);
-  const count = state.records.length;
-  if (!compact && (count > data.records.length ||
-      digest(data.records, count, match.before) !== (pending?.digest ?? state.head.digest)))
+  const data = batch(sdk, ctx, state.core, undefined, compact ? { entry: compact, previous: state.records } : undefined);
+  const count = state.records.length, changed = changedView(state.head, data);
+  if (!compact && !match.revised && !changed && (count > data.records.length ||
+      digest(data.records, count) !== (pending?.digest ?? state.head.digest)))
     return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
-  const prior = match.before ? { ...state.head, idsFrom: null } : state.head;
+  if (state.model !== ctx.model || changed && !compact) state.checkBudget = true;
+  let idsFrom = state.head.idsFrom;
+  if (found) idsFrom ??= data.records.length;
+  else if (compact && idsFrom !== null) idsFrom = 0;
+  else if (changed || match.revised) idsFrom = null;
+  const prior = idsFrom === state.head.idsFrom ? state.head : { ...state.head, idsFrom };
   let publication: Publication | undefined;
   if (receipt !== undefined && !compact) {
     const id = branch[receipt].id + ':0';
@@ -422,9 +490,13 @@ export function pending(sdk: Host, ctx: Host, state: OmpSession, id: string, nam
     journal = retry.journal;
     prefixDigest = digest(data.records, state.records.length);
     state.retry = undefined;
-  } else if (index < state.openedAt || data.records.length < state.head.count ||
-      digest(data.records, state.head.count) !== state.head.digest || !journalStamp(ctx.sessionManager, journal, journal.length))
-    throw Error('Stale Penro call. Run penro_find again.');
+  } else {
+    const changed = changedView(state.head, data);
+    if (index < state.openedAt || !journalStamp(ctx.sessionManager, journal, journal.length, true) ||
+        !changed && (data.records.length < state.head.count || digest(data.records, state.head.count) !== state.head.digest))
+      throw Error('Stale Penro call. Run penro_find again.');
+    if (changed && name === 'penro_replace') throw Error('History changed. Run penro_find again.');
+  }
   if (!data.callId) throw Error(`Run ${name} as a recorded tool call.`);
   state.unpublished = { index, row: branch[index], id, name, journal, digest: prefixDigest };
   state.core.sync(editable(data));

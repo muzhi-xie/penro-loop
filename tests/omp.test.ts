@@ -19,18 +19,30 @@ async function host(t: TestContext, options: PiOptions = {}) {
   const hooks: Record<string, Function> = {}, branch: Host[] = [], tools = ['penro_find', 'penro_replace'];
   const registered: Record<string, Host> = {};
   const header: Host = { id: 'one', timestamp: 'initial' };
+  const getReadableCompactionEntry = (path: Host[], model?: Host) => path.findLast(row => {
+    const remote = row.preserveData?.openaiRemoteCompaction;
+    return row.type === 'compaction' && (!model || !remote || remote.provider === model.provider);
+  }) ?? null;
   const sm = {
     bodyRevision: 0,
     getSessionId: () => header.id,
     getHeader: () => header,
     getSessionFile: (): string | undefined => join(workspace, header.id + '.jsonl'),
     getModelBranchView: () => branch,
-    buildSessionContext({ inFlightToolCallIds }: { inFlightToolCallIds?: Set<string> } = {}) {
+    buildSessionContext({ model, inFlightToolCallIds }: { model?: Host; inFlightToolCallIds?: Set<string> } = {}) {
       const path = branch.slice(branch.findLastIndex(r => r.type === 'reset_boundary') + 1);
-      const saved = path.findLast(r => r.type === 'compaction');
-      const start = saved ? path.findIndex(r => r.id === saved.firstKeptEntryId) : 0;
+      const saved = getReadableCompactionEntry(path, model);
+      const remote = saved?.preserveData?.openaiRemoteCompaction;
+      const start = remote ? path.findIndex(r => r.id === saved!.providerReplayThroughEntryId) + 1
+        : saved ? path.findIndex(r => r.id === saved.firstKeptEntryId) : 0;
       const messages: Host[] = path.slice(start).filter(r => r.message).map(r => r.message);
-      if (saved) messages.unshift({ role: 'compactionSummary', summary: saved.summary, providerPayload: saved.providerPayload });
+      if (saved?.details?.kind === 'experimental-context-rollover') {
+        const prompts = path.slice(0, start).filter(r => r.message?.role === 'user');
+        messages.unshift(...prompts.slice(prompts.findLastIndex(r => !r.message.steering)).map(r => r.message));
+      }
+      if (saved) messages.unshift({ role: 'compactionSummary', summary: saved.summary, providerPayload: remote
+        ? { type: 'openaiResponsesHistory', provider: remote.provider, items: remote.replacementHistory }
+        : saved.providerPayload });
       const last = messages.at(-1);
       if (last?.stopReason === 'toolUse' && !inFlightToolCallIds) messages.pop();
       return { messages };
@@ -46,7 +58,7 @@ async function host(t: TestContext, options: PiOptions = {}) {
     async forceHeadFold() { await setImmediate(); wire.tools = Object.values(registered); } };
   const open = async () => {
     createOmpExtension({ ...options, onCore(c) { core = c; } })({
-      pi: { isUserWrittenPrompt: (m: Host) => m.attribution === 'user',
+      pi: { getReadableCompactionEntry, isUserWrittenPrompt: (m: Host) => m.attribution === 'user',
         AgentRegistry: { global: () => ({ get: () => ({ session: live }) }) } },
       on: (name: string, fn: Function) => { hooks[name] = fn; },
       getActiveTools: () => tools,
@@ -62,7 +74,7 @@ async function host(t: TestContext, options: PiOptions = {}) {
     return message;
   };
   const view = async () => {
-    const event = structuredClone(sm.buildSessionContext());
+    const event = structuredClone(sm.buildSessionContext({ model: ctx.model }));
     return ((await fire('context', event)) ?? event).messages as Host[];
   };
   const execute = (name: ToolName, args: Host) => registered[name].execute('wire', args, null, null, ctx);
@@ -255,13 +267,26 @@ for (const kind of ['tree', 'clear']) {
   });
 }
 
-async function repeatedRead(t: TestContext) {
-  const h = await host(t);
+function shakeView(h: PlanHost) {
   const raw = new Map<string, Host>();
   const getEntry = (id: string) => raw.get(id) ?? h.branch.find(row => row.id === id && row.type !== 'custom');
   const getBranchView = () => h.branch.filter(row => row.type !== 'custom' || raw.has(row.id))
     .map(row => raw.get(row.id) ?? row);
   Object.assign(h.sm, { getEntry, getBranchView, getBranch: getBranchView });
+  return (index: number, op: Host, patch: Host, withDelta = true) => {
+    const old = h.branch[index];
+    const data = { at: 100, ops: [{ entryId: old.id, ...op }] };
+    const delta = { type: 'custom', id: 'delta', customType: 'shake-delta-v1', data };
+    raw.set(old.id, old);
+    if (withDelta) raw.set(delta.id, delta);
+    h.branch[index] = { ...old, message: { ...old.message, ...patch } };
+    h.branch.push({ ...delta, customType: 'shake-delta-v1:applied', data: undefined });
+    return data.ops[0] as Host;
+  };
+}
+
+async function repeatedRead(t: TestContext) {
+  const h = await host(t), shake = shakeView(h);
   const input = { path: 'report.txt' };
   const read = async (id: string, text: string) => {
     const message = h.push('assistant', [{ type: 'toolCall', name: 'read', id, arguments: input }],
@@ -279,16 +304,8 @@ async function repeatedRead(t: TestContext) {
   await h.replace();
   const second = await read('second', 'updated report ' + 'data '.repeat(100));
   const notice = 'Superseded by a later read of report.txt';
-  const prune = (withDelta = true) => {
-    const at = 100;
-    const op = { kind: 'prune', entryId: old.id, toolCallId: 'first', notice };
-    const delta = { type: 'custom', id: 'delta', customType: 'shake-delta-v1', data: { at, ops: [op] } };
-    raw.set(old.id, old);
-    if (withDelta) raw.set(delta.id, delta);
-    h.branch[index] = { ...old, message: { ...old.message, content: [{ type: 'text', text: notice }], prunedAt: at } };
-    h.branch.push({ ...delta, customType: 'shake-delta-v1:applied', data: undefined });
-    return op;
-  };
+  const prune = (withDelta = true) => shake(index, { kind: 'prune', toolCallId: 'first', notice },
+    { content: [{ type: 'text', text: notice }], prunedAt: 100 }, withDelta);
   return { ...h, old, second, prune, notice };
 }
 
@@ -378,6 +395,45 @@ for (const change of ['changed hidden original', 'rewritten source', 'conflictin
     const messages = await h.view();
     assert.ok(!hasSummary(messages));
     assert.doesNotMatch(JSON.stringify(messages), /penro_receipt/);
+  });
+}
+
+for (const kind of ['images', 'elide']) {
+  test(`/shake ${kind} keeps unrelated edits on restart, but not over a rewritten original`, async t => {
+    const h = await host(t), shake = shakeView(h);
+    const image = { type: 'image', mimeType: 'image/png', data: 'YWJj' };
+    const caption = { type: 'text', text: 'inspect this' }, source = 'old evidence '.repeat(80);
+    const index = h.branch.length;
+    if (kind === 'images') h.push('user', [caption, image]);
+    else h.push('assistant', [{ type: 'text', text: source }]);
+    const old = h.branch[index];
+    h.push('user', 'continue');
+    await h.fire('agent_end');
+    const [a, b] = h.core().view();
+    await h.call('penro_replace', { changes: [edit(a.id), edit(b.id, null)] });
+    const archive = h.core().archive;
+    if (kind === 'images') shake(index, { kind }, { content: [caption], shakeRewriteAt: 100 });
+    else {
+      const replacement = '[elided]'; // Digest below is Bun.hash.wyhash(source, 0n) in hex.
+      shake(index, { kind: 'prose', blockIndex: 0, start: 0, end: source.length, tokens: 240,
+        digest: '8b3e3495e968f6af', level: 'elide', replacement, replacementTokens: 4 },
+        { content: [{ type: 'text', text: replacement }], shakeRewriteAt: 100, elidedOutputTokens: 236 });
+    }
+    await h.fire('agent_start');
+    for (const reopen of [false, true]) {
+      if (reopen) await h.open();
+      const messages = await h.view();
+      assert.ok(hasSummary(messages));
+      assert.doesNotMatch(JSON.stringify(messages), /original-only marker|old evidence|YWJj/);
+      assert.ok(messages.some(m => m.timestamp === old.message.timestamp &&
+        m.content[0].text === (kind === 'images' ? caption.text : '[elided]')));
+      assert.match(messages.at(-1)!.content, /penro_receipt/);
+    }
+    if (kind === 'images') image.data = 'ZGVm';
+    else old.message.content[0].text = 'other evidence';
+    await h.open();
+    assert.notEqual(h.core().archive, archive);
+    assert.match(JSON.stringify(await h.view()), /original-only marker/);
   });
 }
 
@@ -597,6 +653,23 @@ test('a live idle whole-session /fork copies the edit and receipt but isolates c
   await h.open();
   assert.equal(h.core().archive, parent);
   assert.deepEqual(await h.view(), original);
+});
+
+test('a whole fork can rewind to its inherited receipt and revisit the same leaf', async t => {
+  const h = await host(t);
+  await h.replace();
+  const newLeafId = h.branch.at(-1)!.id, expected = await h.view();
+  h.push('user', 'later prompt');
+  await h.fire('agent_end');
+  await h.fork();
+  const oldLeafId = h.branch.pop()!.id;
+  h.sm.bodyRevision++;
+  await h.fire('session_tree', { oldLeafId, newLeafId });
+  assert.deepEqual(await h.view(), expected);
+  await h.fire('session_tree', { oldLeafId: newLeafId, newLeafId });
+  assert.deepEqual(await h.view(), expected);
+  await h.open();
+  assert.deepEqual(await h.view(), expected);
 });
 
 for (const kind of ['entry', 'older entry', 'filtered', 'rewritten', 'cold', 'busy', 'unpublished']) {
@@ -1035,6 +1108,27 @@ test('offline ID reuse stays blocked through an error and F5 until a fresh find 
   assert.equal((await h.view())[1].content, 'current');
 });
 
+test('a failed find result cannot authorize reused IDs on reopen', async t => {
+  const h = await host(t), id = h.core().view()[1].id;
+  h.branch[1].message.content = 'changed while away';
+  await h.open();
+  const args = { queries: ['changed while away'] };
+  const message = h.push('assistant', [{ type: 'toolCall', name: 'penro_find', id: 'wire', arguments: args }],
+    { stopReason: 'toolUse' });
+  h.fire('assistant_message', { message });
+  h.fire('message_end', { message: structuredClone(message) });
+  const result = await h.execute('penro_find', args);
+  assert.ok(result.content[0].text.includes(id));
+  const failed = { toolCallId: 'wire', toolName: 'penro_find', isError: true, content: [{ type: 'text', text: 'failed' }] };
+  await h.fire('tool_result', { ...failed, input: args });
+  const receipt = h.push('toolResult', failed.content, failed);
+  await h.fire('turn_end', { message, toolResults: [receipt] });
+  await h.fire('agent_end');
+  await h.open();
+  await assert.rejects(h.call('penro_replace', { changes: [edit(id, null)] }), /penro_find/);
+  assert.equal((await h.view())[1].content, 'changed while away');
+});
+
 test('a new map authorizes the next call, not a retry from before the map', async t => {
   const h = await host(t);
   h.branch[1].message.content = 'updated source ' + 'evidence '.repeat(12000);
@@ -1068,6 +1162,134 @@ test('native compaction preserves the provider envelope and links the original p
   assert.equal(native.text, saved.summary);
   assert.deepEqual(h.core().sources(native.id).map(m => m.id), ['m1:0', 'm2:0']);
   await assert.rejects(h.call('penro_replace', { changes: [edit(native.id, null)] }), /native summary/);
+});
+
+test('an append after a local cut leaves the evicted assistant body cold', async t => {
+  const h = await host(t);
+  const saved = { id: 'cold', type: 'compaction', firstKeptEntryId: 'm3', summary: 'local summary' };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  const old = h.branch[1].message, original = old.content;
+  let reads = 0;
+  Object.defineProperty(old, 'content', { get() { reads++; return original; } });
+  h.push('assistant', 'answer after cut');
+  h.push('user', 'next request');
+  await h.fire('agent_end');
+  const messages = await h.view();
+  assert.equal(messages.at(-1)!.content, 'next request');
+  assert.equal(reads, 0);
+});
+
+test('rollover replays the original request and cancellation before the retained tail', async t => {
+  const h = await host(t);
+  const request = h.branch[2].message;
+  h.push('assistant', 'intermediate work');
+  const cancel = h.push('user', 'stop the deployment', { steering: true, attribution: 'user' });
+  const tail = h.push('assistant', 'stopped');
+  await h.fire('agent_end');
+  const saved = { id: 'cut', type: 'compaction', summary: 'notebook', firstKeptEntryId: h.branch.at(-1)!.id,
+    details: { kind: 'experimental-context-rollover' } };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  const expected = [h.sm.buildSessionContext().messages[0], request, cancel, tail];
+  assert.deepEqual(await h.view(), expected);
+  await h.open();
+  assert.deepEqual(await h.view(), expected);
+});
+
+test('a cut at a hidden notice splits the fold before its user, including in a whole fork', async t => {
+  const h = await host(t);
+  const notice = h.push('custom', 'agent selected', { customType: 'session-agent-notice', display: false });
+  const firstKeptEntryId = h.branch.at(-1)!.id;
+  const kept = h.push('user', 'retained request');
+  h.push('assistant', 'answer');
+  h.push('user', 'continue');
+  await h.fire('agent_end');
+  const [, a, , b] = h.core().view();
+  await h.call('penro_replace', { changes: [{ ...edit(a.id), end_id: b.id }] });
+  assert.ok(hasSummary(await h.view()));
+  const saved = { id: 'cut', type: 'compaction', summary: 'native', firstKeptEntryId };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  for (const stage of ['parent', 'fork', 'reopen']) {
+    if (stage === 'fork') await h.fork();
+    if (stage === 'reopen') await h.open();
+    const messages = await h.view();
+    assert.deepEqual(messages.slice(0, 3), [h.sm.buildSessionContext().messages[0], notice, kept]);
+    assert.doesNotMatch(JSON.stringify(messages), /original-only marker|blue sample/);
+    assert.match(messages.at(-1)!.content, /penro_receipt/);
+  }
+});
+
+test('remote replay follows the model, including a late model change on resume', async t => {
+  const h = await host(t);
+  const openai = { ...h.ctx.model, provider: 'openai' };
+  const other = { ...openai, id: 'claude', api: 'anthropic-messages', provider: 'anthropic' };
+  h.ctx.model = openai;
+  const saved = { id: 'remote', type: 'compaction', firstKeptEntryId: '', providerReplayThroughEntryId: 'm2',
+    summary: 'provider summary', preserveData: { openaiRemoteCompaction: { provider: 'openai',
+      replacementHistory: [{ type: 'compaction', encrypted_content: 'opaque' }] } } };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  h.push('assistant', 'later evidence');
+  h.push('user', 'continue');
+  const hits = await h.call('penro_find', { queries: ['later evidence'] });
+  await h.call('penro_replace', { changes: [edit(hits.content[0].text.split('\n')[1].split(' | ')[0])] });
+  await h.fire('agent_end');
+  const archive = h.core().archive, compact = await h.view();
+  assert.deepEqual(compact.slice(0, 2), h.sm.buildSessionContext({ model: openai }).messages.slice(0, 2));
+  assert.ok(hasSummary(compact));
+  assert.doesNotMatch(JSON.stringify(compact), /original-only marker/);
+  h.ctx.model = other;
+  await h.fire('agent_start');
+  const expanded = await h.view();
+  assert.deepEqual(expanded.slice(0, 3), h.branch.slice(0, 3).map(row => row.message));
+  assert.deepEqual(expanded.slice(3), compact.slice(2));
+  h.ctx.model = openai;
+  await h.fire('agent_start');
+  assert.deepEqual(await h.view(), compact);
+  await h.fire('agent_end');
+
+  const rows = h.branch.splice(0);
+  h.header.id = 'other';
+  h.ctx.model = other;
+  await h.fire('session_switch', { reason: 'new' });
+  const previousSessionFile = h.sm.getSessionFile();
+  h.header.id = 'one';
+  h.branch.push(...rows);
+  await h.fire('session_switch', { reason: 'resume', previousSessionFile });
+  h.ctx.model = openai;
+  await h.fire('agent_start');
+  assert.equal(h.core().archive, archive);
+  assert.deepEqual(await h.view(), compact);
+  await h.open();
+  assert.deepEqual(await h.view(), compact);
+});
+
+test('a remote cut shows only the retained source of a fold until the reader can see both', async t => {
+  const h = await host(t);
+  const [a, b] = h.core().view();
+  await h.call('penro_replace', { changes: [{ ...edit(a.id), end_id: b.id }] });
+  const full = await h.view();
+  assert.ok(hasSummary(full));
+  const reader = { ...h.ctx.model, provider: 'openai' };
+  h.ctx.model = reader;
+  const saved = { id: 'provider', type: 'compaction', firstKeptEntryId: '', providerReplayThroughEntryId: 'm1',
+    summary: 'only the first message', preserveData: { openaiRemoteCompaction: { provider: 'openai',
+      replacementHistory: [{ type: 'compaction', encrypted_content: 'opaque' }] } } };
+  h.branch.push(saved);
+  await h.fire('session_compact', { compactionEntry: saved });
+  const partial = await h.view();
+  assert.equal(partial[0].role, 'compactionSummary');
+  assert.deepEqual(partial[1], h.branch[1].message);
+  assert.ok(!hasSummary(partial));
+  assert.match(partial.at(-1)!.content, /penro_receipt/);
+  h.ctx.model = { ...reader, provider: 'anthropic', api: 'anthropic-messages' };
+  await h.open();
+  assert.deepEqual(await h.view(), full);
+  h.ctx.model = reader;
+  await h.fire('agent_start');
+  assert.deepEqual(await h.view(), partial);
 });
 
 test('a whole fork immediately after native compaction through A keeps B and the link to A on reopen', async t => {
@@ -1208,9 +1430,9 @@ test('restored raw history ignores an old usage anchor and counts current non-me
   const h = await host(t, { tokenEstimator: text => text.length });
   await h.open();
   let aborted = 0;
-  const overhead = { systemPromptTokens: 100, systemToolsTokens: 200, systemContextTokens: 0,
-    instructionFilesTokens: 0, skillsTokens: 0 };
-  h.ctx.getContextBreakdown = async () => ({ ...overhead, thresholdTokens: 1000, usedTokens: 20 });
+  const categories = [{ id: 'systemPrompt', tokens: 100 }, { id: 'systemTools', tokens: 200 },
+    { id: 'messages', tokens: 90000 }];
+  h.ctx.getContextBreakdown = async () => ({ categories, thresholdTokens: 1000, usedTokens: 20 });
   h.ctx.abort = () => aborted++;
   h.ctx.isIdle = () => true;
   assert.equal((await h.view()).length, 3);
@@ -1218,26 +1440,29 @@ test('restored raw history ignores an old usage anchor and counts current non-me
   h.ctx.isIdle = () => false;
   assert.deepEqual(await h.view(), []);
   assert.equal(aborted, 1);
-  h.ctx.getContextBreakdown = async () => ({ ...overhead, thresholdTokens: 2000, usedTokens: 91000 });
+  h.ctx.getContextBreakdown = async () => ({ categories, thresholdTokens: 2000, usedTokens: 91000 });
   assert.equal((await h.view()).at(-1)!.content, 'current');
 });
 
-test('a prompt appended after agent_start is still subject to the restored history budget', async t => {
-  const h = await host(t, { tokenEstimator: text => text.length });
-  await h.open();
-  const prompt = 'new foreground request '.repeat(20);
-  await h.fire('before_agent_start', { systemPrompt: [], prompt });
-  await h.fire('agent_start');
-  h.push('user', prompt, { attribution: 'user' });
-  let aborted = false;
-  h.ctx.abort = () => { aborted = true; };
-  h.ctx.getContextBreakdown = async () => ({
-    thresholdTokens: 1000, usedTokens: 20, systemPromptTokens: 0, systemToolsTokens: 0, systemContextTokens: 0,
-    instructionFilesTokens: 0, skillsTokens: 0,
+for (const preview of [false, true]) {
+  test(`a prompt appended after agent_start is checked against the restored budget (busy preview=${preview})`, async t => {
+    const h = await host(t, { tokenEstimator: text => text.length });
+    await h.open();
+    const prompt = 'new foreground request '.repeat(20);
+    await h.fire('before_agent_start', { systemPrompt: [], prompt });
+    await h.fire('agent_start');
+    h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 1000, usedTokens: 20, categories: [] });
+    let aborted = false;
+    h.ctx.abort = () => { aborted = true; };
+    if (preview) {
+      assert.equal((await h.view()).at(-1)!.content, 'current');
+      assert.ok(!aborted);
+    }
+    h.push('user', prompt, { attribution: 'user' });
+    assert.deepEqual(await h.view(), []);
+    assert.ok(aborted);
   });
-  assert.deepEqual(await h.view(), []);
-  assert.ok(aborted);
-});
+}
 
 function checkGuidance(text: string) {
   assert.match(text, /\bpenro_find\b/);

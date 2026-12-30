@@ -75,20 +75,27 @@ export function createOmpExtension(options: PiOptions = {}) {
     const sideReminders = new Set<string>();
     let active: OmpSession | undefined, owner: Host | undefined, unregister: (() => void) | undefined;
     let notice: string | undefined, prepared: string | undefined, instructions: ReturnType<typeof pendingNotice>;
-    let response: { key: string; advancing?: Promise<void> } | undefined;
+    let response: string | undefined, advancing: Promise<void> | undefined;
+    let checked: OmpSession | undefined, advertised: OmpSession | undefined;
     const current = (ctx: Host) => !!active && ctx.agent === owner && active.session === ctx.sessionManager.getSessionId() &&
       active.file === ctx.sessionManager.getSessionFile();
     const enabled = (ctx: Host, name = 'penro_replace') =>
       ctx.model?.api !== 'cursor-agent' && pi.getActiveTools().includes(name);
 
+    function liveSession(ctx: Host) {
+      const session = sdk.AgentRegistry?.global().get(ctx.agent.id)?.session;
+      return session?.sessionManager === ctx.sessionManager ? session : undefined;
+    }
     function clearTurn() {
-      notice = instructions = prepared = response = undefined;
+      notice = instructions = prepared = response = advancing = checked = advertised = undefined;
       display.noticeKind = '';
       sideReminders.clear();
     }
-    function dispose() {
+    function dispose(ctx: Host) {
       try { unregister?.(); } catch { /* Starline is optional. */ }
       unregister = undefined;
+      ctx.ui?.setStatus?.('penro-loop', undefined);
+      ctx.ui?.setWidget?.('penro-loop', undefined);
     }
     async function openSettings(ctx: Host, anchor?: unknown) {
       if (!active || !current(ctx)) return;
@@ -111,15 +118,16 @@ export function createOmpExtension(options: PiOptions = {}) {
     }
     async function open(event: Host, ctx: Host) {
       if (owner && owner !== ctx.agent) return;
-      const sm = ctx.sessionManager, id = sm.getSessionId(), previous = active;
+      const sm = ctx.sessionManager, id = sm.getSessionId(), file = sm.getSessionFile(), previous = active;
       active = undefined;
       owner = ctx.agent;
       clearTurn();
       replies.clear();
-      dispose();
-      if (sm.isOwnedElsewhere?.()) return;
+      dispose(ctx);
+      // OMP emits resume with the new journal but still the outgoing session's model.
+      if (sm.isOwnedElsewhere?.() || event.type === 'session_switch' && event.reason === 'resume') return;
       const root = options.agentDir ?? await agentDirectory(sdk, ctx);
-      if (owner !== ctx.agent || id !== sm.getSessionId() || active) return;
+      if (owner !== ctx.agent || id !== sm.getSessionId() || file !== sm.getSessionFile() || active) return;
       active = start(sdk, ctx, options, root, event, previous);
       display.action = '';
       try { display.prefs = loadPreferences(join(root, 'penro-loop.json')); } catch { display.prefs = defaults; }
@@ -131,15 +139,18 @@ export function createOmpExtension(options: PiOptions = {}) {
     }
     for (const name of ['session_start', 'session_switch', 'session_branch', 'session_tree', 'session_clear'])
       pi.on(name, open);
+    pi.on('session_before_switch', (event: Host, ctx: Host) => {
+      // A whole-session fork may be the first operation after resume.
+      if (event.reason === 'fork' && ctx.isIdle() && owner === ctx.agent && !active)
+        return open({ type: 'session_switch' }, ctx);
+    });
     pi.on('session_shutdown', (_: Host, ctx: Host) => {
       if (owner !== ctx.agent || active && !current(ctx)) return;
       owner = undefined;
       active = undefined;
       clearTurn();
-      dispose();
+      dispose(ctx);
       display.panel = false;
-      ctx.ui?.setStatus?.('penro-loop', undefined);
-      ctx.ui?.setWidget?.('penro-loop', undefined);
     });
 
     async function advance(ctx: Host, newTurn = false) {
@@ -152,16 +163,16 @@ export function createOmpExtension(options: PiOptions = {}) {
       active = sync(sdk, ctx, state, options);
       const core = active.core;
       core.updateModel(modelSettings(ctx, options, threshold));
-      instructions = undefined;
+      instructions = checked = advertised = undefined;
       notice = enabled(ctx) ? core.buildTransientNotice(newTurn) : undefined;
       display.noticeKind = noticeKind(notice);
       refresh(ctx, core, display);
     }
     pi.on('before_agent_start', async (event: Host, ctx: Host) => {
       if (owner !== ctx.agent || event.reason === 'revive') return;
-      response = instructions = undefined;
+      response = advancing = instructions = undefined;
       const prompt = event.prompt ?? '';
-      if (prepared !== prompt || !current(ctx) || active && stale(active, ctx.sessionManager)) {
+      if (prepared !== prompt || !current(ctx) || active?.model !== ctx.model || active && stale(active, ctx.sessionManager)) {
         await advance(ctx, true);
         if (current(ctx)) prepared = prompt;
       }
@@ -173,8 +184,14 @@ export function createOmpExtension(options: PiOptions = {}) {
     });
     pi.on('agent_start', async (_: Host, ctx: Host) => {
       if (owner !== ctx.agent) return;
-      if (prepared === undefined) await advance(ctx);
+      if (prepared === undefined || active?.model !== ctx.model) await (advancing = advance(ctx));
       prepared = undefined;
+    });
+    pi.on('turn_start', async (_: Host, ctx: Host) => {
+      // A tool continuation can switch models without another agent_start.
+      if (!active || !current(ctx) || active.model === ctx.model) return;
+      if (advancing) await advancing;
+      if (active && current(ctx) && active.model !== ctx.model) await (advancing = advance(ctx));
     });
     pi.on('context', async ({ messages: request }: { messages: Host[] }, ctx: Host) => {
       if (!active || !current(ctx)) return;
@@ -188,29 +205,33 @@ export function createOmpExtension(options: PiOptions = {}) {
         return { messages: preview(sdk, ctx, active, request.slice(0, at)).messages.concat(request.slice(at)) };
       }
       if (steering(request, sm)) return;
-      if (ctx.isIdle() || request.length < active.records.length)
+      const session = liveSession(ctx);
+      // During prompt preparation isIdle() is already false, but the agent loop hasn't started.
+      if (ctx.isIdle() || session?.isCompacting || session?.agent.state?.isStreaming === false ||
+          active.model === ctx.model && request.length < active.records.length)
         return { messages: preview(sdk, ctx, active, request).messages };
-      // Queued turn_end can run either side of the next foreground projection.
-      const tail = request.at(-1);
-      if (!stale(active, sm) && response && (response.advancing || tail?.role === 'toolResult' ||
-          tail?.stopDetails?.type === 'pause_turn' || tail?.attribution === 'agent' && (tail.role === 'custom' || tail.role === 'user')))
-        await (response.advancing ??= advance(ctx));
-      if (active && current(ctx) && !stale(active, sm) && active.model !== ctx.model) await advance(ctx);
+      // A queued turn_end may trail its request. Only advance a matching foreground reply.
+      if (advancing) await advancing;
+      else if (response && active.model === ctx.model && !stale(active, sm)) {
+        const tail = request.at(-1);
+        if (tail?.role === 'toolResult' || tail?.stopDetails?.type === 'pause_turn' ||
+            tail?.attribution === 'agent' && (tail.role === 'custom' || tail.role === 'user')) {
+          const reply = request.findLast(m => m.role === 'assistant');
+          if (reply?.usage && keyFor(reply) === response) await (advancing = advance(ctx));
+        }
+      }
       if (!active || !current(ctx)) return;
-      const state = active, core = state.core;
-      const projected = stale(state, sm) || state.unpublished || state.length !== sm.getModelBranchView().length
+      const state = active, core = state.core, changed = state.model !== ctx.model;
+      const projected = changed || stale(state, sm) || state.unpublished || state.length !== sm.getModelBranchView().length
         ? preview(sdk, ctx, state, request) : undefined;
       const messages = projected?.messages ?? state.render(request);
-      if (state.checkBudget || projected?.verified === false) {
+      if (state.checkBudget || changed || projected?.verified === false) {
         const breakdown = await ctx.getContextBreakdown();
         if (active !== state || !current(ctx)) return;
         const { usableWindow } = modelSettings(ctx, options, breakdown?.thresholdTokens);
-        const overhead = [breakdown?.systemPromptTokens, breakdown?.systemToolsTokens, breakdown?.systemContextTokens,
-          breakdown?.instructionFilesTokens, breakdown?.skillsTokens];
-        const nonMessage = overhead.every(Number.isFinite)
-          ? overhead.reduce((sum, value) => sum + value, 0) : overheadMargin(usableWindow);
-        const session = sdk.AgentRegistry?.global().get(ctx.agent.id)?.session;
-        const tokenizer = session?.sessionManager === sm ? session.agent.tokenizer : undefined;
+        const nonMessage = breakdown?.categories?.reduce((sum: number, { id, tokens }: Host) =>
+          id === 'messages' ? sum : sum + tokens, 0) ?? overheadMargin(usableWindow);
+        const tokenizer = session?.agent.tokenizer;
         const estimate = options.tokenEstimator ?? estimateTextTokens;
         const tokens = nonMessage + (!options.tokenEstimator && tokenizer?.countMessages
           ? tokenizer.countMessages(messages)
@@ -220,9 +241,9 @@ export function createOmpExtension(options: PiOptions = {}) {
           ctx.abort();
           return { messages: [] };
         }
-        if (projected?.verified !== false) state.checkBudget = false;
+        if (!changed && projected?.verified !== false) checked = state;
       }
-      if (state.unpublished || projected?.verified === false || !notice || !enabled(ctx)) return { messages };
+      if (changed || state.unpublished || projected?.verified === false || !notice || !enabled(ctx)) return { messages };
       const canFind = enabled(ctx, 'penro_find');
       if (usesOpenAIResponsesInstructionsNotice(ctx.model)) {
         instructions = pendingNotice(sdk, ctx, core, messages, notice, core.status().requests);
@@ -230,8 +251,9 @@ export function createOmpExtension(options: PiOptions = {}) {
         if (instructions) instructions.instructionsText = ompNotice(instructions.instructionsText, canFind);
         return { messages };
       }
-      // A fresh foreground map advertises current IDs just like an explicit find.
-      saveSession(state, true);
+      // An unsynced suffix may just be a preview. Wait for the foreground reply.
+      if (projected) advertised = state;
+      else saveSession(state, true);
       const content = ompNotice(notice, canFind);
       return { messages: messages.concat({ role: 'user', attribution: 'agent', synthetic: true, content, timestamp: 0 }) };
     });
@@ -255,22 +277,26 @@ export function createOmpExtension(options: PiOptions = {}) {
         return;
       }
       if (event.type === 'assistant_message') replies.set(key, count + 1);
+      if (active.model === ctx.model) {
+        if (checked === active) active.checkBudget = false;
+        if (advertised === active && !stale(active, ctx.sessionManager)) saveSession(active, true);
+      }
       const measured = u.tokensMissing ? undefined : u.input_tokens ?? u.input + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
       const input = u.contextTokens ?? measured;
       if (Number.isSafeInteger(input)) active.core.recordUsage({ input, cost: u.cost?.total,
         cached: input === measured ? u.cacheRead ?? u.input_tokens_details?.cached_tokens : undefined,
         output: u.output ?? u.output_tokens ?? 0 });
       clearTurn();
-      response = { key };
+      response = key;
       refresh(ctx, active.core, display);
     }
     pi.on('assistant_message', assistant);
     pi.on('message_end', assistant);
     pi.on('turn_end', async (event: Host, ctx: Host) => {
       const m = event.message;
-      if (!current(ctx) || !m?.usage || response?.key !== keyFor(m)) return;
+      if (!current(ctx) || !m?.usage || response !== keyFor(m)) return;
       if (event.toolResults?.length || m.stopDetails?.type === 'pause_turn')
-        await (response.advancing ??= advance(ctx));
+        await (advancing ??= advance(ctx));
     });
     pi.on('session_compact', (event: Host, ctx: Host) => {
       if (!active || !current(ctx)) return;
@@ -307,6 +333,7 @@ export function createOmpExtension(options: PiOptions = {}) {
     pi.registerCommand('penro', {
       description: 'Penro Loop status, settings, panel on|off or preset latest|paper-v1|experimental',
       handler: async (args: string, ctx: Host) => {
+        if (!active && owner === ctx.agent) await open({ type: 'session_switch' }, ctx);
         if (!active || !current(ctx)) throw Error('No writable Penro session.');
         const cmd = args.trim();
         if (cmd === 'settings') return openSettings(ctx);
@@ -325,7 +352,10 @@ export function createOmpExtension(options: PiOptions = {}) {
         throw Error(`Expected only ${field} for ${name}.`);
       const { key, wire, message } = pending(sdk, ctx, active, id, name);
       // A retried tool has no assistant_message event, but its result still needs projection.
-      if (!response && message.usage) response = { key: keyFor(message) };
+      if (!response && message.usage) {
+        response = keyFor(message);
+        advancing = undefined;
+      }
       return { state: active, key, wire };
     }
     pi.registerTool({
@@ -334,16 +364,14 @@ export function createOmpExtension(options: PiOptions = {}) {
       parameters: fields({ queries: { type: 'array', minItems: 1, maxItems: 8, items: literal } }),
       async execute(id: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
         const { state, key, wire } = begin(ctx, id, 'penro_find', args);
-        const hits = findResult(state.core, key, wire.queries);
-        saveSession(state, true);
-        return hits;
+        return findResult(state.core, key, wire.queries);
       },
     });
     let registeredExperimental: boolean | undefined;
     function applyPreset(ctx: Host): Promise<void> | undefined {
       const changed = registerReplace();
-      const session = sdk.AgentRegistry?.global().get(ctx.agent.id)?.session;
-      if (!session || session.sessionManager !== ctx.sessionManager) return;
+      const session = liveSession(ctx);
+      if (!session) return;
       // A warm head can outlive both a same-name registration and the process that sent it.
       const pinned = session.agent.wireTools?.tools.find((t: Host) => t.name === 'penro_replace');
       const item = pinned?.parameters.properties.changes?.items;

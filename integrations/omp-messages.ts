@@ -63,8 +63,8 @@ function crop(m: Host, keep?: Set<string>): Host {
   return { ...frame, content };
 }
 type Crop = { before: Host; after: Host; keep?: Set<string> };
-type Originals = Map<string, Host> & { crops?: Map<string, Crop>; companions?: Map<string, Host[]>; plans?: Set<string> };
-export type MessageBatch = { records: Message[]; originals: Originals; callId?: string; matched: number };
+type Originals = Map<string, Host> & { crops?: Map<string, Crop>; companions?: Map<string, Host[]>; protected?: Set<string> };
+export type MessageBatch = { records: Message[]; originals: Originals; callId?: string; matched: number; native?: Host };
 
 function add<K, T>(index: Map<K, T[]>, key: K, item: T) {
   const bucket = index.get(key);
@@ -110,44 +110,72 @@ function inlinePlan(m: Host, path: string) {
     : blocks(m).some(b => b.type === 'text' && typeof b.text === 'string' && matches(b.text));
 }
 
+function approvedProposal(m: Host, path: string) {
+  if (m.role !== 'toolResult' || m.isError) return false;
+  const commands = m.details?.toolCommands;
+  const details = m.toolName === 'propose' ? m.details : m.toolName === 'bash' && Array.isArray(commands)
+    ? commands.findLast(c => c.tool === 'propose' && c.mode === 'execute' && c.exitCode === 0)?.inner : undefined;
+  return details?.planFilePath === path && inlinePlan(m, path);
+}
+
+// RPC journals approval while propose is running; other hosts send a synthetic directive afterwards.
+function protectPlan(branch: Host[], approval: number, rows: (Host | undefined)[], originals: Originals) {
+  const path = approvalPath(branch[approval])!;
+  const visible = new Set(rows);
+  let inFlight = true, directive = false, proposal: Host | undefined;
+  for (let i = approval + 1; i < branch.length; i++) {
+    const row = branch[i], m = row.type === 'message' ? row.message : row;
+    if (m.role === 'assistant') inFlight = false;
+    if (!visible.has(row)) continue;
+    if ((m.role === 'custom' || row.type === 'custom_message') && m.customType === 'plan-mode-reference') {
+      if (!inlinePlan(m, path)) continue;
+    } else if (directive) continue;
+    else if (m.role === 'developer' && m.synthetic === true && inlinePlan(m, path)) directive = true;
+    else if (inFlight && approvedProposal(m, path)) {
+      proposal = m;
+      directive = true;
+      continue;
+    } else continue;
+    (originals.protected ??= new Set()).add(row.id + ':0');
+  }
+  return proposal;
+}
+
 // Native replay reuses persisted messages (or surviving blocks of a stripped assistant),
 // but reconstructs custom and branch-summary envelopes. Never assign IDs by context position.
 function persisted(branch: Host[], messages: Host[], originals: Originals) {
   const retained = new Set(messages);
   const rows = new Map<Host | string, Host[]>();
   const envelopes = byContent<Host>(row => [row]);
-  let path: string | undefined, candidates: Host[] | undefined;
+  let approval = -1, start = 0;
   for (let i = branch.length - 1; i >= 0; i--) {
     const row = branch[i];
-    if (row.type === 'reset_boundary') break;
-    if (!path) {
-      const m = row.type === 'message' ? row.message : row;
-      if (m.role === 'developer' && m.synthetic === true ||
-          (m.role === 'custom' || row.type === 'custom_message') && m.customType === 'plan-mode-reference')
-        (candidates ??= []).push(row);
-      else path = approvalPath(row);
+    if (row.type === 'reset_boundary') {
+      start = i + 1;
+      break;
     }
+    if (approval < 0 && approvalPath(row)) approval = i;
     if (row.type === 'message') {
-      const m = row.message;
-      add(rows, m, row);
-      if (m.role === 'assistant' && !retained.has(m) && calls(m).length)
-        for (const b of blocks(m)) if (b.type === 'toolCall' || b.type === 'text') add(rows, b, row);
+      if (retained.has(row.message)) add(rows, row.message, row);
     } else if (row.type === 'custom_message' && !row.excludeFromContext || row.type === 'branch_summary') {
       const role = row.type === 'custom_message' ? 'custom' : 'branchSummary';
       add(rows, `${Date.parse(row.timestamp)}:${role}:${row.customType ?? row.fromId ?? ''}`, row);
     }
   }
-  // The same path may be approved again. Only the directive and references after the last approval belong to it.
-  if (path && candidates) {
-    let directive = false;
-    for (const row of candidates.reverse()) {
-      const m = row.type === 'message' ? row.message : row;
-      if (directive && m.role === 'developer' || !inlinePlan(m, path)) continue;
-      if (m.role === 'developer') directive = true;
-      (originals.plans ??= new Set()).add(row.id + ':0');
-    }
+  // Only a rewritten assistant needs block identity. Reading every discarded assistant's
+  // content would pull OMP's cold history back into memory.
+  let rewritten: Set<number> | undefined;
+  for (const m of messages) {
+    if (m.role === 'assistant' && !rows.has(m)) (rewritten ??= new Set()).add(m.timestamp);
   }
-  return (m: Host) => {
+  if (rewritten) for (let i = branch.length - 1; i >= start; i--) {
+    const row = branch[i], m = row.message;
+    if (row.type !== 'message' || m.role !== 'assistant' || retained.has(m) || !rewritten.has(m.timestamp)) continue;
+    const content = blocks(m);
+    if (content.some(b => b.type === 'toolCall'))
+      for (const b of content) if (b.type === 'toolCall' || b.type === 'text') add(rows, b, row);
+  }
+  const resolved = messages.map(m => {
     const row = rows.get(m)?.pop();
     if (row) return row;
     if (m.role === 'assistant') {
@@ -163,7 +191,28 @@ function persisted(branch: Host[], messages: Host[], originals: Originals) {
       const bucket = envelopes(rows.get(key(m)), m), entry = bucket?.at(-1);
       if (entry && isDeepStrictEqual(entry.content ?? entry.summary, m.content ?? m.summary)) return bucket?.pop();
     }
-  };
+  });
+  return { rows: resolved, proposal: approval < 0 ? undefined : protectPlan(branch, approval, resolved, originals) };
+}
+
+function nativeCompaction(sdk: Host, ctx: Host, branch: Host[], messages: Host[]) {
+  const frame = messages[0];
+  if (frame?.role !== 'compactionSummary') return;
+  const selected = sdk.getReadableCompactionEntry?.(branch, ctx.model);
+  if (sdk.getReadableCompactionEntry && !selected) return;
+  let match: Host | undefined;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const row = branch[i];
+    if (row.type === 'reset_boundary') break;
+    if (row.type !== 'compaction' || selected && row !== selected || row.summary !== frame.summary) continue;
+    if (frame.timestamp !== undefined && row.timestamp !== undefined && new Date(row.timestamp).getTime() !== frame.timestamp ||
+        frame.tokensBefore !== undefined && row.tokensBefore !== undefined && row.tokensBefore !== frame.tokensBefore) continue;
+    if (selected) return row;
+    // Without the SDK selector, a repeated summary is not evidence for either boundary.
+    if (match) return;
+    match = row;
+  }
+  return match;
 }
 
 export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string, string>>, callId?: string): MessageBatch {
@@ -172,15 +221,19 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
   const last = callId && branch.findLast(e => e.type === 'message' && e.message.role === 'assistant');
   const batch = last ? calls(last.message) : [];
   const pending = batch.some(b => b.id === callId) ? last : undefined;
-  const { messages }: { messages: Host[] } = sm.buildSessionContext({
-    model: ctx.model, retainedMessageTokenBudget: retainedBudget(sdk, ctx),
-    inFlightToolCallIds: pending ? new Set(batch.map(b => b.id)) : undefined,
-  });
+  const session = ctx.agent?.id && sdk.AgentRegistry?.global?.()?.get?.(ctx.agent.id)?.session;
+  const view = session?.sessionManager === sm ? session.buildDisplaySessionContext?.(ctx.model) : undefined;
+  // /retry can re-run a recorded call before the agent reports it in flight.
+  const { messages }: { messages: Host[] } = view && (!pending || view.messages.includes(pending.message))
+    ? view : sm.buildSessionContext({
+      model: ctx.model, retainedMessageTokenBudget: retainedBudget(sdk, ctx),
+      inFlightToolCallIds: pending ? new Set(batch.map(b => b.id)) : undefined,
+    });
   const originals: Originals = new Map();
-  const rows = messages.map(persisted(branch, messages, originals));
+  const { rows, proposal } = persisted(branch, messages, originals);
   const records: Message[] = [];
   const results = new Map<Host, string>();
-  let verified: Host | undefined, matched = 0;
+  let verified: Host | undefined, matched = 0, protectedResults = 0;
   let scoped: string | undefined, stale: Host | undefined, group: Host[] | undefined, videoEnd = -1;
   for (const [i, m] of messages.entries()) {
     const prelude = group;
@@ -202,6 +255,10 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
     }
     const id = row.id + ':0';
     originals.set(id, m);
+    if (protectedResults) {
+      originals.protected!.add(id);
+      if (results.has(m)) protectedResults--;
+    }
     if (m === stale) continue;
     let frame = m;
     const prompt = task(sdk, m);
@@ -262,6 +319,11 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
         }
         return key;
       });
+      // Protect the entire contiguous exchange, including parallel calls and intervening notices.
+      if (proposal && results.has(proposal) && all.some(b => b.id === proposal.toolCallId && b.name === proposal.toolName)) {
+        (originals.protected ??= new Set()).add(id);
+        protectedResults = results.size;
+      }
       records.push(record);
       continue;
     }
@@ -277,7 +339,7 @@ export function canonical(sdk: Host, ctx: Host, receipts: Readonly<Record<string
     if (key) record.resultFor = key;
     records.push(record);
   }
-  return { records, originals, callId: scoped, matched };
+  return { records, originals, callId: scoped, matched, native: nativeCompaction(sdk, ctx, branch, messages) };
 }
 
 function synthetic(content: string, timestamp: number, historyRewriteAt: number) {
@@ -291,6 +353,13 @@ function key(m: Host, call?: Host) {
   }
   if (m.role === 'toolResult') return prefix + JSON.stringify([m.toolCallId, m.toolName, !!m.isError]);
   return prefix + (m.customType ?? m.fromId ?? '');
+}
+function withoutHistoryIndex(m: Host) {
+  const index = Object.getOwnPropertySymbols(m).find(k => k.description === 'agent.message.contextHistoryIndex');
+  if (!index) return m;
+  const copy = { ...m };
+  Reflect.deleteProperty(copy, index);
+  return copy;
 }
 function matches(m: Host, original: Host, change?: Crop) {
   if (m === original) return true;
@@ -307,7 +376,7 @@ function matches(m: Host, original: Host, change?: Crop) {
   }
   if (m.role === 'branchSummary') return m.summary === original.summary;
   if ('content' in m) return isDeepStrictEqual(m.content, original.content);
-  return isDeepStrictEqual(m, original);
+  return isDeepStrictEqual(withoutHistoryIndex(m), withoutHistoryIndex(original));
 }
 
 /** Compile once per sync. Requests may be clones, prefixes, or contain unsynced messages. */
@@ -324,8 +393,8 @@ export function projection(originals: Originals, nodes: Node[], sources: (id: st
         receipts.set(m.id, m.content);
     }
   }
-  // A pre-upgrade summary can still cite the plan alongside ordinary work.
-  if (originals.plans) for (const id of originals.plans) {
+  // An older summary can still cite protected messages alongside ordinary work.
+  if (originals.protected) for (const id of originals.protected) {
     if (originals.has(id)) active.add(id);
     summaries.delete(id);
   }

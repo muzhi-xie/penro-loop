@@ -35,7 +35,9 @@ OMP exposes two tools. `penro_find` takes `queries` (1–8 literal phrases) and 
 
 If you restrict tools, replace `penro_context` in the allowlist with `penro_find,penro_replace`. Existing summaries and receipts remain readable; retry a failed old-style call by asking the model to use the new tools. Cursor Direct and sessions without `penro_replace` can replay summaries but cannot make new edits.
 
-Penro leaves the current approved plan and its OMP recovery references intact, even after follow-up requests. They still count toward the input budget. Approving another plan makes the previous one eligible for compression. OMP controls which messages survive native compaction.
+Penro leaves the current approved plan and its OMP recovery references intact, even after follow-up requests. They still count toward the input budget. Approving another plan makes the previous one eligible for compression.
+
+OMP decides which messages the current model can read. Switching to a model that cannot replay a remote compaction can bring the original messages back into context. If OMP keeps only part of a Penro summary's sources, Penro shows the retained messages instead of that summary. A verified `/shake` can trim messages without removing unrelated Penro edits.
 
 Resuming restores Penro edits and receipts only when the saved history can be verified, including originals hidden by OMP native compaction. When you rewind or edit a prompt, Penro restores the most recent verified edit still on that path in a separate archive. Messages after that edit stay as OMP retained them. If no checkpoint matches, Penro uses the retained history without its edits. Clearing the session starts fresh. Old archives stay on disk. Use a fresh context map or `penro_find` before replacing again.
 
