@@ -30,6 +30,7 @@ export class Storage {
   private facts = new Map<string, Node>();
   private originals = new Map<string, string>();
   private saved = new Map<string, Version>();
+  private readonly forkSeeds = new Set<string>();
   private live: Live | undefined;
   private liveHistory: Live[] = [];
   private readonly historicalPrefixes = new Set<string>();
@@ -62,8 +63,20 @@ export class Storage {
     } else if (event.kind === 'original') this.originals.set(event.id, event.key);
     else if (event.kind === 'version') {
       this.saved.set(event.value.id, event.value);
+      const { id, meta } = event.value;
+      // A local seed snapshots the published counter; an edit advances it before publishing.
+      if (meta.origin && meta.nextId === this.live?.nextId)
+        this.forkSeeds.add(id);
       this.lastVersion = Math.max(this.lastVersion, Number(event.value.id.slice(1)));
     } else if (event.kind === 'adopt') {
+      // Copied ancestors arrive as version/adopt pairs before the first live projection.
+      // Only a fork starts a new origin; subsequent edits inherit its selected commit.
+      if (!this.live && event.version) {
+        const { parent, meta } = this.saved.get(event.version)!;
+        const parentOrigin = parent ? this.saved.get(parent)!.meta.origin : undefined;
+        if (meta.origin && (!parent || parentOrigin?.commit !== meta.origin.commit || parentOrigin?.through !== meta.origin.through))
+          this.forkSeeds.add(event.version);
+      }
       this.active = event.version;
       this.restaged = event.restaged;
     } else {
@@ -231,6 +244,41 @@ export class Storage {
 
   versions(): string[] {
     return this.chain(this.active);
+  }
+
+  forkSeedThrough(id: string): State | undefined {
+    for (let commit = this.active; commit; ) {
+      const seed = this.saved.get(commit)!;
+      commit = seed.parent;
+      if (!this.forkSeeds.has(seed.id)) continue;
+      const through = seed.meta.origin?.through;
+      if (!through) continue;
+      const node = this.facts.get(seed.refs[id]);
+      if (!node?.complete || !node.messages) continue;
+      // As in readPoint, a node ID takes precedence over a host message ID.
+      if (through !== (Object.hasOwn(seed.refs, through) ? id : node.messages.at(-1)?.id)) continue;
+      if (seed.meta.base.includes(id)) return this.readVersion(seed.id);
+    }
+  }
+
+  /** Return the next version after `priorCommit` when skipped ancestors or a fork seed precede `id`. */
+  skippedVersionAfter(priorCommit: string | undefined, id: string): State | undefined {
+    const versions = this.versions();
+    const next = versions[priorCommit ? versions.indexOf(priorCommit) + 1 : 0];
+    if (!next) return undefined;
+    const prevNum = priorCommit ? Number(priorCommit.slice(1)) : 0;
+    const nextNum = Number(next.slice(1));
+    let hasGap = false;
+    for (let number = prevNum + 1; number < nextNum; number++) {
+      if (!this.saved.has(versionId(number))) {
+        hasGap = true;
+        break;
+      }
+    }
+    if (!hasGap && !this.forkSeeds.has(next)) return undefined;
+    const snapshot = this.saved.get(next)!;
+    if (snapshot.meta.nextId <= Number(id.slice(1)) || !snapshot.meta.base.includes(id)) return undefined;
+    return this.readVersion(next);
   }
 
   versionAtNode(id: string, summary: boolean): string | undefined {

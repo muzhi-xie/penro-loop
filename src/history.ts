@@ -15,9 +15,10 @@ function completedGroup(node: Node): boolean {
 
 /** Read a saved version, or the moment a message first entered the conversation. */
 export function readPoint(current: State, storage: Storage, point: HistoryPoint): State {
-  let state = point.commit ? storage.readVersion(point.commit) : structuredClone(current);
-  if (!point.through) return state;
+  let state = point.commit ? storage.readVersion(point.commit) : current;
+  if (!point.through) return point.commit ? state : structuredClone(current);
   let id = point.through;
+  let seed: State | undefined;
   if (!state.nodes[id]) {
     const matches = Object.values(state.nodes).filter((node) =>
       node.messages?.some((message) => message.id === id),
@@ -30,7 +31,19 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     // assistant starts, the same entry becomes a standalone completed group.
     const base = new Set(state.base);
     const endpoints = eligible.filter(n => n.complete && n.messages!.at(-1)!.id === id);
-    const node = endpoints.find(n => base.has(n.id)) ?? endpoints.at(-1) ?? eligible[0];
+    let node = endpoints.find(n => base.has(n.id));
+    if (!node && !point.commit && endpoints.length > 1) {
+      // A published checkpoint or a replayed fold can retain a revision
+      // the host no longer sends. Follow nested sources before trying a seed.
+      const fromSources = (roots: Set<string>) => {
+        for (const key of roots) for (const source of state.nodes[key].sources) roots.add(source);
+        return endpoints.find(n => roots.has(n.id));
+      };
+      node = fromSources(base);
+      if (!node && state.edits.length) node = fromSources(new Set(currentIds(state)));
+      node ??= endpoints.find(n => (seed = storage.forkSeedThrough(n.id)) !== undefined);
+    }
+    node ??= endpoints.at(-1) ?? eligible[0];
     if (!node && matches.length)
       throw new Error(
         'This assistant message starts tool calls. Choose a completed tool-result message or its current pair ID as the history boundary.',
@@ -46,16 +59,41 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
     throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
+    // The seed already isolated this exact prefix, including any fold spanning the raw boundary.
+    seed ??= storage.forkSeedThrough(id);
+    if (seed) {
+      seed.nextId = Math.max(seed.nextId, current.nextId);
+      return seed;
+    }
+    state = structuredClone(current);
     const commit = storage.versionAtNode(id, false);
     const prior = commit ? storage.readVersion(commit) : undefined;
-    // Prior edits belong to the snapshot, but the raw prefix may have
-    // completed a pending tail since then. Do not rewind those facts.
+    const seedAfter = storage.skippedVersionAfter(commit, id);
+    // Prior edits belong to the snapshot (plus any pre-boundary edits carried
+    // across skipped ancestors by a fork seed), without rewinding completed tails.
+    if (seedAfter) for (const [key, node] of Object.entries(seedAfter.nodes)) state.nodes[key] ??= node;
     if (prior) for (const [key, node] of Object.entries(prior.nodes)) state.nodes[key] ??= node;
     state.base = storage.baseThrough(id);
-    state.edits = prior?.edits ?? [];
-    state.omittedCalls = prior?.omittedCalls;
-    state.receipts = prior?.receipts;
-    state.receiptByMessage = prior?.receiptByMessage;
+    const nodeOrder = Number(id.slice(1));
+    const seedRecipients = seedAfter ? storage.directoryRecipients(seedAfter.commit) : undefined;
+    const seedEdits = seedAfter
+      ? seedAfter.edits
+          .filter((edit) => edit.order >= (prior?.nextId ?? 0) && edit.order < nodeOrder)
+          .map((edit): ForkEdit => {
+            if (edit.replacement || (edit as ForkEdit).directoryRecipient !== undefined || !seedRecipients) return edit;
+            const ids = seedRecipients.get(edit.order);
+            return ids && ids.length <= 1 ? { directoryRecipient: ids[0] ?? null, ...edit } : edit;
+          })
+      : [];
+    state.edits = [...(prior?.edits ?? []), ...seedEdits];
+    const omitted = [...new Set([...(seedAfter?.omittedCalls ?? []), ...(prior?.omittedCalls ?? [])])];
+    state.omittedCalls = omitted.length ? omitted : undefined;
+    state.receipts = prior?.receipts || seedAfter?.receipts
+      ? { ...seedAfter?.receipts, ...prior?.receipts }
+      : undefined;
+    state.receiptByMessage = prior?.receiptByMessage || seedAfter?.receiptByMessage
+      ? { ...seedAfter?.receiptByMessage, ...prior?.receiptByMessage }
+      : undefined;
     state.commit = prior?.commit;
   } else if (!point.commit) {
     const commit = storage.versionAtNode(id, true);
@@ -138,6 +176,7 @@ export function retainedState(state: State, storage?: Storage): State {
   // Replay partial folds by their original IDs, but pass only their retained
   // inputs to the later deletion. The fold itself cannot enter the archive.
   let partial: Map<string, string[]> | undefined;
+  let prunedNodeSources: Map<string, string[]> | undefined;
   const deletionInputs = new Set<string>();
   // A checkpoint can retain raw inputs absent from the host list. Track
   // folds that would run again if the host replayed those inputs.
@@ -164,10 +203,19 @@ export function retainedState(state: State, storage?: Storage): State {
     const present = new Set(flow);
     let sources = edit.sources.filter(id => present.has(id));
     flow = next;
+    // Legacy Pi 1.10+ archives could include empty standalone role==="system" delta nodes
+    // inside an edit's sources; pruning those dead nodes on upgrade is not a branch split,
+    // and stripping them from the retained summary ensures excluded nodes never enter child archives.
+    const isEmptySystemNode = (id: string) => {
+      const msgs = state.nodes[id]?.messages;
+      return msgs?.length === 1 && msgs[0].role === 'system' && msgs[0].content === '';
+    };
+    const missingNonSystem = edit.sources.filter(id => !present.has(id) && !isEmptySystemNode(id));
+    const prunedSystem = edit.sources.length !== sources.length && !missingNonSystem.length;
     const inherited = partial && sources.some(id => partial?.has(id));
-    if (sources.length !== edit.sources.length || inherited) {
-      if (edit.sources.some(id => !present.has(id) && hasArchiveEntries(state.nodes[id]))) clipped.add(edit.order);
-      if (edit.sources.some(id => !present.has(id) && (keep.has(id) || latent?.has(id))))
+    if (missingNonSystem.length || inherited) {
+      if (missingNonSystem.some(id => hasArchiveEntries(state.nodes[id]))) clipped.add(edit.order);
+      if (missingNonSystem.some(id => keep.has(id) || latent?.has(id)))
         throw Error(isolationError);
       if (edit.replacement) {
         if (edit.insertAfter || state.nodes[edit.replacement].hostKey !== undefined)
@@ -189,7 +237,15 @@ export function retainedState(state: State, storage?: Storage): State {
       }
     }
     edits.push({ ...edit, sources });
-    if (edit.replacement) include(edit.replacement);
+    if (edit.replacement) {
+      if (prunedSystem) {
+        (prunedNodeSources ??= new Map()).set(edit.replacement, sources);
+        keep.add(edit.replacement);
+        sources.forEach(include);
+      } else {
+        include(edit.replacement);
+      }
+    }
   }
   const affected = new Set<string>();
   if (partial || clipped.size || edits.some(edit => !edit.replacement)) {
@@ -254,7 +310,9 @@ export function retainedState(state: State, storage?: Storage): State {
     }
   }
   const nodes = Object.fromEntries([...keep].map((id) => {
-    const node = state.nodes[id];
+    let node = state.nodes[id];
+    const pruned = prunedNodeSources?.get(id);
+    if (pruned) node = { ...node, sources: pruned };
     // A mixed edit can transfer deleted spans to another summary's index,
     // including through later folds. Its directory is not part of the summary
     // body and cannot safely be copied when its source range was truncated.
