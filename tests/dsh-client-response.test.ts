@@ -112,9 +112,15 @@ function clientHarness() {
   const same = (a?: unknown[], b?: unknown[]) =>
     Boolean(a && b && a.length === b.length && a.every((value, i) => Object.is(value, b![i])));
   const React = {
-    createElement: (type: unknown, attributes: Record<string, unknown> | null, ...children: unknown[]) => ({
-      type, props: { ...(attributes ?? {}), children },
-    }),
+    createElement: (type: unknown, attributes: Record<string, unknown> | null, ...children: unknown[]) => {
+      if (attributes?.ref && typeof attributes.ref === 'object') {
+        (attributes.ref as { current: unknown }).current = {
+          getBoundingClientRect: () => ({ left: 100, width: 80, top: 600 }),
+          contains: () => false,
+        };
+      }
+      return { type, props: { ...(attributes ?? {}), children } };
+    },
     memo: (fn: unknown) => fn,
     useState(initial: unknown) {
       const i = cursor++;
@@ -188,11 +194,32 @@ function clientHarness() {
     }
   }
 
+  function findNode(node: unknown, match: (el: { type: unknown; props: Record<string, unknown> }) => boolean): { type: unknown; props: Record<string, unknown> } | undefined {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = findNode(item, match);
+        if (hit) return hit;
+      }
+      return undefined;
+    }
+    if (!node || typeof node !== 'object') return undefined;
+    const el = node as { type: unknown; props?: Record<string, unknown> };
+    if (el.props && match({ type: el.type, props: el.props })) return { type: el.type, props: el.props };
+    return findNode(childrenOf(node), match);
+  }
+
   return {
     render,
     flush,
     requests,
     text: () => textOf(tree),
+    hasAlert: () => Boolean(findNode(tree, el => el.props.role === 'alert')),
+    clickButton(labelMatch: RegExp) {
+      const btn = findNode(tree, el => el.type === 'button' && labelMatch.test(textOf(el)));
+      assert.ok(btn && typeof btn.props.onClick === 'function', `button matching ${labelMatch} exists`);
+      (btn.props.onClick as () => void)();
+      if (dirty) render();
+    },
     timers: timerApi.map,
     tick() { for (const t of [...timerApi.map.values()]) t.fn(); },
     unmount() { for (const h of hooks) h?.cleanup?.(); },
@@ -294,5 +321,35 @@ test('non-OK cleanup tolerates missing body or cancel() rejection without wedgin
   client.requests[2]!.resolve({ ok: false, status: 403, body: {}, text: async () => { fallbackTextCalls += 1; return 'denied'; } });
   await client.flush();
   assert.equal(fallbackTextCalls, 1, 'non-stream body without cancel() falls back to text()');
+  client.unmount();
+});
+
+test('delayed action failures from an earlier visit do not overwrite a newer session-a action banner', async () => {
+  const client = clientHarness();
+  client.render(liveProps('session-a'));
+  client.requests[0]!.resolve(trackedResponse(JSON.stringify(snapshot('session-a'))).response);
+  await client.flush();
+  client.clickButton(/-54K/);
+  await client.flush();
+  client.clickButton(/^Freeze$/);
+  await client.flush();
+  const staleAction = client.requests.find(r => r.url === '/api/penro-loop/action');
+  assert.ok(staleAction, 'first action request issued');
+
+  client.render(liveProps('session-b'));
+  client.render(liveProps('session-a'));
+  client.requests.at(-1)!.resolve(trackedResponse(JSON.stringify(snapshot('session-a'))).response);
+  await client.flush();
+  client.clickButton(/-54K/);
+  await client.flush();
+  client.clickButton(/^Freeze$/);
+  await client.flush();
+  const freshAction = client.requests.filter(r => r.url === '/api/penro-loop/action').at(-1)!;
+  freshAction.resolve(trackedResponse(JSON.stringify(snapshot('session-a', { frozen: true }))).response);
+  await client.flush();
+
+  staleAction.resolve(trackedResponse(JSON.stringify({ error: 'stale action denied' }), 403).response);
+  await client.flush();
+  assert.equal(client.hasAlert(), false, 'stale failed action does not show an error banner');
   client.unmount();
 });

@@ -230,46 +230,177 @@ for (const copied of [true, false]) test('published tool revisions require a his
   assert.doesNotMatch(readFileSync(join(directory, 'history.jsonl'), 'utf8'), /"excluded"|"boundary"/);
 });
 
-test('a missing checkpoint base rejects an alternate tool group carrying an extra message unless selected explicitly', t => {
+test('a missing checkpoint base rejects alternate tool history carrying extra prefix, reused calls, deleted checkpoints, or later turns unless selected explicitly', t => {
   const o = session(t);
-  const parent = new PenroLoop(o);
   const a = { id: 'A', role: 'assistant', content: 'A' };
   const call = { id: 'call', role: 'assistant', content: 'call', calls: ['wire'] };
   const result = { id: 'result', role: 'toolResult', content: 'result', resultFor: 'wire' };
   const note = { id: 'note', role: 'user', content: 'branch-note' };
   const turn = { id: 'turn', role: 'user', content: 'next-question' };
   const tail = { id: 'tail', role: 'assistant', content: 'tail' };
-  parent.sync([a, call, result, turn, tail]);
-  parent.nativeCompacted({ key: 'checkpoint', summary: 'checkpoint', prefixIds: [a.id, call.id, result.id] });
-  const checkpoint = {
-    id: 'checkpoint',
-    role: 'compactionSummary',
-    content: 'checkpoint',
-    replacement: parent.replacementFor('checkpoint'),
-  };
-  parent.sync([checkpoint, turn, tail]);
-  parent.sync([checkpoint, turn]);
+  const extraCall = { id: 'second', role: 'assistant', content: 'parallel', calls: ['extra'] };
+  const extraResult = { id: 's-result', role: 'toolResult', content: 'branch-note', resultFor: 'extra' };
+  const reusedCall = { id: 'second-2', role: 'assistant', content: 'reused', calls: ['extra'] };
+  const reusedResult = { id: 's-result-2', role: 'toolResult', content: 'branch-note', resultFor: 'extra' };
 
-  const childOptions = { ...o, session: 'child', directory: join(o.workspace, 'child') };
-  const child = parent.fork({ ...childOptions, point: {} });
-  const [first, alternate] = child.sync([a, call, note, result]);
-  child.sync([checkpoint, turn]);
+  for (const variant of [
+    'in-group',
+    'preceding-note',
+    'interleaved-tool',
+    'deleted-checkpoint',
+    'reused-pair',
+    'cross-group-reused-pair',
+    'moved-later-turn',
+  ] as const) {
+    const root = join(o.workspace, variant);
+    const parent = new PenroLoop({ ...o, directory: join(root, 'parent') });
+    const baseRaw =
+      variant === 'reused-pair' || variant === 'cross-group-reused-pair'
+        ? [a, extraCall, extraResult, call, result]
+        : [a, call, result];
+    parent.sync([...baseRaw, turn, tail]);
+    parent.nativeCompacted({ key: 'checkpoint', summary: 'checkpoint', prefixIds: [...baseRaw.map(m => m.id), turn.id] });
+    const checkpoint = {
+      id: 'checkpoint',
+      role: 'compactionSummary',
+      content: 'checkpoint',
+      replacement: parent.replacementFor('checkpoint'),
+    };
+    parent.sync([checkpoint, tail]);
+    parent.sync([checkpoint]);
 
-  const reopened = new PenroLoop(childOptions);
-  assert.throws(() => reopened.at({ through: result.id }), /Ambiguous tool history/);
-  const descendantDir = join(o.workspace, 'descendant');
-  assert.throws(() => reopened.fork({ ...o, session: 'descendant', directory: descendantDir, point: { through: result.id } }), /Ambiguous tool history/);
-  assert.equal(existsSync(descendantDir), false);
+    const childOptions = { ...o, session: 'child', directory: join(root, 'child') };
+    const child = parent.fork({ ...childOptions, point: {} });
+    const branchMessages =
+      variant === 'in-group' || variant === 'deleted-checkpoint'
+        ? [a, call, note, result]
+        : variant === 'preceding-note'
+          ? (child.sync([a, note]), [a, note, { ...call, id: 'other' }, result])
+          : variant === 'interleaved-tool'
+            ? [a, call, extraCall, extraResult, result]
+            : variant === 'reused-pair'
+              ? [a, extraCall, extraResult, call, reusedCall, reusedResult, result]
+              : variant === 'cross-group-reused-pair'
+                ? (child.sync([a, extraCall, extraResult]), [a, extraCall, extraResult, call, reusedCall, reusedResult, result])
+                : [a, turn, { ...call, id: 'other' }, result];
+    const synced = child.sync(branchMessages);
+    const alternate = synced.at(-1)!;
+    const expectedIds =
+      variant === 'preceding-note' || variant === 'moved-later-turn' || variant === 'reused-pair' || variant === 'cross-group-reused-pair'
+        ? [synced[0].id, synced[1].id, alternate.id]
+        : [synced[0].id, alternate.id];
+    const expectedMsgs =
+      variant === 'in-group' || variant === 'deleted-checkpoint'
+        ? [[a.id], [call.id, note.id, result.id]]
+        : variant === 'preceding-note'
+          ? [[a.id], [note.id], ['other', result.id]]
+          : variant === 'interleaved-tool'
+            ? [[a.id], [call.id, extraCall.id, extraResult.id, result.id]]
+            : variant === 'reused-pair' || variant === 'cross-group-reused-pair'
+              ? [[a.id], [extraCall.id, extraResult.id], [call.id, reusedCall.id, reusedResult.id, result.id]]
+              : [[a.id], [turn.id], ['other', result.id]];
+    if (variant === 'deleted-checkpoint') {
+      child.nativeCompacted({ key: 'stale', summary: 'stale', prefixIds: branchMessages.map(m => m.id) });
+      const stale = {
+        id: 'stale',
+        role: 'compactionSummary',
+        content: 'stale',
+        replacement: child.replacementFor('stale'),
+      };
+      child.sync([stale, checkpoint]);
+      child.replace([{ start_id: stale.replacement!, text: null }]);
+    } else {
+      child.sync([checkpoint]);
+    }
 
-  const explicitDir = join(o.workspace, 'explicit');
-  const explicit = reopened.fork({ ...o, session: 'explicit', directory: explicitDir, point: { through: alternate.id } });
-  assert.deepEqual(explicit.view().map(n => n.id), [first.id, alternate.id]);
-  const explicitReopened = new PenroLoop({ ...o, session: 'explicit', directory: explicitDir });
-  assert.deepEqual(explicitReopened.view().map(n => n.id), [first.id, alternate.id]);
-  assert.deepEqual(explicitReopened.view().map(n => n.messages?.map(m => m.id)), [[a.id], [call.id, note.id, result.id]]);
-  assert.ok(explicitReopened.historicalNode(alternate.id));
-  assert.match(readFileSync(join(explicitDir, 'history.jsonl'), 'utf8'), /branch-note/);
-  assert.match(readFileSync(join(explicitDir, 'history.txt'), 'utf8'), /branch-note/);
+    const reopened = new PenroLoop(childOptions);
+    assert.throws(() => reopened.at({ through: result.id }), /Ambiguous tool history/);
+    const descendantDir = join(root, 'descendant');
+    assert.throws(
+      () => reopened.fork({ ...o, session: 'descendant', directory: descendantDir, point: { through: result.id } }),
+      /Ambiguous tool history/,
+    );
+    assert.equal(existsSync(descendantDir), false);
+
+    const explicitDir = join(root, 'explicit');
+    const explicit = reopened.fork({ ...o, session: 'explicit', directory: explicitDir, point: { through: alternate.id } });
+    assert.deepEqual(explicit.view().map(n => n.id), expectedIds);
+    const explicitReopened = new PenroLoop({ ...o, session: 'explicit', directory: explicitDir });
+    assert.deepEqual(explicitReopened.view().map(n => n.id), expectedIds);
+    assert.deepEqual(explicitReopened.view().map(n => n.messages?.map(m => m.id)), expectedMsgs);
+    assert.ok(explicitReopened.historicalNode(alternate.id));
+    if (variant !== 'moved-later-turn') {
+      assert.match(readFileSync(join(explicitDir, 'history.jsonl'), 'utf8'), /branch-note/);
+      assert.match(readFileSync(join(explicitDir, 'history.txt'), 'utf8'), /branch-note/);
+    }
+  }
+});
+
+test('a stale saved fork seed and chronological tool substitution are rejected when resolving by result ID', t => {
+  const o = session(t);
+  const a = { id: 'A', role: 'assistant', content: 'A' };
+  const call1 = { id: 'call1', role: 'assistant', content: 'call1', calls: ['wire'] };
+  const res1 = { id: 'res1', role: 'toolResult', content: 'res1', resultFor: 'wire' };
+  const call2 = { id: 'call2', role: 'assistant', content: 'call2', calls: ['wire'] };
+  const res2 = { id: 'res2', role: 'toolResult', content: 'res2', resultFor: 'wire' };
+  const note = { id: 'note', role: 'user', content: 'branch-note' };
+  const tail = { id: 'tail', role: 'assistant', content: 'tail' };
+
+  // Chronological substitution: A -> call1 -> res1 -> call2 -> res2 vs A -> call2 -> res1
+  const chronoRoot = join(o.workspace, 'chrono');
+  const p1 = new PenroLoop({ ...o, directory: join(chronoRoot, 'parent') });
+  p1.sync([a, call1, res1, call2, res2, tail]);
+  p1.nativeCompacted({ key: 'cp', summary: 'cp', prefixIds: [a.id, call1.id, res1.id, call2.id, res2.id] });
+  const cp1 = { id: 'cp', role: 'compactionSummary', content: 'cp', replacement: p1.replacementFor('cp') };
+  p1.sync([cp1, tail]);
+  p1.sync([cp1]);
+  const c1Opts = { ...o, session: 'child', directory: join(chronoRoot, 'child') };
+  const c1 = p1.fork({ ...c1Opts, point: {} });
+  c1.sync([a, call2, res1]);
+  c1.sync([cp1]);
+  const r1 = new PenroLoop(c1Opts);
+  assert.throws(() => r1.at({ through: res1.id }), /Ambiguous tool history/);
+  assert.throws(() => r1.fork({ ...o, session: 'desc', directory: join(chronoRoot, 'desc'), point: { through: res1.id } }), /Ambiguous tool history/);
+
+  // Stale saved fork seed when clean checkpoint loses its raw position
+  const seedRoot = join(o.workspace, 'seed');
+  const p2 = new PenroLoop({ ...o, directory: join(seedRoot, 'parent') });
+  p2.sync([a, call1, note, res1]);
+  const forked = p2.fork({ ...o, session: 'forked', directory: join(seedRoot, 'forked'), point: { through: res1.id } });
+  forked.nativeCompacted({ key: 'stale', summary: 'stale', prefixIds: [a.id, call1.id, note.id, res1.id] });
+  const stale = { id: 'stale', role: 'compactionSummary', content: 'stale', replacement: forked.replacementFor('stale') };
+  forked.sync([a, call1, res1, { id: 'excluded', role: 'assistant', content: 'excluded' }]);
+  forked.nativeCompacted({ key: 'clean', summary: 'clean', prefixIds: [a.id, call1.id, res1.id] });
+  const clean = { id: 'clean', role: 'compactionSummary', content: 'clean', replacement: forked.replacementFor('clean') };
+  forked.sync([stale, clean]);
+  forked.replace([{ start_id: stale.replacement!, text: null }]);
+  const fOpts = { ...o, session: 'grand', directory: join(seedRoot, 'grand') };
+  forked.fork({ ...fOpts, point: {} });
+  const r2 = new PenroLoop(fOpts);
+  assert.throws(() => r2.at({ through: res1.id }), /Ambiguous tool history/);
+  assert.throws(() => r2.fork({ ...o, session: 'desc', directory: join(seedRoot, 'desc'), point: { through: res1.id } }), /Ambiguous tool history/);
+
+  // Two saved seeds sharing a tool group where a later seed adds a branch note
+  const dualRoot = join(o.workspace, 'dual-seed');
+  const p3 = new PenroLoop({ ...o, directory: join(dualRoot, 'parent') });
+  const [first] = p3.sync([a, call1, res1]);
+  const before = p3.replace([{ start_id: first.id, text: 'A' }]);
+  p3.sync([a, note, call1, res1]);
+  const sel = p3.replace([{ start_id: before.messages[0].id, text: 'A revised' }]);
+  const c3 = p3.fork({ ...o, session: 'child', directory: join(dualRoot, 'child'), point: { through: res1.id, commit: sel.commit } });
+  c3.nativeCompacted({ key: 'old', summary: 'old', prefixIds: [a.id, note.id, call1.id, res1.id] });
+  const old = { id: 'old', role: 'compactionSummary', content: 'old', replacement: c3.replacementFor('old') };
+  const cleanSet = [a, { ...call1, id: 'other' }, res1];
+  c3.sync([...cleanSet, tail]);
+  c3.nativeCompacted({ key: 'cp', summary: 'cp', prefixIds: cleanSet.map(m => m.id) });
+  const cp3 = { id: 'cp', role: 'compactionSummary', content: 'cp', replacement: c3.replacementFor('cp') };
+  c3.sync([old, cp3]);
+  c3.replace([{ start_id: old.replacement!, text: null }]);
+  const g3Opts = { ...o, session: 'grand', directory: join(dualRoot, 'grand') };
+  c3.fork({ ...g3Opts, point: {} });
+  const r3 = new PenroLoop(g3Opts);
+  assert.throws(() => r3.at({ through: res1.id }), /Ambiguous tool history/);
+  assert.throws(() => r3.fork({ ...o, session: 'desc', directory: join(dualRoot, 'desc'), point: { through: res1.id } }), /Ambiguous tool history/);
 });
 
 test('a saved tool position recovers the skipped deletion but not the later fold', t => {

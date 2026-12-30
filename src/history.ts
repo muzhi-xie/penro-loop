@@ -41,24 +41,94 @@ export function readPoint(current: State, storage: Storage, point: HistoryPoint)
         for (const key of roots) for (const source of state.nodes[key].sources) roots.add(source);
         return endpoints.find(n => roots.has(n.id) && located(n.id));
       };
+      const visibleOrder = currentIds(state);
+      const visibleSet = new Set(visibleOrder);
+      const current = new Set(visibleOrder);
+      for (const key of current) for (const source of state.nodes[key].sources) current.add(source);
+      const represented = endpoints.filter(n => current.has(n.id));
+      let direct = false;
+      node = undefined;
       if (state.edits.length) {
-        const visible = new Set(currentIds(state));
-        node = endpoints.find(n => visible.has(n.id)) ?? fromSources(visible) ?? node;
+        node = endpoints.find(n => visibleSet.has(n.id)) ?? fromSources(visibleSet);
+        if (node) direct = true;
       }
-      node ??= fromSources(base);
-      node ??= endpoints.find(n => (seed = storage.forkSeedThrough(n.id)) !== undefined);
+      node ??= endpoints.find(n => base.has(n.id)) ?? fromSources(base);
       if (!node) {
-        const current = new Set(currentIds(state));
-        for (const key of current) for (const source of state.nodes[key].sources) current.add(source);
-        const represented = endpoints.filter(n => current.has(n.id));
-        const covered = new Set(represented.flatMap(n => n.messages!.map(m => m.id)));
-        node = endpoints.findLast(n => located(n.id));
-        if (
-          node &&
-          represented.length &&
-          node.messages!.some(m => !m.calls?.length && !m.resultFor && !m.resultContents && !covered.has(m.id))
-        )
-          throw Error('Ambiguous tool history. Choose an explicit group.');
+        node = endpoints.find(n => (seed = storage.forkSeedThrough(n.id)) !== undefined);
+      }
+      node ??= endpoints.findLast(n => located(n.id));
+      if (node && !seed) seed = storage.forkSeedThrough(node.id);
+      if (!direct && node && represented.length && !represented.some(r => r.id === node!.id)) {
+        const candidateBases = seed ? currentIds(seed) : (rawBase ??= storage.baseThrough(node.id));
+        if (candidateBases) {
+          const repIds = new Set(represented.map(r => r.id));
+          let repEnd = -1;
+          for (let i = visibleOrder.length - 1; i >= 0; i--) {
+            const subtree = new Set([visibleOrder[i]]);
+            for (const key of subtree) for (const source of state.nodes[key].sources) subtree.add(source);
+            if ([...repIds].some(rid => subtree.has(rid))) {
+              repEnd = i;
+              break;
+            }
+          }
+          const expectedMsgs: NonNullable<Node['messages']>[number][] = [];
+          const priorNodeIds = new Set<string>();
+          let foundRep = false;
+          const collectExpected = (key: string) => {
+            if (foundRep) return;
+            priorNodeIds.add(key);
+            const item = state.nodes[key];
+            if (item.messages) {
+              expectedMsgs.push(...item.messages);
+              if (repIds.has(key)) foundRep = true;
+              return;
+            }
+            for (const src of item.sources) {
+              collectExpected(src);
+              if (foundRep) return;
+            }
+          };
+          for (let i = 0; i <= repEnd && !foundRep; i++) collectExpected(visibleOrder[i]);
+
+          const allKnownMsgIds = new Set<string>();
+          for (const key of current) for (const m of state.nodes[key].messages ?? []) allKnownMsgIds.add(m.id);
+          const sig = (m: NonNullable<Node['messages']>[number]) =>
+            m.calls?.length
+              ? `c:${m.calls.join('\0')}`
+              : m.resultContents
+                ? `r:${Object.keys(m.resultContents).sort().join('\0')}`
+                : m.resultFor
+                  ? `r:${m.resultFor}`
+                  : undefined;
+          let cursor = 0;
+          const matchSequence = (msgs: readonly NonNullable<Node['messages']>[number][], allowToolSig: boolean) => {
+            for (const cm of msgs) {
+              const cmSig = allowToolSig && !allKnownMsgIds.has(cm.id) ? sig(cm) : undefined;
+              let matched = false;
+              while (cursor < expectedMsgs.length) {
+                const em = expectedMsgs[cursor++];
+                if (cm.id === em.id || (cmSig !== undefined && cmSig === sig(em))) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (!matched) return false;
+            }
+            return true;
+          };
+          const nodeMap = seed ? seed.nodes : state.nodes;
+          const checkNode = (key: string, allowToolSig: boolean): boolean => {
+            const item = nodeMap[key];
+            if (!item) return false;
+            if (item.messages) return matchSequence(item.messages, allowToolSig);
+            if (!seed && !priorNodeIds.has(key)) return false;
+            return item.sources.every(src => checkNode(src, false));
+          };
+          const valid = candidateBases.every((pid, idx) =>
+            checkNode(pid, pid === node!.id || (!seed && idx === candidateBases.length - 1)),
+          );
+          if (!valid) throw Error('Ambiguous tool history. Choose an explicit group.');
+        }
       }
     }
     node ??= endpoints.at(-1) ?? eligible[0];
