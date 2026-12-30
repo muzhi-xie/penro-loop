@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { PenroLoop, sessionDirectory } from '../src/spi.ts';
 import { createPiExtension } from '../integrations/pi.ts';
 import { PiSession } from '../integrations/pi-session.ts';
+import { defaults } from '../integrations/pi-settings.ts';
+import { refresh, runCommand, type PiDisplay } from '../integrations/pi-ui.ts';
 import { session } from './session.ts';
 
 test('session totals continue after reopen without replaying usage or edits', t => {
@@ -38,6 +40,62 @@ test('session totals continue after reopen without replaying usage or edits', t 
   const cold = new PiSession(o);
   assert.equal(cold.status().compaction_count, 0);
   assert.equal(cold.view()[0].text, first.view()[0].text);
+});
+
+test('status, footer and panel keep host totals when the session is reopened', t => {
+  const o = session(t);
+  const first = new PiSession(o);
+  first.recordUsage({ input: 32000, output: 20, cost: 0.5 });
+  const prior = first.status();
+  const core = new PiSession(o);
+  core.recordUsage({ input: 2000, output: 10, cost: 0.25 });
+  const display: PiDisplay = {
+    prefs: defaults, panel: false, noticeKind: '', action: '',
+    status(current) {
+      const live = current.status();
+      return {
+        ...live,
+        requests: prior.requests + live.requests,
+        reportedCost: prior.reportedCost + live.reportedCost,
+        peakInput: Math.max(prior.peakInput!, live.peakInput!),
+      };
+    },
+  };
+  let footer = '', panel: string[] = [];
+  const ctx = {
+    model: { contextWindow: 64000 },
+    ui: {
+      setStatus(_: string, text: string) { footer = text; },
+      setWidget(_: string, lines: string[]) { panel = lines; },
+    },
+  };
+  const status = runCommand('status', {}, core, display, 'usage');
+  const stats = JSON.parse(status.slice('Penro Loop '.length));
+  assert.equal(stats.reportedCost, 0.75);
+  assert.equal(stats.requests, 2);
+  assert.equal(stats.peakInput, 32000);
+  runCommand('panel on', ctx, core, display, 'usage');
+  assert.match(footer, /2K\/64K \(peak 32K\)/);
+  assert.match(panel[0], /active 2K\/64K · peak 32K/);
+  assert.match(panel[2], /reqs 2/);
+});
+
+test('a hidden display skips statistics and the footer alone never reads history', t => {
+  const core = new PiSession(session(t));
+  const status = t.mock.method(core, 'status');
+  const view = t.mock.method(core, 'view');
+  const display: PiDisplay = { status: c => c.status(), prefs: defaults, panel: false, noticeKind: '', action: '' };
+  refresh({}, core, display);
+  assert.equal(status.mock.callCount(), 0);
+  const updates: string[] = [];
+  const ui = {
+    setStatus: (_: string, text: string) => updates.push(text),
+    setWidget: () => assert.fail('panel is disabled'),
+  };
+  refresh({ ui }, core, display);
+  assert.match(updates[0], /Penro/);
+  assert.equal(status.mock.callCount(), 1);
+  assert.equal(view.mock.callCount(), 0);
 });
 
 test('parent and child sessions sharing an agent directory keep separate totals', t => {
