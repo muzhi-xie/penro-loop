@@ -147,6 +147,123 @@ test('linear OMP calls consume just the successful replace, persist the edit and
   assert.equal((await h.view()).at(-1)!.role, 'toolResult');
 });
 
+async function repeatedRead(t: TestContext) {
+  const h = await host(t);
+  const raw = new Map<string, Host>();
+  const getEntry = (id: string) => raw.get(id) ?? h.branch.find(row => row.id === id && row.type === 'message');
+  const getBranchView = () => h.branch.filter(row => row.type === 'message' || raw.has(row.id))
+    .map(row => raw.get(row.id) ?? row);
+  Object.assign(h.sm, { getEntry, getBranchView, getBranch: getBranchView });
+  const input = { path: 'report.txt' };
+  const read = async (id: string, text: string) => {
+    const message = h.push('assistant', [{ type: 'toolCall', name: 'read', id, arguments: input }],
+      { stopReason: 'toolUse', usage: { input: 300, output: 10 } });
+    h.fire('assistant_message', { message });
+    const event = { toolName: 'read', toolCallId: id, input, content: [{ type: 'text', text }] };
+    const { content, details } = await h.fire('tool_result', event) ?? event;
+    const result = h.push('toolResult', content, { toolName: 'read', toolCallId: id, details, isError: false });
+    return () => h.fire('turn_end', { message, toolResults: [result] });
+  };
+  const first = await read('first', 'evidence '.repeat(25000));
+  await first();
+  const index = h.branch.length - 1, old = h.branch[index];
+  assert.match(old.message.content[0].text, /tool-out/);
+  await h.replace();
+  const second = await read('second', 'updated report ' + 'data '.repeat(100));
+  const notice = 'Superseded by a later read of report.txt';
+  const prune = (withDelta = true) => {
+    const at = 100;
+    const op = { kind: 'prune', entryId: old.id, toolCallId: 'first', notice };
+    const delta = { type: 'custom', id: 'delta', customType: 'shake-delta-v1', data: { at, ops: [op] } };
+    raw.set(old.id, old);
+    if (withDelta) raw.set(delta.id, delta);
+    h.branch[index] = { ...old, message: { ...old.message, content: [{ type: 'text', text: notice }], prunedAt: at } };
+    h.branch.push({ ...delta, customType: 'shake-delta-v1:applied', data: undefined });
+    return op;
+  };
+  return { ...h, old, second, prune, notice };
+}
+
+for (const cold of [false, true]) {
+  test(`superseded read keeps edits and cumulative usage on ${cold ? 'cold open' : 'live turn_end'}`, async t => {
+    const h = await repeatedRead(t), core = h.core();
+    if (cold) await h.second();
+    const before = core.status(), history = h.history();
+    assert.equal(before.requests, 4);
+    assert.equal(before.bash_ingress_offload_count, 1);
+    assert.ok(before.bash_ingress_saved_tokens > 0);
+    const previous = core.view()[0].id;
+    h.prune();
+    const checkView = async () => {
+      const messages = await h.view();
+      assert.ok(hasSummary(messages));
+      assert.ok(messages.some(m => /penro_receipt/.test(m.content)));
+      assert.deepEqual(messages.find(m => m.toolCallId === 'first')?.content, [{ type: 'text', text: h.notice }]);
+      assert.match(messages.find(m => m.toolCallId === 'second')?.content[0].text, /updated report/);
+    };
+    if (cold) await h.open();
+    else {
+      h.ctx.isIdle = () => true;
+      await checkView();
+      assert.equal(h.history(), history);
+      assert.deepEqual(core.status(), before);
+      h.ctx.isIdle = () => false;
+      await h.second();
+      assert.equal(h.core(), core);
+    }
+    const checkRun = (requests: number, folds: number) => {
+      assert.equal(h.core().archive, core.archive);
+      const stats = h.core().status();
+      assert.equal(stats.requests, requests);
+      assert.equal(stats.local_compaction_count, folds);
+      assert.equal(stats.bash_ingress_offload_count, 1);
+      assert.equal(stats.bash_ingress_saved_tokens, before.bash_ingress_saved_tokens);
+    };
+    checkRun(cold ? 0 : 4, 1);
+    await checkView();
+    if (!cold) {
+      assert.equal(core.view()[0].id, previous);
+      await assert.rejects(h.call('penro_replace', { changes: [edit(previous, null)] }), /penro_find/);
+      h.push('toolResult', 'rejected', { toolCallId: 'wire', toolName: 'penro_replace', isError: true });
+      await h.fire('agent_end');
+    }
+    await h.open();
+    checkRun(0, 1);
+    await checkView();
+    const found = await h.call('penro_find', { queries: ['updated report'] });
+    const id = found.content[0].text.split('\n')[1].split(' | ')[0];
+    await h.call('penro_replace', { changes: [edit(id, 'report revised')] });
+    checkRun(2, 2);
+    await h.open();
+    checkRun(0, 2);
+    const messages = await h.view();
+    assert.ok(hasSummary(messages));
+    assert.ok(messages.some(m => /<penro_summary[^>]*>.*report revised/s.test(m.content)));
+    if (!cold) {
+      h.old.message.content = [{ type: 'text', text: 'rewritten after checkpoint' }];
+      await h.open();
+      assert.notEqual(h.core().archive, core.archive);
+      assert.ok(!hasSummary(await h.view()));
+    }
+  });
+}
+
+for (const change of ['changed hidden original', 'rewritten source', 'conflicting notice', 'absent delta']) {
+  test(`superseded read starts a clean run on ${change}`, async t => {
+    const h = await repeatedRead(t), prior = h.core().archive;
+    await h.second();
+    const op = h.prune(change !== 'absent delta');
+    if (change === 'changed hidden original') h.old.message.content = [{ type: 'text', text: 'rewritten behind notice' }];
+    if (change === 'rewritten source') h.branch[1].message.content = 'rewritten alongside prune';
+    if (change === 'conflicting notice') op.notice = 'different notice';
+    await h.fire('agent_start');
+    assert.notEqual(h.core().archive, prior);
+    const messages = await h.view();
+    assert.ok(!hasSummary(messages));
+    assert.doesNotMatch(JSON.stringify(messages), /penro_receipt/);
+  });
+}
+
 test('find accepts one to eight queries and cannot submit changes', async t => {
   const h = await host(t), id = h.core().view()[1].id;
   const queries = ['one old fact', 'previous', 'a', 'b', 'c', 'd', 'e', 'f'];
