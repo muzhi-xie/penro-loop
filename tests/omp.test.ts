@@ -1637,6 +1637,72 @@ for (const preview of [false, true]) {
   });
 }
 
+for (const delivery of ['over budget', 'repeated text', 'image only']) {
+  test(`a busy preview cannot publish a rewind before the actual input: ${delivery}`, async t => {
+    const h = await twiceEditedSession(t), parent = h.core().archive, before = archiveSnapshot(parent);
+    const later = h.branch.splice(h.cut);
+    h.sm.bodyRevision++;
+    await h.fire('session_tree', { oldLeafId: later.at(-1)!.id, newLeafId: h.branch.at(-1)!.id });
+    const child = h.core().archive;
+    assert.notEqual(child, parent);
+    const prompt = delivery === 'over budget' ? 'new '.repeat(3000) : delivery === 'repeated text' ? 'private prompt' : '';
+    const images = prompt ? undefined : [{ type: 'image', mimeType: 'image/png', data: 'AA==' }];
+    await h.fire('before_agent_start', { systemPrompt: [], prompt, images });
+    await h.fire('agent_start');
+    assert.deepEqual(await h.view(), h.retained);
+    assert.deepEqual(archiveSnapshot(parent), before);
+    const input = { role: 'user', content: images ?? prompt, attribution: 'user', timestamp: 100 };
+    const request = structuredClone(h.sm.buildSessionContext().messages);
+    const { messages } = await h.fire('context', { messages: [...request, input] });
+    if (delivery === 'over budget') {
+      assert.deepEqual(messages, []);
+      assert.equal(h.aborted(), 1);
+      h.push('user', prompt, { attribution: 'user' });
+      await h.fire('agent_end');
+      assert.deepEqual(archiveSnapshot(parent), before);
+      h.branch.splice(h.cut, 1, ...later);
+      await h.open();
+      assert.equal(h.core().archive, parent);
+      assert.match((await h.view())[0].content, /future summary/);
+    } else {
+      assert.deepEqual(messages, [...h.retained, input]);
+      assert.equal(h.aborted(), 0);
+      await h.open();
+      assert.equal(h.core().archive, child);
+      assert.deepEqual(await h.view(), h.retained);
+    }
+  });
+}
+
+for (const change of ['sync', 'preset', 'rewind', 'switch']) {
+  test(`a ${change} during the budget check cannot release the original request`, async t => {
+    const h = await longEditedSession(t);
+    await h.open();
+    h.ctx.getContextBreakdown = async () => {
+      if (change === 'sync') {
+        h.push('user', 'queued prompt', { attribution: 'user' });
+        await h.fire('agent_end');
+      } else if (change === 'preset') await h.run('preset experimental');
+      else if (change === 'rewind') {
+        h.branch.length = h.end;
+        h.sm.bodyRevision++;
+      } else {
+        h.header.id = 'other';
+        await h.fire('session_switch', { reason: 'resume' });
+      }
+      return { thresholdTokens: 10000 };
+    };
+    assert.equal((await h.view()).length, 0);
+    assert.equal(h.aborted(), change === 'switch' ? 0 : 1);
+    h.header.id = 'one';
+    h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 10000 });
+    await h.open();
+    const retried = await h.view();
+    assert.ok(hasSummary(retried));
+    assert.doesNotMatch(JSON.stringify(retried), /original-only marker/);
+  });
+}
+
 function checkGuidance(text: string) {
   assert.match(text, /\bpenro_find\b/);
   assert.match(text, /\bpenro_replace\b/);

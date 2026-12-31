@@ -242,7 +242,7 @@ export type OmpSession = {
   session: string; file?: string; root: string; home: string; head: Head;
   core: PiSession; records: Message[]; render: (messages: Host[]) => Host[];
   length: number; tail?: Host; revision: number; model?: Host; openedAt: number;
-  budget?: 'pending' | 'checked'; deferred?: Message[]; retry?: Retry;
+  budget?: 'pending' | 'checked'; deferred?: { input: Message[]; originals: MessageBatch['originals'] }; retry?: Retry;
   unpublished?: { index: number; row: Host; id: string; name: string; journal: Journal; digest: string };
 };
 
@@ -372,7 +372,8 @@ function project(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, d
   }
   if (!defer && state.file) writeHead(home, head);
   const tail = (ctx.sessionManager.getBranchView?.() ?? branch).at(-1);
-  return { head, deferred: defer ? input : undefined, retry: failedCall(data, ctx.sessionManager), render, records,
+  return { head, deferred: defer ? { input, originals: data.originals } : undefined,
+    retry: failedCall(data, ctx.sessionManager), render, records,
     length: branch.length, tail,
     revision: ctx.sessionManager.bodyRevision, model: ctx.model, unpublished: undefined };
 }
@@ -380,7 +381,7 @@ function project(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, d
 // sync also changes the archive's live base. Neither it nor current may advance on a rejected restore.
 export function publishRestore(state: OmpSession) {
   if (!state.deferred) return;
-  state.core.sync(state.deferred);
+  state.core.sync(state.deferred.input);
   writeHead(state.home, state.head);
   state.deferred = undefined;
 }

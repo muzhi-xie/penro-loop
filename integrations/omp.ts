@@ -67,6 +67,15 @@ function steering(messages: Host[], sm: Host) {
     : row.message?.role === 'custom' && row.message.customType === first.customType && row.message.timestamp === first.timestamp);
 }
 
+function promptCount(messages: Iterable<Host>) {
+  let count = 0;
+  for (const m of messages) {
+    if (m.synthetic || m.excludeFromContext) continue;
+    if (m.role === 'user' || m.role === 'custom' && m.attribution === 'user' && m.display !== false) count++;
+  }
+  return count;
+}
+
 export function createOmpExtension(options: PiOptions = {}) {
   return (pi: Host) => {
     const sdk = pi.pi;
@@ -78,6 +87,7 @@ export function createOmpExtension(options: PiOptions = {}) {
     let response: string | undefined, advancing: Promise<void> | undefined;
     let advertised: OmpSession | undefined;
     let deferredTurn: boolean | undefined;
+    let priorPrompts: number | undefined;
     const current = (ctx: Host) => !!active && ctx.agent === owner && active.session === ctx.sessionManager.getSessionId() &&
       active.file === ctx.sessionManager.getSessionFile();
     const enabled = (ctx: Host, name = 'penro_replace') =>
@@ -90,6 +100,7 @@ export function createOmpExtension(options: PiOptions = {}) {
     function clearTurn() {
       notice = instructions = prepared = response = advancing = advertised = undefined;
       deferredTurn = undefined;
+      priorPrompts = undefined;
       display.noticeKind = '';
       sideReminders.clear();
     }
@@ -180,7 +191,12 @@ export function createOmpExtension(options: PiOptions = {}) {
         await advance(ctx, true);
         if (current(ctx)) prepared = prompt;
       }
-      if (!active || !current(ctx) || !enabled(ctx)) return;
+      if (!active || !current(ctx)) return;
+      // OMP can preview the old history while busy. The real input reaches context
+      // before the journal, and may repeat an earlier prompt or contain only media.
+      priorPrompts = active.deferred && event.prompt !== undefined
+        ? promptCount(active.deferred.originals.values()) : undefined;
+      if (!enabled(ctx)) return;
       const core = active.core;
       const lookup = enabled(ctx, 'penro_find') ? ' Use penro_find for exact group boundaries.' : '';
       const guidance = `Use penro_replace alone to condense obsolete work.${lookup} Keep the latest request, exact facts and unresolved tasks. Summaries, receipts and notices are context metadata. Continue after editing. Read originals at ${core.archive}/history.txt:<start>-<end>:raw.`;
@@ -209,7 +225,7 @@ export function createOmpExtension(options: PiOptions = {}) {
         return { messages: preview(sdk, ctx, active, request.slice(0, at)).messages.concat(request.slice(at)) };
       }
       if (steering(request, sm)) return;
-      const session = liveSession(ctx);
+      const session = liveSession(ctx), home = active.home;
       // During prompt preparation isIdle() is already false, but the agent loop hasn't started.
       if (ctx.isIdle() || session?.isCompacting || session?.agent.state?.isStreaming === false ||
           active.model === ctx.model && request.length < active.records.length)
@@ -224,15 +240,25 @@ export function createOmpExtension(options: PiOptions = {}) {
           if (reply?.usage && keyFor(reply) === response) await (advancing = advance(ctx));
         }
       }
-      if (!active || !current(ctx)) return;
+      if (!active || !current(ctx) || active.home !== home) return { messages: [] };
       const state = active, core = state.core, changed = state.model !== ctx.model;
       const projected = changed || stale(state, sm) || state.unpublished || state.length !== sm.getModelBranchView().length
         ? preview(sdk, ctx, state, request) : undefined;
       const messages = projected?.messages ?? state.render(request);
       if (state.budget || changed || projected?.verified === false) {
-        const head = state.head;
+        const head = state.head, pending = state.unpublished, model = ctx.model, revision = sm.bodyRevision;
+        const branch = sm.getBranchView?.() ?? sm.getModelBranchView();
+        const length = branch.length, tail = branch.at(-1);
         const breakdown = await ctx.getContextBreakdown();
-        if (active !== state || !current(ctx) || head !== state.head) return;
+        // Returning undefined would let OMP send the original, unprojected request.
+        if (!active || !current(ctx) || active.home !== home) return { messages: [] };
+        const live = sm.getBranchView?.() ?? sm.getModelBranchView();
+        if (active !== state || head !== state.head || pending !== state.unpublished || model !== ctx.model ||
+            revision !== sm.bodyRevision || live.length !== length || live.at(-1) !== tail) {
+          ctx.ui?.notify?.('Penro: session changed during the input budget check. Request stopped. Retry with the current history.', 'error');
+          ctx.abort();
+          return { messages: [] };
+        }
         const { usableWindow } = modelSettings(ctx, options, breakdown?.thresholdTokens);
         const nonMessage = breakdown?.categories?.reduce((sum: number, { id, tokens }: Host) =>
           id === 'messages' ? sum : sum + tokens, 0) ?? overheadMargin(usableWindow);
@@ -248,6 +274,8 @@ export function createOmpExtension(options: PiOptions = {}) {
           return { messages: [] };
         }
         if (!changed && !state.unpublished && projected?.verified !== false && !stale(state, sm)) {
+          if (priorPrompts !== undefined && promptCount(request) <= priorPrompts) return { messages };
+          priorPrompts = undefined;
           state.budget = 'checked';
           if (state.deferred) {
             publishRestore(state);
