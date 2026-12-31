@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runPython } from '../scripts/python.ts';
 import { session } from './session.ts';
 
 function fixture(t: TestContext) {
@@ -20,7 +21,7 @@ function fixture(t: TestContext) {
   write('package.json', JSON.stringify(manifest));
   write('package-lock.json', JSON.stringify({ packages: { '': {} } }));
   function run(history = '', args: string[] = [], terms?: string) {
-    return spawnSync('python3', ['-B', '-c', `
+    return runPython(['-B', '-c', `
 import sys
 from pathlib import Path
 from scripts import security_audit as audit
@@ -28,7 +29,6 @@ audit.ROOT = Path(sys.argv[1]).resolve()
 audit.git = lambda *args: "" if args[0] == "ls-files" else sys.argv[2]
 sys.exit(audit.main(sys.argv[3:]))
 `, root, history, ...args], {
-      encoding: 'utf8',
       env: { ...process.env, PENRO_AUDIT_DENYLIST_FILE: terms },
     });
   }
@@ -36,7 +36,7 @@ sys.exit(audit.main(sys.argv[3:]))
 }
 
 test('generic leaks are flagged in files and history without echoing values', (t) => {
-  const { root, run, write } = fixture(t);
+  const { run, write } = fixture(t);
   const clean = '123+person@users.noreply.github.com person@example.com';
   write('clean', clean + '\n{"tokens":4173}');
   assert.equal(run(clean).status, 0);
@@ -52,7 +52,6 @@ test('generic leaks are flagged in files and history without echoing values', (t
     'h3Tt9Lw8' + '1VqUAnZ5fG' + 'yEmzC2jXlP467bR',
   ];
   write('leaks', samples.join('\n'));
-  symlinkSync('missing', join(root, 'link'));
   write('.env', '');
   const result = run(samples.map((s) => '+' + s).join('\n') + '\nnew file mode 120000');
   assert.equal(result.status, 1);
@@ -61,9 +60,21 @@ test('generic leaks are flagged in files and history without echoing values', (t
     assert.ok(result.stderr.includes('history:' + (i + 1) + ' ['), result.stderr);
     assert.ok(!result.stderr.includes(sample));
   });
-  assert.match(result.stderr, /link \[symlink\]/);
   assert.match(result.stderr, /\[artifact\]/);
   assert.match(result.stderr, /history:\d+ \[symlink\]/);
+});
+
+test('working tree symlinks are flagged even when dangling', (t) => {
+  const { root, run } = fixture(t);
+  try {
+    symlinkSync('missing', join(root, 'link'));
+  } catch (error) {
+    if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    return t.skip('Windows denied symlink creation');
+  }
+  const result = run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /link \[symlink\]/);
 });
 
 test('external terms support CLI and environment, reject local files and redact matches', (t) => {
@@ -113,13 +124,13 @@ test('git commit attribution emails are allowed while code emails and denylist t
     assert.equal(res.status, 0, res.stderr);
   };
   const audit = (args: string[] = []) =>
-    spawnSync('python3', ['-B', '-c', `
+    runPython(['-B', '-c', `
 import sys
 from pathlib import Path
 from scripts import security_audit as audit
 audit.ROOT = Path(sys.argv[1]).resolve()
 sys.exit(audit.main(sys.argv[2:]))
-`, root, ...args], { encoding: 'utf8' });
+`, root, ...args]);
 
   git(['init', '-q']);
   git(['add', '.']);

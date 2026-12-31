@@ -235,7 +235,60 @@ export function readTargets(tool: string, raw: string, root?: string) {
   }
 
   const normRoot = root ? posix.normalize(toPosix(root)).replace(/\/$/, '') : undefined;
+  const winRoot = Boolean(normRoot && (/^[A-Za-z]:\//.test(normRoot) || normRoot.startsWith('//')));
+  const normRootLower = normRoot?.toLowerCase();
   const ownSession = normRoot ? posix.basename(normRoot) : undefined;
+  const matchToken = (rawToken: string): string | undefined => {
+    const token = toPosix(rawToken);
+    const hasRoot = normRoot
+      ? winRoot
+        ? token.toLowerCase().includes(normRootLower!)
+        : token.includes(normRoot)
+      : false;
+    if (!token.includes('.penro/') && !token.includes('tool-out/') && !hasRoot) return undefined;
+    let full = posix.normalize(token.replace(/^@/, ''));
+    let underOwnRoot = false;
+    if (normRoot) {
+      const prefixMatch = winRoot
+        ? full.toLowerCase().startsWith(normRootLower! + '/')
+        : full.startsWith(normRoot + '/');
+      if (prefixMatch) {
+        full = '.penro/' + full.slice(normRoot.length + 1);
+        underOwnRoot = true;
+      }
+    }
+    let offload: RegExpMatchArray | null = null;
+    if (normRoot) {
+      offload = full.match(/^(?:\.penro\/)?(tool-out\/[^/]+)$/);
+      if (!offload && ownSession) {
+        const prefix = `.penro/${ownSession}/`;
+        if (full.startsWith(prefix)) offload = full.slice(prefix.length).match(/^(tool-out\/[^/]+)$/);
+      }
+    } else {
+      offload = full.match(/(?:^|\/)(tool-out\/[^/]+)$/);
+    }
+    if (offload) return offload[1];
+    if (normRoot) {
+      if (underOwnRoot) {
+        const ownArchive = full.match(/^\.penro\/(history\.txt|catalog(?:\/.*)?)$/);
+        if (ownArchive) return ownArchive[1];
+      }
+      // Match workspace `.penro` alias (no intermediate session directory) or own relative `.penro/<session>/...`,
+      // while ignoring foreign absolute session archives like `C:/other/.penro/two/history.txt`.
+      const aliasArchive = full.match(/(?:^|\/)\.penro\/(history\.txt|catalog(?:\/.*)?)$/);
+      if (aliasArchive) return aliasArchive[1];
+      if (!full.startsWith('/') && !/^[A-Za-z]:\//.test(full) && ownSession) {
+        const prefix = `.penro/${ownSession}/`;
+        if (full.startsWith(prefix)) {
+          const ownRel = full.slice(prefix.length).match(/^(history\.txt|catalog(?:\/.*)?)$/);
+          if (ownRel) return ownRel[1];
+        }
+      }
+      return undefined;
+    }
+    const archive = full.match(/(?:^|\/)\.penro\/(?:[^/]+\/)?(history\.txt|catalog(?:\/.*)?)$/);
+    return archive ? archive[1] : undefined;
+  };
   const targets: string[] = [];
   for (const path of paths) {
     if (path && typeof path === 'object') {
@@ -243,24 +296,17 @@ export function readTargets(tool: string, raw: string, root?: string) {
       continue;
     }
     if (typeof path !== 'string' || !path) continue;
-    for (const rawToken of path.split(/[\s"'\x60()[\]{},;=<>|&]+/)) {
-      const token = toPosix(rawToken);
-      if (!token.includes('.penro/') && !token.includes('tool-out/') && (!normRoot || !token.includes(normRoot))) continue;
-      let full = posix.normalize(token.replace(/^@/, ''));
-      if (normRoot && full.startsWith(normRoot + '/')) full = '.penro/' + full.slice(normRoot.length + 1);
-      let offload: RegExpMatchArray | null = null;
-      if (normRoot) {
-        offload = full.match(/^(?:\.penro\/)?(tool-out\/[^/]+)$/);
-        if (!offload && ownSession) {
-          const prefix = `.penro/${ownSession}/`;
-          if (full.startsWith(prefix)) offload = full.slice(prefix.length).match(/^(tool-out\/[^/]+)$/);
-        }
-      } else {
-        offload = full.match(/(?:^|\/)(tool-out\/[^/]+)$/);
+    const directCandidate = path.trim().replace(/^["']|["']$/g, '');
+    if (directCandidate && !/["'\x60()<>;|&\n]/.test(directCandidate)) {
+      const direct = matchToken(directCandidate);
+      if (direct) {
+        targets.push(direct);
+        continue;
       }
-      const archive = full.match(/(?:^|\/)\.penro\/(?:[^/]+\/)?(history\.txt|catalog(?:\/.*)?)$/);
-      if (offload) targets.push(offload[1]);
-      else if (archive) targets.push(archive[1]);
+    }
+    for (const rawToken of path.split(/[\s"'\x60()[\]{},;=<>|&]+/)) {
+      const matched = matchToken(rawToken);
+      if (matched) targets.push(matched);
     }
   }
   return targets;

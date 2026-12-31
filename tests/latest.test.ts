@@ -420,6 +420,42 @@ test('here-strings, tee outputs, other-session offloads, inherited correction pr
   assert.deepEqual(readTargets('read', JSON.stringify({ path: 'C:\\other\\tool-out\\t01.txt' }), 'C:\\repo\\.penro\\own'), []);
   assert.deepEqual(readTargets('read', JSON.stringify({ path: 'C:\\repo\\.penro\\own\\..\\tool-out\\t01.txt' }), 'C:\\repo\\.penro\\own'), []);
   assert.deepEqual(readTargets('read', JSON.stringify({ path: '.penro\\history.txt' }), 'C:\\repo\\.penro\\own'), ['history.txt']);
+  // Paths with spaces, case-insensitive Windows drives, workspace aliases, and foreign-session isolation.
+  assert.deepEqual(
+    readTargets('read', JSON.stringify({ path: 'C:\\Work Files\\.penro\\own\\tool-out\\t01.txt' }), 'C:\\Work Files\\.penro\\own'),
+    ['tool-out/t01.txt'],
+  );
+  assert.deepEqual(
+    readTargets('bash', JSON.stringify({ command: 'cat "c:/work files/.penro/own/history.txt"' }), 'C:\\Work Files\\.penro\\own'),
+    ['history.txt'],
+  );
+  assert.deepEqual(
+    readTargets('read', JSON.stringify({ path: 'C:\\other\\.penro\\two\\history.txt' }), 'C:\\work\\.penro\\one'),
+    [],
+  );
+  assert.deepEqual(
+    readTargets('read', JSON.stringify({ path: 'C:\\other\\.penro\\two\\catalog\\a.md' }), 'C:\\work\\.penro\\one'),
+    [],
+  );
+  assert.deepEqual(
+    readTargets('read', JSON.stringify({ path: '/repo/.penro/history.txt' }), '/opt/agent/penro-loop/sess-1'),
+    ['history.txt'],
+  );
+  // Windows backslash archive reads bypass bash ingress offload on latest while paper-v1 stays unchanged,
+  // and non-string custom tool commands never throw.
+  const winOffloadLoop = new PenroLoop({ ...session(t), preset: 'latest', tokenEstimator: length });
+  assert.ok(winOffloadLoop.maybeOffloadToolOutput({ toolName: 'bash', command: 'echo ok', text: 'x'.repeat(8000) }));
+  assert.equal(
+    winOffloadLoop.maybeOffloadToolOutput({ toolName: 'bash', command: String.raw`type .penro\history.txt`, text: 'x'.repeat(8000) }),
+    undefined,
+  );
+  assert.doesNotThrow(() =>
+    winOffloadLoop.maybeOffloadToolOutput({ toolName: 'custom', command: ['arg'] as unknown as string, text: 'short' }),
+  );
+  const paperOffloadLoop = new PenroLoop({ ...session(t), preset: 'paper-v1', tokenEstimator: length });
+  assert.ok(
+    paperOffloadLoop.maybeOffloadToolOutput({ toolName: 'bash', command: String.raw`type .penro\history.txt`, text: 'x'.repeat(8000) }),
+  );
 
   for (const preset of ['paper-v1', 'latest'] as const) {
     const est = new SessionEstimators(preset);
