@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.2] - 2027-01-01
+
+- Aligned `penro_context` tool schema and argument validation across Pi, DSH, and SPI with strict-schema nullable placeholders (`queries`, `changes`, `end_id`, `correction`, `override`), split invalid-change diagnostics without mutating caller inputs, and snapshotted replacement inputs once (#40, #41, fixes #36, #37).
+- Extracted reusable Pi display/command (`integrations/pi-ui.ts`) and tool-result (`integrations/pi-tools.ts`) helpers out of `integrations/pi.ts` with sparse-array/single-read parity and dedicated session/UI unit tests (#31, #51).
+- Shared notice header classification (`classifyNoticeKind`), incomplete-tail lookup `self_id` resolution (`findOpenCallNode` / `formatLookupText`), and `activeContextInstructions` across core, Pi, and DSH to eliminate cross-host drift (#54).
+- Made archive and audit tests portable on Windows without symlink privileges, added native Windows CI (`verify-windows`) and a cross-platform Python runner (`scripts/python.ts`), and hardened Windows/POSIX archive-path and foreign-session exclusion consistency in `src/read-targets.ts` and `src/offload.ts` while keeping `paper-v1` strictly frozen (#33, #52).
+- Added full Simplified Chinese documentation (`README.zh-CN.md`), contributor guidance targeting `ai-preview` with non-squash authorship preservation, PR template, and research-to-production community note (#43, #53).
+- Upgraded npm Trusted Publishing (`.github/workflows/publish.yml`) with parallel Linux + Windows verification, Node 24 artifact actions, isolated `ai-preview` vs. `latest` concurrency queues, and independent release-boundary guards inside the privileged publish job.
+
 ## [1.2.1] - 2026-12-25
 
 - Aligned Pi `usableWindow` with `compaction.reserveTokens` and deep-merged per-model `compaction.modelOverrides` via `pi.getSettings()?.compaction` (with global/project `settings.json` fallback), and documented practical `400K`–`500K` daily window tuning in `README.md` (#19, fixes #8).
