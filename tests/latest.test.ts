@@ -441,12 +441,20 @@ test('here-strings, tee outputs, other-session offloads, inherited correction pr
     readTargets('read', JSON.stringify({ path: '/repo/.penro/history.txt' }), '/opt/agent/penro-loop/sess-1'),
     ['history.txt'],
   );
-  // Windows backslash archive reads bypass bash ingress offload consistently with POSIX slashes.
+  // Windows backslash archive reads bypass bash ingress offload on latest while paper-v1 stays unchanged,
+  // and non-string custom tool commands never throw.
   const winOffloadLoop = new PenroLoop({ ...session(t), preset: 'latest', tokenEstimator: length });
   assert.ok(winOffloadLoop.maybeOffloadToolOutput({ toolName: 'bash', command: 'echo ok', text: 'x'.repeat(8000) }));
   assert.equal(
     winOffloadLoop.maybeOffloadToolOutput({ toolName: 'bash', command: String.raw`type .penro\history.txt`, text: 'x'.repeat(8000) }),
     undefined,
+  );
+  assert.doesNotThrow(() =>
+    winOffloadLoop.maybeOffloadToolOutput({ toolName: 'custom', command: ['arg'] as unknown as string, text: 'short' }),
+  );
+  const paperOffloadLoop = new PenroLoop({ ...session(t), preset: 'paper-v1', tokenEstimator: length });
+  assert.ok(
+    paperOffloadLoop.maybeOffloadToolOutput({ toolName: 'bash', command: String.raw`type .penro\history.txt`, text: 'x'.repeat(8000) }),
   );
 
   for (const preset of ['paper-v1', 'latest'] as const) {
