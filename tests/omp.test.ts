@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
@@ -263,6 +263,7 @@ for (const kind of ['tree', 'clear']) {
     h.push('user', 'new task');
     h.push('developer', plan.content, { synthetic: true, attribution: 'agent' });
     await h.fire(`session_${kind}`);
+    assert.deepEqual((await h.view()).at(-1)?.content, plan.content);
     assert.equal(h.core().find(['reused instructions']).length, 1);
   });
 }
@@ -275,9 +276,9 @@ function shakeView(h: PlanHost) {
   Object.assign(h.sm, { getEntry, getBranchView, getBranch: getBranchView });
   return (index: number, op: Host, patch: Host, withDelta = true) => {
     const old = h.branch[index];
-    const data = { at: 100, ops: [{ entryId: old.id, ...op }] };
-    const delta = { type: 'custom', id: 'delta', customType: 'shake-delta-v1', data };
-    raw.set(old.id, old);
+    const data = { at: patch.prunedAt ?? patch.shakeRewriteAt, ops: [{ entryId: old.id, ...op }] };
+    const delta = { type: 'custom', id: 'delta' + data.at, customType: 'shake-delta-v1', data };
+    if (!raw.has(old.id)) raw.set(old.id, old);
     if (withDelta) raw.set(delta.id, delta);
     h.branch[index] = { ...old, message: { ...old.message, ...patch } };
     h.branch.push({ ...delta, customType: 'shake-delta-v1:applied', data: undefined });
@@ -285,28 +286,34 @@ function shakeView(h: PlanHost) {
   };
 }
 
-async function repeatedRead(t: TestContext) {
-  const h = await host(t), shake = shakeView(h);
+function reportReads(h: PlanHost) {
+  const shake = shakeView(h);
   const input = { path: 'report.txt' };
-  const read = async (id: string, text: string) => {
+  const read = async (id: string, text: string, ...images: Host[]) => {
     const message = h.push('assistant', [{ type: 'toolCall', name: 'read', id, arguments: input }],
       { stopReason: 'toolUse', usage: { input: 300, output: 10 } });
     h.fire('assistant_message', { message });
-    const event = { toolName: 'read', toolCallId: id, input, content: [{ type: 'text', text }] };
+    const event = { toolName: 'read', toolCallId: id, input, content: [{ type: 'text', text }, ...images] };
     const { content, details } = await h.fire('tool_result', event) ?? event;
     const result = h.push('toolResult', content, { toolName: 'read', toolCallId: id, details, isError: false });
     return () => h.fire('turn_end', { message, toolResults: [result] });
   };
+  const notice = 'Superseded by a later read of report.txt';
+  const prune = (index: number, at: number, withDelta = true) =>
+    shake(index, { kind: 'prune', toolCallId: h.branch[index].message.toolCallId, notice },
+      { content: [{ type: 'text', text: notice }], prunedAt: at }, withDelta);
+  return { read, prune, notice, shake };
+}
+
+async function repeatedRead(t: TestContext) {
+  const h = await host(t), { read, prune, notice } = reportReads(h);
   const first = await read('first', 'evidence '.repeat(25000));
   await first();
   const index = h.branch.length - 1, old = h.branch[index];
   assert.match(old.message.content[0].text, /tool-out/);
   await h.replace();
   const second = await read('second', 'updated report ' + 'data '.repeat(100));
-  const notice = 'Superseded by a later read of report.txt';
-  const prune = (withDelta = true) => shake(index, { kind: 'prune', toolCallId: 'first', notice },
-    { content: [{ type: 'text', text: notice }], prunedAt: 100 }, withDelta);
-  return { ...h, old, second, prune, notice };
+  return { ...h, old, second, prune: (withDelta = true) => prune(index, 100, withDelta), notice };
 }
 
 for (const cold of [false, true]) {
@@ -397,6 +404,99 @@ for (const change of ['changed hidden original', 'rewritten source', 'conflictin
     assert.doesNotMatch(JSON.stringify(messages), /penro_receipt/);
   });
 }
+
+test('a whole fork can rewind across a superseded read without losing the earlier edit', async t => {
+  const h = await repeatedRead(t);
+  h.prune();
+  await h.second();
+  const expected = await h.view(), newLeafId = h.branch.at(-1)!.id;
+  assert.ok(hasSummary(expected));
+  h.push('user', 'discard on rewind');
+  await h.fire('agent_end');
+  await h.fork();
+  const oldLeafId = h.branch.pop()!.id;
+  h.sm.bodyRevision++;
+  await h.fire('session_tree', { oldLeafId, newLeafId });
+  assert.deepEqual(await h.view(), expected);
+  await h.open();
+  assert.deepEqual(await h.view(), expected);
+  assert.doesNotMatch(h.history(), /discard on rewind/);
+});
+
+test('clearing images then superseding the same read keeps the deletion, fold and receipt', async t => {
+  const h = await host(t), { read, shake, prune, notice } = reportReads(h);
+  const image = { type: 'image', mimeType: 'image/png', data: 'YWJj' };
+  const first = await read('first', 'old scan', image);
+  await first();
+  const index = h.branch.length - 1, [a, b] = h.core().view();
+  await h.call('penro_replace', { changes: [edit(a.id), edit(b.id, null)] });
+  const receipt = (await h.view()).at(-1)!.content;
+  assert.match(receipt, /penro_receipt/);
+  const caption = [{ type: 'text', text: 'old scan' }];
+  shake(index, { kind: 'images' }, { content: caption, shakeRewriteAt: 100 });
+  await h.fire('agent_start');
+  assert.deepEqual((await h.view()).find(m => m.toolCallId === 'first')?.content, caption);
+  const second = await read('second', 'new scan');
+  prune(index, 101);
+  await second();
+  for (const reopen of [false, true]) {
+    if (reopen) await h.open();
+    const messages = await h.view();
+    assert.ok(hasSummary(messages));
+    assert.ok(messages.some(m => m.content === receipt));
+    assert.doesNotMatch(JSON.stringify(messages), /original-only marker|old scan|YWJj/);
+    const result = messages.find(m => m.toolCallId === 'first')!;
+    assert.deepEqual(result.content, [{ type: 'text', text: notice }]);
+    assert.equal(result.shakeRewriteAt, 100);
+    assert.equal(result.prunedAt, 101);
+    assert.equal(messages.find(m => m.toolCallId === 'second')?.content[0].text, 'new scan');
+  }
+  image.data = 'ZGVm';
+  await h.open();
+  const raw = await h.view();
+  assert.match(raw[1].content, /original-only marker/);
+  assert.doesNotMatch(JSON.stringify(raw), /penro_summary|penro_receipt/);
+});
+
+test('rewinding after restart verifies the earlier edit between two read prunes', async t => {
+  const h = await host(t), { read, prune, notice } = reportReads(h);
+  const first = await read('first', 'first report');
+  await first();
+  const a = h.branch.length - 1, original = h.branch[a].message;
+  const second = await read('second', 'second report');
+  const b = h.branch.length - 1;
+  prune(a, 100);
+  await second();
+  await h.replace();
+  const receipt = (await h.view()).at(-1)!.content;
+  assert.match(receipt, /penro_receipt/);
+  const third = await read('third', 'third report');
+  prune(b, 101);
+  await third();
+  await h.fire('agent_end');
+  const earlier = await h.view(), cut = h.branch.length;
+  assert.ok(hasSummary(earlier));
+  assert.ok(earlier.some(m => m.content === receipt));
+  assert.deepEqual(earlier.filter(m => m.toolName === 'read').map(m => m.content[0].text),
+    [notice, notice, 'third report']);
+  await h.call('penro_find', { queries: ['previous'] });
+  await h.call('penro_replace', { changes: [edit(h.core().view()[0].id, 'future summary')] });
+  const later = await h.view();
+  assert.match(later[0].content, /future summary/);
+  assert.match(later.at(-1)!.content, /penro_receipt/);
+  await h.open();
+  assert.deepEqual(await h.view(), later);
+  h.branch.length = cut;
+  await h.open();
+  assert.deepEqual(await h.view(), earlier);
+  await h.open();
+  assert.deepEqual(await h.view(), earlier);
+  original.content[0].text = 'rewritten behind the first prune';
+  await h.open();
+  const raw = await h.view();
+  assert.match(raw[1].content, /original-only marker/);
+  assert.doesNotMatch(JSON.stringify(raw), /penro_summary|penro_receipt/);
+});
 
 for (const kind of ['images', 'elide']) {
   test(`/shake ${kind} keeps unrelated edits on restart, but not over a rewritten original`, async t => {
@@ -918,6 +1018,7 @@ test('/tree abandons both sibling edits without rewriting their archives', async
   const reset = h.core().archive;
   assert.notEqual(reset, original);
   assert.notEqual(reset, sibling);
+  h.ctx.isIdle = () => false;
   assert.doesNotMatch(JSON.stringify(await h.view()), /penro_summary|penro_receipt/);
   h.branch.splice(3, Infinity, ...right);
   await h.open();
@@ -934,6 +1035,69 @@ async function twiceEditedSession(t: TestContext) {
   await h.call('penro_replace', { changes: [edit(id, 'future summary')] });
   assert.match((await h.view())[0].content, /future summary/);
   return { ...h, retained, cut: end, id };
+}
+
+function archiveSnapshot(archive: string) {
+  return ['../current', 'history.jsonl', 'history.txt', 'active.json'].map(file => readFileSync(join(archive, file), 'utf8'));
+}
+
+test('an unknown journal version cannot authorize replay of an edit or its receipt', async t => {
+  const h = await host(t);
+  await h.replace();
+  const file = join(h.core().archive, '..', 'current');
+  const head = JSON.parse(readFileSync(file, 'utf8'));
+  head.journal.version = head.edit.journal.version = 'unsupported';
+  writeFileSync(file, JSON.stringify(head));
+  await h.open();
+  const messages = await h.view();
+  assert.match(messages[1].content, /original-only marker/);
+  assert.doesNotMatch(JSON.stringify(messages), /penro_summary|penro_receipt/);
+});
+
+for (const change of ['append', 'rewritten tail', 'changed source']) {
+  test(`cold ${change} preserves the published checkpoint through preview and budget abort`, async t => {
+    const h = await twiceEditedSession(t), latest = await h.view(), prior = h.core().archive;
+    const before = archiveSnapshot(prior), source = h.branch[1].message.content;
+    const prefix = change === 'rewritten tail' ? h.retained : latest;
+    if (change === 'rewritten tail') h.branch.length = h.cut;
+    if (change === 'changed source') h.branch[1].message.content += 'revised while away';
+    const prompt = h.push('user', change === 'changed source' ? 'new' : 'new '.repeat(3000), { attribution: 'user' });
+    h.ctx.isIdle = () => true;
+    await h.open();
+    const preview = await h.view();
+    if (change === 'changed source') {
+      assert.match(preview[1].content, /revised while away/);
+      assert.doesNotMatch(JSON.stringify(preview), /penro_summary|penro_receipt/);
+      await h.run('preset experimental');
+    } else assert.deepEqual(preview.slice(0, -1), prefix);
+    assert.equal(preview.at(-1)!.content, prompt.content);
+    assert.equal(h.aborted(), 0);
+    await h.fire('agent_end');
+    assert.deepEqual(archiveSnapshot(prior), before);
+    h.ctx.isIdle = () => false;
+    await h.fire('agent_start');
+    assert.deepEqual(await h.view(), []);
+    assert.equal(h.aborted(), 1);
+    await h.fire('agent_end');
+    assert.deepEqual(archiveSnapshot(prior), before);
+    if (change === 'changed source') {
+      h.branch[1].message.content = source;
+      h.branch.pop();
+      await h.open();
+      assert.deepEqual(await h.view(), latest);
+      assert.equal(h.core().archive, prior);
+      return;
+    }
+    prompt.content = 'short enough';
+    await h.open();
+    const sent = await h.view(), published = h.core().archive;
+    assert.deepEqual(sent.slice(0, -1), prefix);
+    assert.equal(sent.at(-1)!.content, prompt.content);
+    assert.match(h.history(), /short enough/);
+    await h.open();
+    assert.equal(h.core().archive, published);
+    assert.deepEqual(await h.view(), sent);
+  });
 }
 
 for (const kind of ['session_tree', 'implicit', 'offline']) {
@@ -1090,6 +1254,7 @@ test('offline ID reuse stays blocked through an error and F5 until a fresh find 
   const id = h.core().view()[1].id, args = { changes: [edit(id, null)] };
   h.branch[1].message.content = 'different source while away';
   await h.open();
+  assert.equal((await h.view())[1].content, 'different source while away');
   assert.equal(h.core().view()[1].id, id);
   await h.reject('penro_replace', args);
   await h.fire('agent_end');
@@ -1133,6 +1298,7 @@ test('a new map authorizes the next call, not a retry from before the map', asyn
   const h = await host(t);
   h.branch[1].message.content = 'updated source ' + 'evidence '.repeat(12000);
   await h.open();
+  assert.match((await h.view())[1].content, /updated source/);
   const args = { changes: [edit(h.core().view()[1].id, null)] };
   await h.reject('penro_replace', args);
   await h.fire('agent_end');
@@ -1380,8 +1546,7 @@ test('export and compaction preview an unsynced tail without publishing it or re
   const h = await host(t);
   await h.replace();
   const core = h.core(), before = await h.view(), stats = core.status(), nodes = core.view();
-  const files = ['history.jsonl', 'history.txt', 'active.json', '../current'];
-  const snapshot = () => files.map(file => readFileSync(join(core.archive, file), 'utf8'));
+  const snapshot = () => archiveSnapshot(core.archive);
   const archive = snapshot(), count = h.branch.length;
   const next = core.preview([{ id: 'probe', role: 'user', content: 'uncommitted' }])[0].id;
   h.push('user', 'unsynced tail');
@@ -1447,6 +1612,7 @@ test('restored raw history ignores an old usage anchor and counts current non-me
 for (const preview of [false, true]) {
   test(`a prompt appended after agent_start is checked against the restored budget (busy preview=${preview})`, async t => {
     const h = await host(t, { tokenEstimator: text => text.length });
+    const before = archiveSnapshot(h.core().archive);
     await h.open();
     const prompt = 'new foreground request '.repeat(20);
     await h.fire('before_agent_start', { systemPrompt: [], prompt });
@@ -1461,6 +1627,13 @@ for (const preview of [false, true]) {
     h.push('user', prompt, { attribution: 'user' });
     assert.deepEqual(await h.view(), []);
     assert.ok(aborted);
+    await h.fire('agent_end');
+    assert.deepEqual(archiveSnapshot(h.core().archive), before);
+    h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 2000, categories: [] });
+    await h.fire('agent_start');
+    assert.equal((await h.view()).at(-1)?.content, prompt);
+    await h.open();
+    assert.equal((await h.view()).at(-1)?.content, prompt);
   });
 }
 

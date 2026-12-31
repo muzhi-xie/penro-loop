@@ -22,7 +22,8 @@ export function modelSettings(ctx: Host, options: PiOptions, threshold?: number)
     usableWindow: options.usableWindow ?? Math.max(1, usable) };
 }
 
-type Journal = { length: number; digest: string; approvals?: string | null };
+const journalVersion = 1;
+type Journal = { version: typeof journalVersion; length: number; digest: string; approvals: string | null };
 type Prefix = { count: number; digest: string; journal: Journal; native?: string | null };
 type Head = Prefix & {
   run: string; owner: string; commit?: string;
@@ -68,6 +69,7 @@ const coldPrefixes = new WeakMap<Host, ColdPrefix>();
 
 function journalStamp(sm: Host, prior?: Journal, length?: number, warm = false): Journal | undefined {
   const branch: Host[] = sm.getBranchView?.() ?? sm.getModelBranchView();
+  if (prior?.version !== undefined && prior.version !== journalVersion) return;
   if (prior && sm.getBranchView && branch.length !== sm.getModelBranchView().length) return;
   length ??= branch.length;
   if (length > branch.length || prior && (!Number.isSafeInteger(prior.length) || prior.length < 0 || prior.length > length)) return;
@@ -77,7 +79,7 @@ function journalStamp(sm: Host, prior?: Journal, length?: number, warm = false):
   const hash = prefix?.hash.copy() ?? createHash('sha256');
   let approvals = prefix?.approvals?.copy();
   const matches = () => !prior || hash.copy().digest('hex') === prior.digest &&
-    (prior.approvals === undefined || (approvals?.copy().digest('hex') ?? null) === prior.approvals);
+    (approvals?.copy().digest('hex') ?? null) === prior.approvals;
   for (let i = prefix?.length ?? 0; i < length; i++) {
     if (i === prior?.length && !matches()) return;
     const row = branch[i];
@@ -97,21 +99,22 @@ function journalStamp(sm: Host, prior?: Journal, length?: number, warm = false):
     }
   }
   if (length === prior?.length && !matches()) return;
-  return { length, digest: hash.digest('hex'), approvals: approvals?.digest('hex') ?? null };
+  return { version: journalVersion, length, digest: hash.digest('hex'), approvals: approvals?.digest('hex') ?? null };
 }
 
 // The raw prefix authenticates the originals, including previous deltas. OMP owns
 // the actual projection; only an applied delta addressing that prefix can revise it.
 function revisedPrefix(sm: Host, start: number) {
   const branch: Host[] = sm.getModelBranchView();
-  if (!sm.getEntry) return false;
-  let targets: Map<string, Host> | undefined;
+  const originals: Host[] | undefined = sm.getBranchView?.();
+  if (!originals) return false;
+  let targets: Map<string, { op: Host; at: number }> | undefined;
   for (let i = start; i < branch.length; i++) {
     const row = branch[i];
     if (row.type !== 'custom' || row.customType !== 'shake-delta-v1:applied') continue;
-    const delta = sm.getEntry(row.id), data = delta?.data;
+    const delta = originals[i], data = delta?.data;
     if (row.data !== undefined || delta?.type !== 'custom' || delta.customType !== 'shake-delta-v1' ||
-        delta.id !== row.id || !Number.isSafeInteger(data?.at) || data.at < 0 || !Array.isArray(data.ops)) return false;
+        delta.id !== row.id || !Number.isSafeInteger(data?.at) || data.at < 0 || !Array.isArray(data.ops)) return;
     targets ??= new Map();
     for (const op of data.ops) if (typeof op?.entryId === 'string') targets.set(op.entryId, { op, at: data.at });
   }
@@ -120,13 +123,18 @@ function revisedPrefix(sm: Host, start: number) {
   for (let i = 0; i < start; i++) {
     const row = branch[i], change = targets.get(row.id);
     if (!change) continue;
-    const raw = sm.getEntry(row.id);
-    if (!raw || raw.id !== row.id || raw.type !== row.type) return false;
+    const raw = originals[i];
+    if (raw.id !== row.id || raw.type !== row.type) return;
     if (raw === row) continue;
     const { op, at } = change;
-    if (op.kind === 'prune' && (raw.message?.role !== 'toolResult' || raw.message.toolCallId !== op.toolCallId ||
-        isPenroTool(raw.message.toolName) || !isDeepStrictEqual(row.message, { ...raw.message,
-          content: [{ type: 'text', text: op.notice }], prunedAt: at }))) return false;
+    // Prune replaces content, not metadata inherited from earlier edits on this path.
+    if (op.kind === 'prune') {
+      const before = raw.message, after = row.message;
+      if (before?.role !== 'toolResult' || before.toolCallId !== op.toolCallId || isPenroTool(before.toolName) ||
+          after?.role !== before.role || after.toolCallId !== before.toolCallId || after.toolName !== before.toolName ||
+          after.timestamp !== before.timestamp || after.isError !== before.isError || after.prunedAt !== at ||
+          typeof op.notice !== 'string' || !isDeepStrictEqual(after.content, [{ type: 'text', text: op.notice }])) return;
+    }
     revised = true;
   }
   return revised;
@@ -134,7 +142,9 @@ function revisedPrefix(sm: Host, start: number) {
 
 function matchJournal(sm: Host, prior: Journal, length?: number, warm = false) {
   const journal = journalStamp(sm, prior, length, warm);
-  return journal && { journal, revised: revisedPrefix(sm, prior.length) };
+  if (!journal) return;
+  const revised = revisedPrefix(sm, prior.length);
+  if (revised !== undefined) return { journal, revised };
 }
 
 function editPrefix(head: Head, sm: Host) {
@@ -232,7 +242,7 @@ export type OmpSession = {
   session: string; file?: string; root: string; home: string; head: Head;
   core: PiSession; records: Message[]; render: (messages: Host[]) => Host[];
   length: number; tail?: Host; revision: number; model?: Host; openedAt: number;
-  checkBudget: boolean; retry?: Retry;
+  budget?: 'pending' | 'checked'; deferred?: Message[]; retry?: Retry;
   unpublished?: { index: number; row: Host; id: string; name: string; journal: Journal; digest: string };
 };
 
@@ -241,7 +251,11 @@ export function saveSession(state: OmpSession, idsKnown = false) {
   const idsFrom = idsKnown ? head.idsFrom ?? state.retry?.count ?? head.count : head.idsFrom;
   if (head.idsFrom === idsFrom && head.preset === core.preset) return;
   const next = { ...head, idsFrom, preset: core.preset };
-  if (state.file) writeHead(state.home, next);
+  if (state.file && !state.deferred) writeHead(state.home, next);
+  else if (state.file && head.preset !== core.preset) {
+    const saved = checkpoint(state.home);
+    if (saved?.run === head.run) writeHead(state.home, { ...saved, preset: core.preset });
+  }
   state.head = next;
 }
 
@@ -252,12 +266,16 @@ function seed(sdk: Host, ctx: Host, root: string, event: Host, previous: OmpSess
       previous.session === child.session || previous.unpublished || !previous.head.commit) return;
   const sm = ctx.sessionManager, header = sm.getHeader();
   if (header?.parentSession !== previous.session || header.forkTrigger !== 'fork') return;
-  const { core, head } = previous;
-  if (!head.journal || !journalStamp(sm, head.journal, head.journal.length)) return;
+  const { core } = previous;
+  const head = previous.deferred ? checkpoint(previous.home) : previous.head;
+  if (!head?.commit || head.run !== previous.head.run || head.owner !== previous.head.owner ||
+      !head.journal || !journalStamp(sm, head.journal, head.journal.length)) return;
   const data = batch(sdk, ctx, core);
   if (data.records.length !== head.count || changedView(head, data) || !verified(core, head, data)) return;
-  // A message-arrival boundary would roll back later native compaction even on an exact fork.
-  const fork = core.fork({ ...child, point: {} });
+  // A revised read can evict the receipt's ancestor. A native cut, in contrast,
+  // must inherit only the live slice, never the older commit's excluded prefix.
+  const revised = head.edit?.journal && !changedView(head.edit, data) && revisedPrefix(sm, head.edit.journal.length);
+  const fork = core.fork({ ...child, point: revised ? { commit: head.commit } : {} });
   const history = fork.history(), commits = new Set(history);
   // A seed may contain a later tail than its last receipt. Only copied ancestor
   // commits can serve as that receipt's rewind point in the child's archive.
@@ -331,12 +349,14 @@ export function preview(sdk: Host, ctx: Host, state: OmpSession, request: Host[]
 
 type Publication = { count: number; length: number; previous: Head };
 
-function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, data: Batch,
-  prior: Pick<Head, 'run' | 'owner' | 'idsFrom' | 'commit' | 'edit'>, journal: Journal, publication?: Publication) {
+function project(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, data: Batch,
+  prior: Pick<Head, 'run' | 'owner' | 'idsFrom' | 'commit' | 'edit'>, journal: Journal, defer: boolean,
+  publication?: Publication) {
   const { run, owner, idsFrom } = prior;
   const { core, home } = state, { records } = data;
   const branch = ctx.sessionManager.getModelBranchView();
-  const nodes = core.sync(editable(data));
+  const input = editable(data);
+  const nodes = defer ? core.preview(input) : core.sync(input);
   const render = renderer(core, data, nodes);
   const preset = core.preset, commit = core.history().at(-1);
   const native = data.viewKey;
@@ -350,10 +370,19 @@ function publish(state: Pick<OmpSession, 'core' | 'home' | 'file'>, ctx: Host, d
         earlier: previous.edit && writeHead(home, previous, 'earlier') };
     } else head.edit = prior.commit === commit ? prior.edit : { count: head.count, digest: head.digest, journal, native, commit };
   }
-  if (state.file) writeHead(home, head);
+  if (!defer && state.file) writeHead(home, head);
   const tail = (ctx.sessionManager.getBranchView?.() ?? branch).at(-1);
-  return { head, retry: failedCall(data, ctx.sessionManager), render, records, length: branch.length, tail,
+  return { head, deferred: defer ? input : undefined, retry: failedCall(data, ctx.sessionManager), render, records,
+    length: branch.length, tail,
     revision: ctx.sessionManager.bodyRevision, model: ctx.model, unpublished: undefined };
+}
+
+// sync also changes the archive's live base. Neither it nor current may advance on a rejected restore.
+export function publishRestore(state: OmpSession) {
+  if (!state.deferred) return;
+  state.core.sync(state.deferred);
+  writeHead(state.home, state.head);
+  state.deferred = undefined;
 }
 
 export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, event: Host, previous?: OmpSession): OmpSession {
@@ -402,8 +431,8 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
       }
       if (!verified(core, point, data, proof.edit, proof.revised, sealed)) continue;
       const child = core.fork({ session, directory: join(home, run), workspace: ctx.cwd, point: { commit: sealed } });
-      edit = proof.edit;
       commit = child.history().at(-1);
+      edit = { ...proof.edit, commit };
       break;
     }
     core = open(run);
@@ -411,9 +440,10 @@ export function start(sdk: Host, ctx: Host, options: PiOptions, root: string, ev
   }
   const state = { root, session, file, home, core };
   const idsFrom = saved && !match?.revised && !changedView(saved, data) ? saved.idsFrom ?? null : data.records.length ? null : 0;
-  const current = publish(state, ctx, data, { run, owner, idsFrom, commit, edit }, match?.journal ?? journalStamp(sm)!);
+  const defer = !!file && !clear && (head !== undefined || existsSync(join(home, 'current')));
+  const current = project(state, ctx, data, { run, owner, idsFrom, commit, edit }, match?.journal ?? journalStamp(sm)!, defer);
   options.onCore?.(core);
-  return { ...state, ...current, openedAt: current.length, checkBudget: current.length > 0 };
+  return { ...state, ...current, openedAt: current.length, budget: defer || current.length > 0 ? 'pending' : undefined };
 }
 
 export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions, compact?: Host) {
@@ -456,7 +486,7 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
   if (!compact && !match.revised && !changed && (count > data.records.length ||
       digest(data.records, count) !== (pending?.digest ?? state.head.digest)))
     return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
-  if (state.model !== ctx.model || changed && !compact) state.checkBudget = true;
+  if (state.model !== ctx.model || changed && !compact) state.budget = 'pending';
   let idsFrom = state.head.idsFrom;
   if (found) idsFrom ??= data.records.length;
   else if (compact && idsFrom !== null) idsFrom = 0;
@@ -469,7 +499,8 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
     if (!count) return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
     publication = { count, length: receipt + 1, previous: state.head };
   }
-  return Object.assign(state, publish(state, ctx, data, prior, match.journal, publication));
+  const defer = !!state.file && !compact && !pending && state.budget === 'pending';
+  return Object.assign(state, project(state, ctx, data, prior, match.journal, defer, publication));
 }
 
 export function pending(sdk: Host, ctx: Host, state: OmpSession, id: string, name: 'penro_find' | 'penro_replace') {

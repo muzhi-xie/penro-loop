@@ -4,7 +4,7 @@ import type { Replacement } from '../src/spi.ts';
 import { resolvePreset } from '../src/presets.ts';
 import { agentDirectory, applyNotice, ompOutputPath, pendingNotice, sideReminder } from './omp-compat.ts';
 import { blocks, isPenroTool, type Host } from './omp-messages.ts';
-import { modelSettings, pending, preview, saveSession, stale, start, sync, type OmpSession } from './omp-session.ts';
+import { modelSettings, pending, preview, publishRestore, saveSession, stale, start, sync, type OmpSession } from './omp-session.ts';
 import { overheadMargin, type PiOptions } from './pi.ts';
 import { usesOpenAIResponsesInstructionsNotice } from './pi-openai-responses.ts';
 import { defaults, loadPreferences, settings, starline } from './pi-settings.ts';
@@ -76,7 +76,8 @@ export function createOmpExtension(options: PiOptions = {}) {
     let active: OmpSession | undefined, owner: Host | undefined, unregister: (() => void) | undefined;
     let notice: string | undefined, prepared: string | undefined, instructions: ReturnType<typeof pendingNotice>;
     let response: string | undefined, advancing: Promise<void> | undefined;
-    let checked: OmpSession | undefined, advertised: OmpSession | undefined;
+    let advertised: OmpSession | undefined;
+    let deferredTurn: boolean | undefined;
     const current = (ctx: Host) => !!active && ctx.agent === owner && active.session === ctx.sessionManager.getSessionId() &&
       active.file === ctx.sessionManager.getSessionFile();
     const enabled = (ctx: Host, name = 'penro_replace') =>
@@ -87,7 +88,8 @@ export function createOmpExtension(options: PiOptions = {}) {
       return session?.sessionManager === ctx.sessionManager ? session : undefined;
     }
     function clearTurn() {
-      notice = instructions = prepared = response = advancing = checked = advertised = undefined;
+      notice = instructions = prepared = response = advancing = advertised = undefined;
+      deferredTurn = undefined;
       display.noticeKind = '';
       sideReminders.clear();
     }
@@ -160,11 +162,13 @@ export function createOmpExtension(options: PiOptions = {}) {
       const state = active, turn = response;
       const threshold = (await ctx.getContextBreakdown())?.thresholdTokens;
       if (active !== state || response !== turn || !current(ctx)) return;
+      if (state.budget === 'checked') state.budget = 'pending';
       active = sync(sdk, ctx, state, options);
       const core = active.core;
       core.updateModel(modelSettings(ctx, options, threshold));
-      instructions = checked = advertised = undefined;
-      notice = enabled(ctx) ? core.buildTransientNotice(newTurn) : undefined;
+      instructions = advertised = undefined;
+      deferredTurn = active.deferred ? newTurn : undefined;
+      notice = !active.deferred && enabled(ctx) ? core.buildTransientNotice(newTurn) : undefined;
       display.noticeKind = noticeKind(notice);
       refresh(ctx, core, display);
     }
@@ -225,9 +229,10 @@ export function createOmpExtension(options: PiOptions = {}) {
       const projected = changed || stale(state, sm) || state.unpublished || state.length !== sm.getModelBranchView().length
         ? preview(sdk, ctx, state, request) : undefined;
       const messages = projected?.messages ?? state.render(request);
-      if (state.checkBudget || changed || projected?.verified === false) {
+      if (state.budget || changed || projected?.verified === false) {
+        const head = state.head;
         const breakdown = await ctx.getContextBreakdown();
-        if (active !== state || !current(ctx)) return;
+        if (active !== state || !current(ctx) || head !== state.head) return;
         const { usableWindow } = modelSettings(ctx, options, breakdown?.thresholdTokens);
         const nonMessage = breakdown?.categories?.reduce((sum: number, { id, tokens }: Host) =>
           id === 'messages' ? sum : sum + tokens, 0) ?? overheadMargin(usableWindow);
@@ -237,11 +242,21 @@ export function createOmpExtension(options: PiOptions = {}) {
           ? tokenizer.countMessages(messages)
           : messages.reduce((n, m) => n + estimate(typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? m)), 0));
         if (tokens > usableWindow) {
+          state.budget = 'pending';
           ctx.ui?.notify?.(`Penro: restored history exceeds the input budget (${tokens} > ${usableWindow}). Request stopped. Check the history or rewind further.`, 'error');
           ctx.abort();
           return { messages: [] };
         }
-        if (!changed && projected?.verified !== false) checked = state;
+        if (!changed && !state.unpublished && projected?.verified !== false && !stale(state, sm)) {
+          state.budget = 'checked';
+          if (state.deferred) {
+            publishRestore(state);
+            if (deferredTurn !== undefined && enabled(ctx)) notice = core.buildTransientNotice(deferredTurn);
+            deferredTurn = undefined;
+            display.noticeKind = noticeKind(notice);
+            refresh(ctx, core, display);
+          }
+        }
       }
       if (changed || state.unpublished || projected?.verified === false || !notice || !enabled(ctx)) return { messages };
       const canFind = enabled(ctx, 'penro_find');
@@ -278,7 +293,7 @@ export function createOmpExtension(options: PiOptions = {}) {
       }
       if (event.type === 'assistant_message') replies.set(key, count + 1);
       if (active.model === ctx.model) {
-        if (checked === active) active.checkBudget = false;
+        if (active.budget === 'checked') active.budget = undefined;
         if (advertised === active && !stale(active, ctx.sessionManager)) saveSession(active, true);
       }
       const measured = u.tokensMissing ? undefined : u.input_tokens ?? u.input + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
