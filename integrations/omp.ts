@@ -152,11 +152,6 @@ export function createOmpExtension(options: PiOptions = {}) {
     }
     for (const name of ['session_start', 'session_switch', 'session_branch', 'session_tree', 'session_clear'])
       pi.on(name, open);
-    pi.on('session_before_switch', (event: Host, ctx: Host) => {
-      // A whole-session fork may be the first operation after resume.
-      if (event.reason === 'fork' && ctx.isIdle() && owner === ctx.agent && !active)
-        return open({ type: 'session_switch' }, ctx);
-    });
     pi.on('session_shutdown', (_: Host, ctx: Host) => {
       if (owner !== ctx.agent || active && !current(ctx)) return;
       owner = undefined;

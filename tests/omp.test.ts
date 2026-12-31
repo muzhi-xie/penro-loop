@@ -772,7 +772,21 @@ test('a whole fork can rewind to its inherited receipt and revisit the same leaf
   assert.deepEqual(await h.view(), expected);
 });
 
-for (const kind of ['entry', 'older entry', 'filtered', 'rewritten', 'cold', 'busy', 'unpublished']) {
+test('a whole fork inherits edits and receipts after the reopened parent publishes its restored tail', async t => {
+  const h = await host(t);
+  await h.replace();
+  h.push('user', 'restored tail');
+  await h.open();
+  const published = await h.view();
+  assert.ok(hasSummary(published));
+  assert.ok(published.some(m => /penro_receipt/.test(m.content)));
+  assert.equal(published.at(-1)!.content, 'restored tail');
+  await h.fork();
+  assert.deepEqual(await h.view(), published);
+});
+
+for (const kind of ['entry', 'older entry', 'filtered', 'rewritten', 'cold', 'busy', 'reopened',
+  'unpublished', 'unpublished after reopen', 'unpublished after settings and preview']) {
   test(`${kind} fork starts from raw child history, not the parent archive`, async t => {
     const h = await host(t);
     await h.replace();
@@ -783,13 +797,21 @@ for (const kind of ['entry', 'older entry', 'filtered', 'rewritten', 'cold', 'bu
       h.branch.length = end;
     } else if (kind === 'rewritten') {
       h.branch[1].message.content = 'new source';
-    } else if (kind === 'unpublished') {
+    } else if (kind === 'reopened') {
+      await h.open();
+    } else if (kind.startsWith('unpublished')) {
       h.push('user', 'unpublished parent fact');
       const args = { queries: ['unpublished'] };
       h.push('assistant', [{ type: 'toolCall', name: 'penro_find', id: 'wire', arguments: args }], { stopReason: 'toolUse' });
       await h.execute('penro_find', args);
       assert.match(h.history(), /unpublished parent fact/);
       h.branch.length = end;
+      if (kind !== 'unpublished') await h.open();
+      if (kind === 'unpublished after settings and preview') {
+        await h.run('preset paper-v1');
+        h.ctx.isIdle = () => true;
+        assert.ok(hasSummary(await h.view()));
+      }
     }
     await h.fork(kind);
     const child = h.core().archive;

@@ -263,13 +263,11 @@ function seed(sdk: Host, ctx: Host, root: string, event: Host, previous: OmpSess
   child: { session: string; directory: string; workspace: string }, home: string, run: string, owner: string) {
   if (event.type !== 'session_switch' || event.reason !== 'fork' || !ctx.isIdle() ||
       !previous?.file || previous.file !== event.previousSessionFile || previous.root !== root ||
-      previous.session === child.session || previous.unpublished || !previous.head.commit) return;
+      previous.session === child.session || previous.unpublished || previous.deferred) return;
   const sm = ctx.sessionManager, header = sm.getHeader();
   if (header?.parentSession !== previous.session || header.forkTrigger !== 'fork') return;
-  const { core } = previous;
-  const head = previous.deferred ? checkpoint(previous.home) : previous.head;
-  if (!head?.commit || head.run !== previous.head.run || head.owner !== previous.head.owner ||
-      !head.journal || !journalStamp(sm, head.journal, head.journal.length)) return;
+  const { core, head } = previous;
+  if (!head.commit || !head.journal || !journalStamp(sm, head.journal, head.journal.length)) return;
   const data = batch(sdk, ctx, core);
   if (data.records.length !== head.count || changedView(head, data) || !verified(core, head, data)) return;
   // A revised read can evict the receipt's ancestor. A native cut, in contrast,
