@@ -1696,6 +1696,60 @@ for (const delivery of ['over budget', 'repeated text', 'image only']) {
   });
 }
 
+// Keeping the old fact drops one prompt; keeping the find drops both and leaves the receipt.
+for (const [restore, approve, cuts] of [
+  ['rewind', false, [3]],
+  ['reopen', false, [1, 3]],
+  ['reopen', true, [1]],
+  ['reopen', true, [1, 3]],
+] as const) {
+  test(`host cuts before ${restore} approval stay host-only (cuts=${cuts.length}, approved=${approve})`, async t => {
+    const h = await twiceEditedSession(t), latest = await h.view(), parent = h.core().archive;
+    const before = archiveSnapshot(parent), later = restore === 'rewind' ? h.branch.splice(h.cut) : undefined;
+    if (later) {
+      h.sm.bodyRevision++;
+      await h.fire('session_tree', { oldLeafId: later.at(-1)!.id, newLeafId: h.branch.at(-1)!.id });
+    } else await h.open();
+    const base = h.core().view(), prompt = approve ? 'next request' : 'new '.repeat(3000);
+    await h.fire('before_agent_start', { systemPrompt: [], prompt });
+    for (const first of cuts) {
+      const saved = { id: `cut${first}`, type: 'compaction', firstKeptEntryId: h.branch[first].id,
+        summary: `host summary ${first}`, providerPayload: { type: 'opaque', items: [first] } };
+      h.branch.push(saved);
+      await h.fire('session_compact', { compactionEntry: saved });
+      assert.deepEqual(archiveSnapshot(parent), before);
+      assert.equal(h.core().status().native_compaction_count, 0);
+    }
+    await h.fire('agent_start');
+    const request = structuredClone(h.sm.buildSessionContext().messages), preview = await h.view();
+    assert.deepEqual(preview, [request[0], ...(later ? h.retained : latest).slice(cuts.at(-1))]);
+    assert.equal(h.aborted(), 0);
+    assert.deepEqual(h.core().view(), base);
+    assert.deepEqual(archiveSnapshot(parent), before);
+
+    const input = { role: 'user', content: prompt, attribution: 'user', timestamp: 100 };
+    const { messages } = await h.fire('context', { messages: [...request, input] });
+    assert.deepEqual(messages, approve ? [...preview, input] : []);
+    assert.equal(h.aborted(), approve ? 0 : 1);
+    if (approve) assert.notEqual(archiveSnapshot(parent)[0], before[0]);
+    const recorded = h.push('user', prompt, { attribution: 'user' });
+    await h.fire('agent_end');
+    assert.equal(h.core().status().native_compaction_count, 0);
+    if (!approve) {
+      assert.deepEqual(h.core().view(), base);
+      assert.deepEqual(archiveSnapshot(parent), before);
+      if (!later) return;
+      h.branch.splice(h.cut, h.branch.length - h.cut, ...later);
+    }
+    await h.open();
+    assert.equal(h.core().archive, parent);
+    assert.deepEqual(await h.view(), later ? latest : [...preview, recorded]);
+    assert.equal(h.core().status().native_compaction_count, 0);
+    for (const first of cuts) assert.equal(h.core().replacementFor(`cut${first}:0`), undefined);
+    if (later) assert.deepEqual(archiveSnapshot(parent), before);
+  });
+}
+
 for (const change of ['sync', 'preset', 'rewind', 'switch']) {
   test(`a ${change} during the budget check cannot release the original request`, async t => {
     const h = await longEditedSession(t);

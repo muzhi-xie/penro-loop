@@ -338,6 +338,12 @@ export function createOmpExtension(options: PiOptions = {}) {
     });
     pi.on('session_compact', (event: Host, ctx: Host) => {
       if (!active || !current(ctx)) return;
+      if (active.deferred && !active.unpublished) {
+        // OMP already applied the cut. Refresh the pending view without adopting the summary.
+        active = sync(sdk, ctx, active, options);
+        if (priorPrompts !== undefined && active.deferred) priorPrompts = promptCount(active.deferred.originals.values());
+        return;
+      }
       clearTurn();
       active = sync(sdk, ctx, active, options, event.compactionEntry);
       nativeCompaction(ctx, active.core, display);
