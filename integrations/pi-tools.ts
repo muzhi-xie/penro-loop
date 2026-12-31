@@ -1,5 +1,5 @@
-import { formatHits } from '../src/lookup.ts';
-import type { PenroLoop, ToolOutput } from '../src/spi.ts';
+import { findOpenCallNode, formatLookupText } from '../src/lookup.ts';
+import type { Node, PenroLoop, ToolOutput } from '../src/spi.ts';
 
 type Host = Record<string, any>;
 
@@ -32,9 +32,9 @@ export function previewResult(parts: Host[], preview: string) {
   return { content };
 }
 
-export function findResult(core: PenroLoop, callId: string, queries: string[]) {
-  const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
-  const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(queries)) || 'No matching current groups.'}`;
+export function findResult(core: PenroLoop, callId: string, queries: string[], nodes: readonly Node[] = core.view()) {
+  const self = findOpenCallNode(nodes, callId);
+  const text = formatLookupText(self?.id, core.find(queries));
   return {
     content: [{ type: 'text', text }],
     details: { status: 'context_lookup', self_id: self?.id },
