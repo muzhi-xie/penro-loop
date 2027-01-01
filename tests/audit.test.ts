@@ -154,3 +154,37 @@ sys.exit(audit.main(sys.argv[2:]))
   assert.equal(leaked.status, 1);
   assert.match(leaked.stderr, /entry\.js:1 \[identity\]/);
 });
+
+test('loopback allowlist permits IPv4 loopback only in allowlisted proxy paths and still rejects other local addresses', (t) => {
+  const { root, run } = fixture(t);
+  const loopback = '127' + '.0.0.1';
+  const localName = 'local' + 'host';
+  const ipv6Loopback = '::' + '1';
+  mkdirSync(join(root, 'integrations'), { recursive: true });
+  writeFileSync(join(root, 'integrations', 'anthropic-proxy.ts'), `const HOST = '${loopback}';\n`);
+  const allowedHistory = [
+    'diff --git a/integrations/anthropic-proxy.ts b/integrations/anthropic-proxy.ts',
+    `+const HOST = '${loopback}';`,
+  ].join('\n');
+  assert.equal(run(allowedHistory).status, 0);
+
+  // Non-allowlisted paths must still fail for IPv4 loopback.
+  writeFileSync(join(root, 'entry.js'), `const HOST = '${loopback}';\n`);
+  const nonAllowed = run(`diff --git a/entry.js b/entry.js\n+const HOST = '${loopback}';`);
+  assert.equal(nonAllowed.status, 1);
+  assert.match(nonAllowed.stderr, /entry\.js:1 \[network\]/);
+  assert.match(nonAllowed.stderr, /history:2 \[network\]/);
+
+  // Allowlisted paths must still reject local hostnames, IPv6 loopback, and private IPs.
+  const privateIp = '192.168' + '.1.5';
+  writeFileSync(join(root, 'entry.js'), '');
+  writeFileSync(
+    join(root, 'integrations', 'anthropic-proxy.ts'),
+    `const a = '${localName}';\nconst b = '${ipv6Loopback}';\nconst c = '${privateIp}';\n`,
+  );
+  const badLocal = run();
+  assert.equal(badLocal.status, 1);
+  assert.match(badLocal.stderr, /integrations\/anthropic-proxy\.ts:1 \[network\]/);
+  assert.match(badLocal.stderr, /integrations\/anthropic-proxy\.ts:2 \[network\]/);
+  assert.match(badLocal.stderr, /integrations\/anthropic-proxy\.ts:3 \[network\]/);
+});
