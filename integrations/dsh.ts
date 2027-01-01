@@ -1227,10 +1227,16 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             : typeof args.path === 'string'
               ? args.path
               : undefined;
+        const paper = state.core.preset === 'paper-v1';
         const saved = state.core.maybeOffloadToolOutput({
           toolName: String(exec.name ?? ''),
           path: filePath,
-          command: typeof args.command === 'string' ? args.command : undefined,
+          command:
+            typeof args.command === 'string'
+              ? args.command
+              : !paper && typeof args.cmd === 'string'
+                ? args.cmd
+                : undefined,
           isError: Boolean(result?.isError),
           text,
         });

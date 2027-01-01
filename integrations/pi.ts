@@ -1021,7 +1021,7 @@ export function createPiExtension(options: PiOptions = {}) {
         text = toolText(parts);
       if (!text) return;
       const core = coreFor(ctx);
-      const saved = core.maybeOffloadToolOutput(toolOutput(e, text));
+      const saved = core.maybeOffloadToolOutput(toolOutput(e, text, core.preset === 'paper-v1'));
       if (!saved) return;
       display.action = offloadAction(saved.savedTokens);
       refresh(ctx, core, display);

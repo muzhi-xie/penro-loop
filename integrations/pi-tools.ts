@@ -14,11 +14,33 @@ export function toolText(parts: Host[]) {
     .join('\n');
 }
 
-export function toolOutput(event: Host, text: string): ToolOutput {
+export function toolOutput(event: Host, text: string, paper = false): ToolOutput {
+  const input = event.input && typeof event.input === 'object' ? event.input : undefined;
+  if (paper) {
+    return {
+      toolName: event.toolName,
+      path: input?.path,
+      command: input?.command,
+      isError: event.isError,
+      text,
+    };
+  }
+  const path =
+    typeof input?.path === 'string'
+      ? input.path
+      : typeof input?.file_path === 'string'
+        ? input.file_path
+        : undefined;
+  const command =
+    typeof input?.command === 'string'
+      ? input.command
+      : typeof input?.cmd === 'string'
+        ? input.cmd
+        : undefined;
   return {
     toolName: event.toolName,
-    path: event.input?.path,
-    command: event.input?.command,
+    path,
+    command,
     isError: event.isError,
     text,
   };

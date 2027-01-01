@@ -1179,3 +1179,24 @@ test('DSH shares core notice classification and open-tail lookup self_id semanti
   assert.equal(lookup.self_id, tailId);
   assert.match(lookup.text, new RegExp(`^self_id: ${tailId}\\n`));
 });
+
+test('DSH forwards cmd for non-frozen archive reads while keeping paper-v1 frozen', async (t) => {
+  const medium = 'line\n'.repeat(1200); // 6,000t: above bash threshold, below 12K read hard cap
+  for (const preset of ['latest', 'paper-v1'] as const) {
+    const { workspace, directory } = tmpSession(t);
+    const { ctx, runPostExecute, emit, emitSync } = createFakeCordis();
+    createDshPlugin({ dshHome: directory, preset, tokenEstimator: (s) => s.length }).apply(ctx);
+    const session = new FakeDshSession(`dsh-cmd-${preset}`, workspace, (s, ev) => emitSync('session/event', s, ev));
+    const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+    await emit('agent/created', { agent, source: 'startup' });
+    const post = await runPostExecute(
+      { name: 'bash', arguments: { cmd: 'cat .penro/history.txt' }, agent },
+      { isError: false, content: [{ type: 'text', text: medium }] },
+    );
+    if (preset === 'latest') {
+      assert.equal(post.content, undefined, 'latest must forward cmd so archive reads keep the 12K cap');
+    } else {
+      assert.ok(post.content?.[0]?.text?.includes('tool-out/'), 'paper-v1 must keep legacy command-only extraction');
+    }
+  }
+});

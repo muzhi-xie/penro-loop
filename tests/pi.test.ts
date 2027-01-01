@@ -2527,3 +2527,40 @@ test('Pi handles legacy system-node archives, zero-clone hot paths, folded nativ
   assert.equal(corrOut[5], cU3);
 });
 
+test('Pi tool_result forwards file_path and cmd on latest while keeping paper-v1 frozen', (t) => {
+  const medium = 'line\n'.repeat(1200); // 6,000t: above bash threshold, below 12K read hard cap
+  const huge = 'x'.repeat(20000); // above 12K read hard cap
+  for (const preset of ['latest', 'paper-v1'] as const) {
+    const o = session(t);
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    const ctx = { cwd: o.workspace, sessionManager: { getSessionId: () => o.session } };
+    createPiExtension({
+      agentDir: o.workspace,
+      preset,
+      tokenEstimator: (s) => s.length,
+      onCore: (c) => (core = c),
+    })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+      registerCommand() {},
+    });
+    hooks.session_start({}, ctx);
+    const archivedFile = join(core.archive, 'history.txt');
+    const readRes = hooks.tool_result(
+      { toolName: 'read', input: { file_path: archivedFile }, content: [{ type: 'text', text: huge }] },
+      ctx,
+    );
+    const bashRes = hooks.tool_result(
+      { toolName: 'bash', input: { cmd: 'cat .penro/history.txt' }, content: [{ type: 'text', text: medium }] },
+      ctx,
+    );
+    if (preset === 'latest') {
+      assert.equal(readRes, undefined, 'latest must forward file_path so archived reads bypass offload');
+      assert.equal(bashRes, undefined, 'latest must forward cmd so archive shell reads keep the 12K cap');
+    } else {
+      assert.ok(readRes?.content?.[0]?.text?.includes('tool-out/'), 'paper-v1 must keep legacy path-only extraction');
+      assert.ok(bashRes?.content?.[0]?.text?.includes('tool-out/'), 'paper-v1 must keep legacy command-only extraction');
+    }
+  }
+});
