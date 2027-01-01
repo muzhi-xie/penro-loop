@@ -1196,7 +1196,7 @@ test('DSH forwards cmd for non-frozen archive reads while keeping paper-v1 froze
     if (preset === 'latest') {
       assert.equal(post.content, undefined, 'latest must forward cmd so archive reads keep the 12K cap');
     } else {
-      assert.ok(post.content?.[0]?.text?.includes('tool-out/'), 'paper-v1 must keep legacy command-only extraction');
+      assert.match(post.content?.[0]?.text ?? '', /tool-out[\\/]/, 'paper-v1 must keep legacy command-only extraction');
     }
   }
 });

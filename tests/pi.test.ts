@@ -2559,8 +2559,8 @@ test('Pi tool_result forwards file_path and cmd on latest while keeping paper-v1
       assert.equal(readRes, undefined, 'latest must forward file_path so archived reads bypass offload');
       assert.equal(bashRes, undefined, 'latest must forward cmd so archive shell reads keep the 12K cap');
     } else {
-      assert.ok(readRes?.content?.[0]?.text?.includes('tool-out/'), 'paper-v1 must keep legacy path-only extraction');
-      assert.ok(bashRes?.content?.[0]?.text?.includes('tool-out/'), 'paper-v1 must keep legacy command-only extraction');
+      assert.match(readRes?.content?.[0]?.text ?? '', /tool-out[\\/]/, 'paper-v1 must keep legacy path-only extraction');
+      assert.match(bashRes?.content?.[0]?.text ?? '', /tool-out[\\/]/, 'paper-v1 must keep legacy command-only extraction');
     }
   }
 });
