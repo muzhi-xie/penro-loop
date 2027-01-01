@@ -222,8 +222,10 @@ export function createOmpExtension(options: PiOptions = {}) {
       if (steering(request, sm)) return;
       const session = liveSession(ctx), home = active.home;
       // During prompt preparation isIdle() is already false, but the agent loop hasn't started.
-      if (ctx.isIdle() || session?.isCompacting || session?.agent.state?.isStreaming === false ||
-          active.model === ctx.model && request.length < active.records.length)
+      const previewOnly = ctx.isIdle() || session?.isCompacting || session?.agent.state?.isStreaming === false;
+      // A refused replay has no new assistant_message. Refresh its shortened history before classifying the request.
+      if (!previewOnly && active.deferred && active.unpublished) active = sync(sdk, ctx, active, options);
+      if (previewOnly || active.model === ctx.model && request.length < active.records.length)
         return { messages: preview(sdk, ctx, active, request).messages };
       // A queued turn_end may trail its request. Only advance a matching foreground reply.
       if (advancing) await advancing;
@@ -338,7 +340,7 @@ export function createOmpExtension(options: PiOptions = {}) {
     });
     pi.on('session_compact', (event: Host, ctx: Host) => {
       if (!active || !current(ctx)) return;
-      if (active.deferred && !active.unpublished) {
+      if (active.deferred) {
         // OMP already applied the cut. Refresh the pending view without adopting the summary.
         active = sync(sdk, ctx, active, options);
         if (priorPrompts !== undefined && active.deferred) priorPrompts = promptCount(active.deferred.originals.values());

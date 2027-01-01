@@ -462,7 +462,7 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
       if (m?.role === 'toolResult' && m.toolCallId === pending.id && m.toolName === pending.name) break;
     }
     const result = branch[i]?.message;
-    if (branch[pending.index] !== pending.row || result?.role !== 'toolResult') {
+    if (branch[pending.index] !== pending.row || result?.role !== 'toolResult' || state.deferred && !result.isError) {
       if (compact || i < branch.length || ctx.isIdle())
         return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
       return state;
@@ -498,7 +498,7 @@ export function sync(sdk: Host, ctx: Host, state: OmpSession, options: PiOptions
     if (!count) return start(sdk, ctx, options, state.root, { type: 'reset' }, state);
     publication = { count, length: receipt + 1, previous: state.head };
   }
-  const defer = !!state.file && !compact && !pending && state.budget === 'pending';
+  const defer = !!state.deferred || !!state.file && !compact && !pending && state.budget === 'pending';
   return Object.assign(state, project(state, ctx, data, prior, match.journal, defer, publication));
 }
 
@@ -529,6 +529,8 @@ export function pending(sdk: Host, ctx: Host, state: OmpSession, id: string, nam
   }
   if (!data.callId) throw Error(`Run ${name} as a recorded tool call.`);
   state.unpublished = { index, row: branch[index], id, name, journal, digest: prefixDigest };
+  // F5 already removed the old result. Track the replacement error, but never execute against a preview.
+  if (state.deferred) throw Error(`Penro restore is awaiting the input budget check. Make a fresh ${name} call after it passes.`);
   state.core.sync(editable(data));
   return { key: data.callId, wire: call.arguments, message: branch[index].message };
 }

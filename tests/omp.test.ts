@@ -93,14 +93,19 @@ async function host(t: TestContext, options: PiOptions = {}) {
     await assert.rejects(call(name, args));
     push('toolResult', 'rejected', { toolCallId: 'wire', toolName: name, isError: true });
   };
-  const reopenRetry = async (args: Host, tail: Host[] = []) => {
-    const call: Host = { type: 'toolCall', name: 'penro_replace', id: 'wire', arguments: args };
-    push('assistant', [call], { stopReason: 'toolUse', usage: { input: 200, output: 30 } });
+  const interrupt = async (name: ToolName, args: Host, tail: Host[] = []) => {
+    const call: Host = { type: 'toolCall', name, id: 'wire', arguments: args };
+    const message = push('assistant', [call], { stopReason: 'toolUse', usage: { input: 200, output: 30 } });
     const end = branch.length;
-    push('toolResult', 'interrupted', { toolCallId: 'wire', toolName: 'penro_replace', isError: true });
+    push('toolResult', 'interrupted', { toolCallId: 'wire', toolName: name, isError: true });
     for (const extra of tail) push('custom', 'snapshot', extra);
     await fire('agent_end');
+    return { call, message, end };
+  };
+  const reopenRetry = async (args: Host, tail: Host[] = []) => {
+    const { call, end } = await interrupt('penro_replace', args, tail);
     await open();
+    await view();
     branch.splice(end);
     await fire('agent_start');
     return call;
@@ -130,7 +135,7 @@ async function host(t: TestContext, options: PiOptions = {}) {
   push('user', 'current');
   await fire('agent_end');
   return { branch, ctx, sm, tools, registered, header, push, call, reject, execute, view, replace, fire, open,
-    reopenRetry, finishRetry, wire, fork,
+    interrupt, reopenRetry, finishRetry, wire, fork,
     core: () => core, run: (s: string) => command.handler(s, ctx),
     history: () => readFileSync(join(core.archive, 'history.txt'), 'utf8') };
 }
@@ -637,6 +642,7 @@ for (const source of ['command', 'settings']) {
       assert.equal(h.core().preset, preset);
     };
     await select('experimental');
+    await h.view();
     const args = { changes: [{ ...edit(h.core().view()[1].id), mode: 'replace' }] };
     await h.reopenRetry(args);
     await h.finishRetry(args);
@@ -652,12 +658,13 @@ test('a parallel call cannot consume a pending sibling, nor replay on reopen', a
   const args = { changes: [edit(h.core().view()[1].id, 'hidden')] };
   await assert.rejects(h.call('penro_replace', args, args, [{ type: 'toolCall', name: 'bash', id: 'also', arguments: {} }]), /alone/);
   await h.open();
+  await h.view();
   await assert.rejects(h.execute('penro_replace', args), /Stale/);
   assert.match((await h.view())[1].content, /one old fact/);
   assert.equal(h.core().history().length, 0);
 });
 
-for (const first of ['agent_start', 'execute', 'changed prefix', 'changed call', 'successful result']) {
+for (const first of ['live', 'agent_start', 'execute', 'changed prefix', 'changed call', 'successful result']) {
   test(`OMP retry only reopens the exact failed solo Penro call: ${first}`, async t => {
     const h = await host(t);
     const args = { changes: [edit(h.core().view()[1].id)] };
@@ -666,12 +673,15 @@ for (const first of ['agent_start', 'execute', 'changed prefix', 'changed call',
     h.push('toolResult', 'prior result', { toolCallId: 'wire', toolName: 'penro_replace', isError: first !== 'successful result' });
     await h.fire('agent_end');
     const prior = h.core().archive;
-    await h.open();
+    if (first !== 'live') {
+      await h.open();
+      await h.view();
+    }
     h.branch.pop();
     if (first === 'changed prefix') h.branch[1].message.content = 'unrelated source';
     if (first === 'changed call') call.arguments = { changes: [edit('r000001', null)] };
     if (first === 'agent_start') await h.fire('agent_start');
-    if (first !== 'agent_start' && first !== 'execute') {
+    if (first !== 'live' && first !== 'agent_start' && first !== 'execute') {
       await assert.rejects(h.execute('penro_replace', call.arguments), /Stale/);
       assert.equal(h.core().history().length, 0);
       return;
@@ -933,6 +943,7 @@ async function longEditedSession(t: TestContext) {
   h.branch[1].message.content += 'source '.repeat(3000);
   h.sm.bodyRevision++;
   await h.fire('agent_end');
+  await h.view();
   await h.replace();
   const receipt = (await h.view()).at(-1)!.content;
   assert.match(receipt, /penro_receipt/);
@@ -1027,6 +1038,7 @@ test('/tree abandons both sibling edits without rewriting their archives', async
   assert.doesNotMatch(JSON.stringify(await h.view()), /penro_summary|penro_receipt/);
   const left = h.branch.splice(3);
   await h.fire('session_tree');
+  await h.view();
   await h.call('penro_find', { queries: ['one old fact'] });
   await h.call('penro_replace', { changes: [edit(h.core().view()[1].id, 'right only')] });
   const second = await h.view(), sibling = h.core().archive, rightJournal = journal(sibling);
@@ -1281,6 +1293,7 @@ test('offline ID reuse stays blocked through an error and F5 until a fresh find 
   await h.reject('penro_replace', args);
   await h.fire('agent_end');
   await h.open();
+  await h.view();
   h.branch.pop();
   await h.fire('agent_start');
   await assert.rejects(h.execute('penro_replace', args), /penro_find/);
@@ -1291,6 +1304,7 @@ test('offline ID reuse stays blocked through an error and F5 until a fresh find 
   assert.ok(hits.content[0].text.includes(id));
   await h.fire('agent_end');
   await h.open();
+  await h.view();
   await h.call('penro_replace', args);
   assert.equal((await h.view())[1].content, 'current');
 });
@@ -1299,6 +1313,7 @@ test('a failed find result cannot authorize reused IDs on reopen', async t => {
   const h = await host(t), id = h.core().view()[1].id;
   h.branch[1].message.content = 'changed while away';
   await h.open();
+  await h.view();
   const args = { queries: ['changed while away'] };
   const message = h.push('assistant', [{ type: 'toolCall', name: 'penro_find', id: 'wire', arguments: args }],
     { stopReason: 'toolUse' });
@@ -1312,6 +1327,7 @@ test('a failed find result cannot authorize reused IDs on reopen', async t => {
   await h.fire('turn_end', { message, toolResults: [receipt] });
   await h.fire('agent_end');
   await h.open();
+  await h.view();
   await assert.rejects(h.call('penro_replace', { changes: [edit(id, null)] }), /penro_find/);
   assert.equal((await h.view())[1].content, 'changed while away');
 });
@@ -1328,6 +1344,7 @@ test('a new map authorizes the next call, not a retry from before the map', asyn
   await h.fire('before_agent_start', { systemPrompt: [] });
   assert.match((await h.view()).at(-1)!.content, /Current context map/);
   await h.open();
+  await h.view();
   h.branch.pop();
   await assert.rejects(h.execute('penro_replace', args), /History changed/);
   assert.equal(h.core().history().length, 0);
@@ -1693,6 +1710,81 @@ for (const delivery of ['over budget', 'repeated text', 'image only']) {
       assert.equal(h.core().archive, child);
       assert.deepEqual(await h.view(), h.retained);
     }
+  });
+}
+
+for (const [restore, retry, cut] of [
+  ['reopen', 'replace', 'none'],
+  ['reopen', 'find', 'before result'],
+  ['reopen', 'protected replace', 'after result'],
+  ['rewind', 'find', 'after result'],
+] as const) {
+  test(`F5 waits for the ${restore} budget: ${retry}, cut=${cut}`, async t => {
+    const h = await host(t), [previous, , latest] = h.core().view();
+    await h.replace();
+    const name = retry === 'find' ? 'penro_find' : 'penro_replace';
+    const args = retry === 'find' ? { queries: ['blue sample'] }
+      : { changes: [edit(retry === 'replace' ? previous.id : latest.id, null)] };
+    const { message, end } = await h.interrupt(name, args, [
+      { customType: 'eval-state-context', display: false, attribution: 'agent' },
+    ]);
+    const leaf = h.branch.length, parent = h.core().archive;
+    if (restore === 'rewind') {
+      h.push('user', 'parent future');
+      await h.fire('agent_end');
+    }
+    const before = archiveSnapshot(parent);
+    if (restore === 'rewind') {
+      const later = h.branch.splice(leaf);
+      h.sm.bodyRevision++;
+      await h.fire('session_tree', { oldLeafId: later[0].id, newLeafId: h.branch.at(-1)!.id });
+      assert.notEqual(h.core().archive, parent);
+    } else await h.open();
+    const candidate = h.core().archive, saved = archiveSnapshot(candidate);
+    const unpublished = () => {
+      assert.deepEqual(archiveSnapshot(parent), before);
+      if (candidate !== parent) assert.deepEqual(archiveSnapshot(candidate), saved);
+      assert.equal(h.core().status().native_compaction_count, 0);
+      assert.equal(h.core().replacementFor('cut:0'), undefined);
+    };
+    const compact = async () => {
+      const compactionEntry = { id: 'cut', type: 'compaction', firstKeptEntryId: h.branch[1].id, summary: 'host summary' };
+      h.branch.push(compactionEntry);
+      await h.fire('session_compact', { compactionEntry });
+      unpublished();
+    };
+    h.branch.splice(end);
+    if (cut !== 'none') await h.fire('agent_start');
+    await assert.rejects(h.execute(name, args), /budget/i);
+    unpublished();
+    if (cut === 'before result') await compact();
+    const receipt = h.push('toolResult', 'retry rejected', { toolCallId: 'wire', toolName: name, isError: true });
+    if (cut === 'after result') await compact();
+    if (cut !== 'none') await h.fire('turn_end', { message, toolResults: [receipt] });
+    let aborted = 0;
+    h.ctx.abort = () => aborted++;
+    h.ctx.getContextBreakdown = async () => ({ thresholdTokens: 1000, categories: [{ id: 'tools', tokens: 1000 }] });
+    assert.deepEqual(await h.view(), []);
+    assert.equal(aborted, 1);
+    await h.fire('agent_end');
+    unpublished();
+    h.ctx.getContextBreakdown = async () => undefined;
+    if (restore === 'rewind') {
+      await h.fork();
+      assert.equal(h.core().history().length, 0);
+      assert.match((await h.view())[1].content, /original-only marker/);
+      assert.deepEqual(archiveSnapshot(parent), before);
+      return;
+    }
+    await h.fire('agent_start');
+    const messages = await h.view();
+    assert.ok(hasSummary(messages));
+    assert.deepEqual(messages.at(-1), receipt);
+    assert.equal(h.core().status().native_compaction_count, 0);
+    const found = await h.call('penro_find', { queries: ['blue sample'] });
+    const id = found.content[0].text.split('\n')[1].split(' | ')[0];
+    await h.call('penro_replace', { changes: [edit(id, null)] });
+    assert.ok(!hasSummary(await h.view()));
   });
 }
 
