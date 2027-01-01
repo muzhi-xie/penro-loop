@@ -29,8 +29,8 @@ const optionValues: Record<string, string[]> = {
   head: ['-n', '-c', '--lines', '--bytes'],
   tail: ['-n', '-c', '--lines', '--bytes'],
   cut: ['-d', '-f', '-b', '-c', '--delimiter', '--fields', '--bytes', '--characters'],
-  grep: ['-A', '-B', '-C', '-m', '--include', '--exclude'],
-  rg: ['-A', '-B', '-C', '-m', '-g', '--glob', '-t', '--type'],
+  grep: ['-A', '-B', '-C', '-m', '--after-context', '--before-context', '--context', '--max-count', '--include', '--exclude'],
+  rg: ['-A', '-B', '-C', '-m', '--after-context', '--before-context', '--context', '--max-count', '-g', '--glob', '-t', '--type'],
   awk: ['-F', '-v'],
   jq: ['-L'],
 };
@@ -207,7 +207,11 @@ function shellInputs(command: string): string[] {
 
 const directReads = new Set(['read', 'read_file', 'read_lines', 'view', 'view_file', 'grep', 'rg', 'search']);
 export function isDirectRead(tool: string) {
-  return directReads.has(tool);
+  return directReads.has(tool.trim().toLowerCase());
+}
+
+export function isShellTool(tool: string) {
+  return shells.has(tool.trim().toLowerCase());
 }
 
 export function readTargets(tool: string, raw: string, root?: string) {
@@ -218,18 +222,20 @@ export function readTargets(tool: string, raw: string, root?: string) {
     return [];
   }
   if (!args || typeof args !== 'object') return [];
-  if (tool === 'penro_context') return args.action === 'read' ? ['history.txt'] : [];
-  if (nonReadTools.has(tool)) return [];
+  const normalized = tool.trim().toLowerCase();
+  if (normalized === 'penro_context') return args.action === 'read' ? ['history.txt'] : [];
+  if (normalized === 'penro_find' || normalized === 'penro_replace') return [];
+  if (nonReadTools.has(normalized)) return [];
 
   const paths: unknown[] = [];
-  if (shells.has(tool)) {
+  if (shells.has(normalized)) {
     const command = args.command ?? args.cmd;
     if (typeof command !== 'string') return [];
     paths.push(...shellInputs(command));
   } else {
     // Custom tools may nest paths or use their own argument names.
     for (const [key, value] of Object.entries(args)) {
-      if (['search', 'grep', 'rg'].includes(tool) && ['query', 'pattern', 'regexp'].includes(key)) continue;
+      if (['search', 'grep', 'rg'].includes(normalized) && ['query', 'pattern', 'regexp'].includes(key)) continue;
       paths.push(value);
     }
   }
@@ -260,6 +266,13 @@ export function readTargets(tool: string, raw: string, root?: string) {
     let offload: RegExpMatchArray | null = null;
     if (normRoot) {
       offload = full.match(/^(?:\.penro\/)?(tool-out\/[^/]+)$/);
+      if (!offload) {
+        const alias = full.match(/^(.+?\/\.penro)\/(tool-out\/[^/]+)$/);
+        const normParent = posix.dirname(normRoot);
+        const sameParent =
+          alias && (winRoot ? alias[1].toLowerCase() === normParent.toLowerCase() : alias[1] === normParent);
+        if (alias && !sameParent) offload = [alias[0], alias[2]];
+      }
       if (!offload && ownSession) {
         const prefix = `.penro/${ownSession}/`;
         if (full.startsWith(prefix)) offload = full.slice(prefix.length).match(/^(tool-out\/[^/]+)$/);

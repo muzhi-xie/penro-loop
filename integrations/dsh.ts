@@ -90,6 +90,11 @@ interface SessionState {
   seqByMessageId: Map<string, number>;
   messageIdBySeq: Map<number, string>;
   stepBySeq: Map<number, string>;
+  toolCallBySeq: Map<number, string>;
+  prunedSourceSeqs: Set<number>;
+  prunedResultSeqs: Set<number>;
+  replacedBySeq: Map<number, number>;
+  maxSeenSeq: number;
   pendingCommit?: PendingSurfaceCommit;
   lastNoticeSeq?: number;
   lastObservedUsageSeq: number;
@@ -334,17 +339,117 @@ function extractMessageFromEvent(event: Host): Host | undefined {
   return undefined;
 }
 
+// @signpost dsh-prune-rewrite-tracking
+// Track DSH in-place tool-result prunes so pruned replacements keep their original turn:step
+// pairing and queued surface commits resolve superseded sequence numbers to the live surface.
 function recordEventIndex(state: SessionState, event: Host): void {
-  const msg = extractMessageFromEvent(event);
-  if (msg?.id !== undefined && Number.isSafeInteger(event.seq)) {
-    const id = String(msg.id);
-    state.seqByMessageId.set(id, event.seq);
-    state.messageIdBySeq.set(event.seq, id);
-    if (event.type === 'assistant/message' || event.type === 'tool/result') {
-      const { turn, step } = event.data;
-      if (Number.isSafeInteger(turn) && Number.isSafeInteger(step)) state.stepBySeq.set(event.seq, `${turn}:${step}`);
+  if (!event || typeof event !== 'object') return;
+  if (Number.isSafeInteger(event.seq)) {
+    state.maxSeenSeq = Math.max(state.maxSeenSeq, event.seq as number);
+  }
+  if (event.type === 'compaction/prune' && Array.isArray(event.data?.shadowedSeqs)) {
+    for (const seq of event.data.shadowedSeqs) {
+      if (Number.isSafeInteger(seq)) state.prunedSourceSeqs.add(seq as number);
     }
   }
+  const msg = extractMessageFromEvent(event);
+  if (
+    event.surfaceOp?.op === 'replace' &&
+    Array.isArray(event.sourceEventSeqs) &&
+    event.sourceEventSeqs.length === 1 &&
+    Number.isSafeInteger(event.sourceEventSeqs[0]) &&
+    Number.isSafeInteger(event.seq)
+  ) {
+    const source = event.sourceEventSeqs[0] as number;
+    const seq = event.seq as number;
+    state.replacedBySeq.set(source, seq);
+    if (
+      event.type === 'tool/result' &&
+      msg?.role === 'tool' &&
+      msg.id !== undefined &&
+      msg.toolCallId !== undefined &&
+      state.messageIdBySeq.get(source) === String(msg.id) &&
+      state.toolCallBySeq.get(source) === String(msg.toolCallId) &&
+      (state.prunedSourceSeqs.has(source) ||
+        state.prunedResultSeqs.has(source) ||
+        (event.surfaceOp.startSeq === source && event.surfaceOp.endSeq === source))
+    ) {
+      state.prunedResultSeqs.add(seq);
+      const sourceStep = state.stepBySeq.get(source);
+      if (sourceStep !== undefined) state.stepBySeq.set(seq, sourceStep);
+    }
+  }
+  if (msg?.id !== undefined && Number.isSafeInteger(event.seq)) {
+    const seq = event.seq as number;
+    const id = String(msg.id);
+    if (seq >= (state.seqByMessageId.get(id) ?? -1)) {
+      state.seqByMessageId.set(id, seq);
+    }
+    state.messageIdBySeq.set(seq, id);
+    if (msg.role === 'tool' && msg.toolCallId !== undefined) {
+      state.toolCallBySeq.set(seq, String(msg.toolCallId));
+    }
+    if ((event.type === 'assistant/message' || event.type === 'tool/result') && !state.stepBySeq.has(seq)) {
+      const { turn, step } = event.data ?? {};
+      if (Number.isSafeInteger(turn) && Number.isSafeInteger(step)) state.stepBySeq.set(seq, `${turn}:${step}`);
+    }
+  }
+}
+
+function resolveCurrentSeq(state: SessionState, seq: number, posBySeq: ReadonlyMap<number, number>): number | undefined {
+  if (posBySeq.has(seq)) return seq;
+  const id = state.messageIdBySeq.get(seq);
+  if (!id) return undefined;
+  const maxHops = state.replacedBySeq.size;
+  let current = seq;
+  for (let hops = 0; hops < maxHops; hops++) {
+    const replacement = state.replacedBySeq.get(current);
+    if (
+      replacement === undefined ||
+      replacement <= current ||
+      !state.prunedResultSeqs.has(replacement) ||
+      state.messageIdBySeq.get(replacement) !== id
+    ) {
+      return undefined;
+    }
+    if (posBySeq.has(replacement)) return replacement;
+    current = replacement;
+  }
+  return undefined;
+}
+
+// @signpost dsh-incremental-event-sync
+// Catch silently appended host events without copying full event history on hot paths:
+// fast-exit via session.seq or incremental eventAt(), and fall back to snapshotEvents()
+// only when an unindexed surface seq indicates a missed listener event.
+function refreshUnseenEvents(session: Host, state: SessionState, force = false): void {
+  const latestSeq = Number.isSafeInteger(session?.seq) ? (session.seq as number) : undefined;
+  if (latestSeq !== undefined && latestSeq <= state.maxSeenSeq) return;
+  if (typeof session?.eventAt === 'function') {
+    for (let seq = state.maxSeenSeq + 1; ; seq++) {
+      const event = session.eventAt(seq);
+      if (!event) break;
+      recordEventIndex(state, event);
+    }
+    return;
+  }
+  if (typeof session?.snapshotEvents !== 'function') return;
+  if (!force && latestSeq === undefined && state.maxSeenSeq >= 0) {
+    const nodes: unknown = session?.surface?.nodes;
+    if (Array.isArray(nodes) && nodes.every((seq) => Number.isSafeInteger(seq) && (seq as number) <= state.maxSeenSeq)) {
+      return;
+    }
+  }
+  const events = session.snapshotEvents();
+  if (!Array.isArray(events) || !events.length) return;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const seq = events[i]?.seq;
+    if (Number.isSafeInteger(seq) && (seq as number) <= state.maxSeenSeq) {
+      for (let j = i + 1; j < events.length; j++) recordEventIndex(state, events[j]);
+      return;
+    }
+  }
+  for (const event of events) recordEventIndex(state, event);
 }
 
 function inheritedEventCutoff(session: Host | undefined): number {
@@ -572,6 +677,7 @@ function updateNodeCounts(state: SessionState, nodes: readonly Node[]): void {
 
 function syncSessionMessages(session: Host, state: SessionState): Node[] {
   hydrateSyncFromSession(state, session);
+  refreshUnseenEvents(session, state);
   const derived: Host[] = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : [];
   const records: Message[] = [];
   for (const msg of derived) {
@@ -758,16 +864,41 @@ function pendingResultSeq(index: SurfaceIndex, pending: PendingSurfaceCommit): n
   throw Error(`Cannot commit DSH surface replacement: missing tool/result seq for call ${pending.callId}.`);
 }
 
-function planSurfaceWrites(index: SurfaceIndex, pending: PendingSurfaceCommit, resultSeq: number): SurfaceWrite[] {
+function supportsAtomicBatchAppend(session: Host): boolean {
+  const surface = session?.surface ?? {};
+  return (
+    typeof session?.append === 'function' &&
+    (session.supportsBatchAppend === true ||
+      (session.supportsBatchAppend !== false && 'replaceGeneration' in surface && 'contentGeneration' in surface))
+  );
+}
+
+function isPreservableBootstrapPrompt(index: SurfaceIndex, segment: number[]): boolean {
+  const prompt = segment.length === 1 ? index.msgBySeq.get(segment[0]) : undefined;
+  if (prompt?.role !== 'user' || (prompt.source?.kind && prompt.source.kind !== 'user')) return false;
+  const isTextOnly =
+    typeof prompt.content === 'string' ||
+    (Array.isArray(prompt.content) && prompt.content.every((block: Host) => block?.type === 'text'));
+  return isTextOnly && textBlocks(prompt.content).length <= 2000;
+}
+
+function planSurfaceWrites(
+  index: SurfaceIndex,
+  state: SessionState,
+  pending: PendingSurfaceCommit,
+  resultSeq: number,
+): SurfaceWrite[] {
   const writes: SurfaceWrite[] = [];
   // Preflight every edit before mutating DSH, including the resolved self span.
   for (const edit of pending.edits) {
     if (edit.insertAfter && edit.summaryNode) continue;
-    const endSeq = edit.endSeq === -1 ? resultSeq : edit.endSeq;
-    const sIdx = index.posBySeq.get(edit.startSeq);
-    const eIdx = index.posBySeq.get(endSeq);
+    const rawEndSeq = edit.endSeq === -1 ? resultSeq : edit.endSeq;
+    const startSeq = resolveCurrentSeq(state, edit.startSeq, index.posBySeq);
+    const endSeq = resolveCurrentSeq(state, rawEndSeq, index.posBySeq);
+    const sIdx = startSeq !== undefined ? index.posBySeq.get(startSeq) : undefined;
+    const eIdx = endSeq !== undefined ? index.posBySeq.get(endSeq) : undefined;
     if (sIdx === undefined || eIdx === undefined || eIdx < sIdx) {
-      throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
+      throw Error(`DSH surface range [${edit.startSeq}..${rawEndSeq}] is no longer contiguous on the live surface.`);
     }
     validateToolClosure(index, sIdx, eIdx);
   }
@@ -784,11 +915,13 @@ function planSurfaceWrites(index: SurfaceIndex, pending: PendingSurfaceCommit, r
     }
 
     const isSelfEnd = edit.endSeq === -1;
-    const endSeq = isSelfEnd ? resultSeq : edit.endSeq;
-    let startIdx = index.posBySeq.get(edit.startSeq) ?? -1;
-    const endIdx = index.posBySeq.get(endSeq) ?? -1;
+    const rawEndSeq = isSelfEnd ? resultSeq : edit.endSeq;
+    const startSeq = resolveCurrentSeq(state, edit.startSeq, index.posBySeq);
+    const endSeq = resolveCurrentSeq(state, rawEndSeq, index.posBySeq);
+    let startIdx = startSeq !== undefined ? index.posBySeq.get(startSeq) ?? -1 : -1;
+    const endIdx = endSeq !== undefined ? index.posBySeq.get(endSeq) ?? -1 : -1;
     if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) {
-      throw Error(`DSH surface range [${edit.startSeq}..${endSeq}] is no longer contiguous on the live surface.`);
+      throw Error(`DSH surface range [${edit.startSeq}..${rawEndSeq}] is no longer contiguous on the live surface.`);
     }
 
     // Absorb immediately preceding stale Penro notices or tombstones into the self-consuming edit.
@@ -825,12 +958,9 @@ function planSurfaceWrites(index: SurfaceIndex, pending: PendingSurfaceCommit, r
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       const isLastSeg = i === segments.length - 1;
-      // Preserve a tiny single-message prompt sitting ahead of protected bootstrap anchors
-      // so the entire downstream bootstrap KV prefix stays warm (PenroLoop still treats it as covered).
-      if (!isLastSeg && seg.length === 1) {
-        const msg = index.msgBySeq.get(seg[0]);
-        if (msg?.role === 'user' && textBlocks(msg.content).length <= 2000) continue;
-      }
+      // Preserve a tiny text-only user prompt sitting ahead of protected bootstrap anchors
+      // so the entire downstream bootstrap KV prefix stays warm (never skip summaries or images).
+      if (!isLastSeg && isPreservableBootstrapPrompt(index, seg)) continue;
       if (isLastSeg && edit.summaryNode) {
         const msg = makeUserMessage(summaryMessage(edit.summaryNode), {
           kind: PLUGIN_SOURCE_KIND,
@@ -866,6 +996,10 @@ function planSurfaceWrites(index: SurfaceIndex, pending: PendingSurfaceCommit, r
   return writes;
 }
 
+// @signpost dsh-atomic-surface-commit
+// Validate every queued surface segment before mutating DSH and publish multi-operation
+// replacements atomically via session.append(batch) when supported, falling back to resumable
+// per-write appends on older hosts without batch support.
 /** Flush queued DSH surfaceOp replacements safely at agent/pre-step (after tool/result settles). */
 export function flushPendingSurfaceCommit(
   session: Host,
@@ -875,6 +1009,7 @@ export function flushPendingSurfaceCommit(
   const pending = state.pendingCommit;
   if (!pending) return false;
 
+  refreshUnseenEvents(session, state);
   const index = buildSurfaceIndex(session, state);
   const stale = pending.adoption && !stagedReplacements.get(state.core)!.canAdopt(pending.adoption.commit);
   const resultSeq = !stale && !pending.writes ? pendingResultSeq(index, pending) : undefined;
@@ -887,22 +1022,48 @@ export function flushPendingSurfaceCommit(
   if (!pending.writes) {
     // Persist the exact outgoing message IDs before the first append. On a
     // partial write even the owning call may have disappeared from the surface.
-    const writes = planSurfaceWrites(index, pending, resultSeq!);
+    const writes = planSurfaceWrites(index, state, pending, resultSeq!);
     writePersistedState(state.directory, { ...buildPersistedPayload(state), pendingCommit: { ...pending, writes } });
     pending.writes = writes;
   }
   const published = new Set([...index.msgBySeq.values()].map(m => m.id));
+  const resolvedOps: { message: Host; segment?: number[] }[] = [];
+  const claimedSeqs = new Set<number>();
   for (const { message, segment } of pending.writes) {
     if (published.has(message.id)) continue;
-    if (segment) {
-      const start = index.posBySeq.get(segment[0]);
-      if (start === undefined || segment.some((seq, i) => index.order[start + i] !== seq))
-        throw Error('DSH surface changed while publishing a replacement.');
+    if (!segment) {
+      resolvedOps.push({ message });
+      continue;
     }
-    const intent = segment ? {
-      surfaceOp: { op: 'replace', startSeq: segment[0], endSeq: segment.at(-1)! }, sourceEventSeqs: segment,
-    } : { surfaceOp: 'append' };
-    recordEventIndex(state, session.append('user/message', message, intent));
+    const resolvedSeg = segment.map((seq) => resolveCurrentSeq(state, seq, index.posBySeq));
+    if (resolvedSeg.some((seq) => seq === undefined)) {
+      throw Error('DSH surface changed while publishing a replacement.');
+    }
+    const liveSeg = resolvedSeg as number[];
+    const start = index.posBySeq.get(liveSeg[0]);
+    if (
+      start === undefined ||
+      liveSeg.some((seq, i) => index.order[start + i] !== seq || claimedSeqs.has(seq))
+    ) {
+      throw Error('DSH surface changed while publishing a replacement.');
+    }
+    for (const seq of liveSeg) claimedSeqs.add(seq);
+    resolvedOps.push({ message, segment: liveSeg });
+  }
+  const toIntent = (segment?: number[]) =>
+    segment
+      ? { surfaceOp: { op: 'replace', startSeq: segment[0], endSeq: segment.at(-1)! }, sourceEventSeqs: segment }
+      : { surfaceOp: 'append' };
+  if (resolvedOps.length > 1 && supportsAtomicBatchAppend(session)) {
+    const batch = resolvedOps.map(({ message, segment }) => ['user/message', message, toIntent(segment)]);
+    const events = session.append(batch);
+    if (Array.isArray(events)) {
+      for (const ev of events) recordEventIndex(state, ev);
+    }
+  } else {
+    for (const { message, segment } of resolvedOps) {
+      recordEventIndex(state, session.append('user/message', message, toIntent(segment)));
+    }
   }
   if (pending.adoption) {
     stagedReplacements.get(state.core)!.adopt(pending.adoption);
@@ -987,6 +1148,11 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         seqByMessageId: new Map(),
         messageIdBySeq: new Map(),
         stepBySeq: new Map(),
+        toolCallBySeq: new Map(),
+        prunedSourceSeqs: new Set(),
+        prunedResultSeqs: new Set(),
+        replacedBySeq: new Map(),
+        maxSeenSeq: -1,
         pendingCommit: persisted.pendingCommit,
         lastObservedUsageSeq: -1,
         hydrated: false,
@@ -1227,10 +1393,16 @@ export function createDshPlugin(defaults: DshOptions = {}) {
             : typeof args.path === 'string'
               ? args.path
               : undefined;
+        const paper = state.core.preset === 'paper-v1';
         const saved = state.core.maybeOffloadToolOutput({
           toolName: String(exec.name ?? ''),
           path: filePath,
-          command: typeof args.command === 'string' ? args.command : undefined,
+          command:
+            typeof args.command === 'string'
+              ? args.command
+              : !paper && typeof args.cmd === 'string'
+                ? args.cmd
+                : undefined,
           isError: Boolean(result?.isError),
           text,
         });

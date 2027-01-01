@@ -10,6 +10,7 @@ import {
   sanitizeInstructionsNotice,
   usesOpenAIResponsesInstructionsNotice,
 } from '../integrations/pi.ts';
+import { applyOpenAIResponsesNotice } from '../integrations/pi-openai-responses.ts';
 import { PenroLoop, type HostOptions } from '../src/spi.ts';
 import { session } from './session.ts';
 
@@ -895,7 +896,8 @@ test('Pi routes transient notices through top-level instructions on GPT-6.2+ Ope
     sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
     ui: { setStatus: (_: string, text: string) => statuses.push(text) },
   };
-  createPiExtension({ agentDir: o.workspace, tokenEstimator: (s) => s.length })({
+  let core!: PenroLoop;
+  createPiExtension({ agentDir: o.workspace, tokenEstimator: (s) => s.length, onCore: (c) => (core = c) })({
     on: (name: string, fn: Function) => (hooks[name] = fn),
     registerTool() {},
     registerCommand(_name: string, cmd: any) { penroCmd = cmd; },
@@ -1199,7 +1201,106 @@ test('Pi routes transient notices through top-level instructions on GPT-6.2+ Ope
   assert.ok(customPatched, 'trailing Pi custom extension message must anchor foreground notice');
   assert.match(customPatched.instructions, /<penro_notice>/);
 
-  // 4c. Same-session session_start restart and /penro preset change clear any pending notice
+  // 4b2. Trailing additional_tools / tool_search / developer deltas after toolResult, M1 negative guard, and multi-block custom whitespace
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63661, output: 20 } } }, ctx);
+  hooks.context({ messages }, ctx);
+  assert.equal(
+    hooks.before_provider_request(
+      {
+        payload: {
+          model: 'gpt-6.2-sol',
+          input: [...matchingInput, { role: 'developer', content: 'Generate a concise session title' }],
+        },
+      },
+      ctx,
+    ),
+    undefined,
+    'trailing developer prompt without a foreground system delta must not steal the pending notice',
+  );
+  const afterAuxPatched = hooks.before_provider_request(
+    { payload: { model: 'gpt-6.2-sol', input: matchingInput } },
+    ctx,
+  );
+  assert.ok(afterAuxPatched, 'rejected auxiliary prompt must leave notice intact for the foreground request');
+  assert.match(afterAuxPatched.instructions, /<penro_notice>/);
+
+  const toolMsgsWithSystemDelta = [...toolMsgs, { role: 'system', content: 'System prompt delta' }];
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63662, output: 20 } } }, ctx);
+  hooks.context({ messages: toolMsgsWithSystemDelta }, ctx);
+  const additionalToolsPatched = hooks.before_provider_request(
+    {
+      payload: {
+        model: 'gpt-6.2-sol',
+        input: [
+          { type: 'function_call_output', call_id: 'tc2', output: 'x' },
+          { type: 'additional_tools', role: 'developer', tools: [{ type: 'function', name: 'extra' }] },
+          { role: 'developer', content: 'System prompt delta' },
+          { type: 'configuration_update', reasoning: { effort: 'high' } },
+        ],
+      },
+    },
+    ctx,
+  );
+  assert.ok(additionalToolsPatched, 'trailing additional_tools/developer deltas must not drop urgent tool-turn notices');
+  assert.match(additionalToolsPatched.instructions, /<penro_notice>/);
+
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63664, output: 20 } } }, ctx);
+  hooks.context({ messages: toolMsgs }, ctx);
+  const toolSearchPatched = hooks.before_provider_request(
+    {
+      payload: {
+        model: 'gpt-6.2-sol',
+        input: [
+          { type: 'function_call_output', call_id: 'tc2', output: 'x' },
+          { type: 'tool_search_call', call_id: 'pi_tool_load_1', execution: 'client', status: 'completed' },
+          { type: 'tool_search_output', call_id: 'pi_tool_load_1', execution: 'client', status: 'completed', tools: [] },
+        ],
+      },
+    },
+    ctx,
+  );
+  assert.ok(toolSearchPatched, 'trailing tool_search items must not drop tool-turn notices');
+  assert.match(toolSearchPatched.instructions, /<penro_notice>/);
+
+  const multiBlockCustomMsgs = [
+    ...messages,
+    {
+      role: 'custom',
+      customType: 'ext-note',
+      content: [
+        { type: 'text', text: 'First block  ' },
+        { type: 'text', text: '   ' },
+        { type: 'text', text: '  Second block' },
+      ],
+    },
+  ];
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63666, output: 20 } } }, ctx);
+  hooks.context({ messages: multiBlockCustomMsgs }, ctx);
+  const multiBlockPatched = hooks.before_provider_request(
+    {
+      payload: {
+        model: 'gpt-6.2-sol',
+        input: [
+          ...matchingInput,
+          {
+            role: 'user',
+            content: [
+              { type: 'input_text', text: 'First block  ' },
+              { type: 'input_text', text: '   ' },
+              { type: 'input_text', text: '  Second block' },
+            ],
+          },
+          { type: 'additional_tools', role: 'developer', tools: [] },
+        ],
+      },
+    },
+    ctx,
+  );
+  assert.ok(multiBlockPatched, 'multi-block custom message with boundary whitespace must match foreground anchor');
+  assert.match(multiBlockPatched.instructions, /<penro_notice>/);
+
+  // 4c. Same-session session_start restart and /penro preset change clear any pending notice,
+  // and paper-v1 keeps notices in messages[] instead of routing through top-level instructions
   hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63670, output: 20 } } }, ctx);
   hooks.context({ messages }, ctx);
   hooks.session_start({}, ctx);
@@ -1209,6 +1310,41 @@ test('Pi routes transient notices through top-level instructions on GPT-6.2+ Ope
   hooks.context({ messages }, ctx);
   await penroCmd.handler('preset paper-v1', ctx);
   assert.equal(hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, ctx), undefined);
+  hooks.turn_end({ message: { role: 'assistant', content: 'ok', usage: { input: 63685, output: 20 } } }, ctx);
+  const paperOut = hooks.context({ messages }, ctx);
+  assert.match(paperOut.messages.at(-1).content, /<penro_notice>/, 'paper-v1 must keep notices in messages[]');
+  assert.equal(
+    hooks.before_provider_request({ payload: { model: 'gpt-6.2-sol', input: matchingInput } }, ctx),
+    undefined,
+    'paper-v1 must never inject notices into top-level instructions',
+  );
+  assert.deepEqual(
+    applyOpenAIResponsesNotice(
+      { model: 'gpt-6.2-sol', input: matchingInput },
+      ctx,
+      {
+        core,
+        rawText: '<penro_notice>test</penro_notice>',
+        instructionsText: '<penro_notice>test</penro_notice>',
+        provider: 'openai',
+        modelId: 'gpt-6.2-sol',
+        api: 'openai-responses',
+        sessionId: o.session,
+        requestsAtCreate: core.status().requests,
+        tailAnchor: {
+          kind: 'user_text',
+          value: 'INJECT_LATEST_USER_PAYLOAD',
+          textParts: ['INJECT_LATEST_USER_PAYLOAD'],
+          hasNonText: false,
+        },
+        injected: false,
+      },
+      core,
+      o.session,
+    ),
+    { applied: false },
+    'secondary frozen-preset guard in applyOpenAIResponsesNotice must block injection on paper-v1',
+  );
   await penroCmd.handler('preset latest', ctx);
 
   // 5. Clearing on agent_settled prevents stale notice leaks after run ends
@@ -2389,4 +2525,42 @@ test('Pi handles legacy system-node archives, zero-clone hot paths, folded nativ
   assert.match(corrOut[3].content, /Appended correction note/, 'zero-source correction must stay ahead of later system delta');
   assert.equal(corrOut[4], sysDelta);
   assert.equal(corrOut[5], cU3);
+});
+
+test('Pi tool_result forwards file_path and cmd on latest while keeping paper-v1 frozen', (t) => {
+  const medium = 'line\n'.repeat(1200); // 6,000t: above bash threshold, below 12K read hard cap
+  const huge = 'x'.repeat(20000); // above 12K read hard cap
+  for (const preset of ['latest', 'paper-v1'] as const) {
+    const o = session(t);
+    const hooks: Record<string, Function> = {};
+    let core!: PenroLoop;
+    const ctx = { cwd: o.workspace, sessionManager: { getSessionId: () => o.session } };
+    createPiExtension({
+      agentDir: o.workspace,
+      preset,
+      tokenEstimator: (s) => s.length,
+      onCore: (c) => (core = c),
+    })({
+      on: (name: string, fn: Function) => (hooks[name] = fn),
+      registerTool() {},
+      registerCommand() {},
+    });
+    hooks.session_start({}, ctx);
+    const archivedFile = join(core.archive, 'history.txt');
+    const readRes = hooks.tool_result(
+      { toolName: 'read', input: { file_path: archivedFile }, content: [{ type: 'text', text: huge }] },
+      ctx,
+    );
+    const bashRes = hooks.tool_result(
+      { toolName: 'bash', input: { cmd: 'cat .penro/history.txt' }, content: [{ type: 'text', text: medium }] },
+      ctx,
+    );
+    if (preset === 'latest') {
+      assert.equal(readRes, undefined, 'latest must forward file_path so archived reads bypass offload');
+      assert.equal(bashRes, undefined, 'latest must forward cmd so archive shell reads keep the 12K cap');
+    } else {
+      assert.match(readRes?.content?.[0]?.text ?? '', /tool-out[\\/]/, 'paper-v1 must keep legacy path-only extraction');
+      assert.match(bashRes?.content?.[0]?.text ?? '', /tool-out[\\/]/, 'paper-v1 must keep legacy command-only extraction');
+    }
+  }
 });

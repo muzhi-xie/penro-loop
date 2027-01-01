@@ -1,6 +1,6 @@
 {
   "name": "penro-loop",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Penro Loop: The Endless Ascent Inside a Finite Context Window — cache-economic context self-management for LLM agents",
   "type": "module",
   "license": "Apache-2.0",
@@ -56,6 +56,7 @@
     ".": "./dist/src/index.js",
     "./pi": "./dist/integrations/pi.js",
     "./dsh": "./dist/integrations/dsh.js",
+    "./anthropic-proxy": "./dist/integrations/anthropic-proxy.js",
     "./client": "./integrations/dsh-client.js",
     "./package.json": "./package.json",
     "./spi": "./dist/src/spi.js",

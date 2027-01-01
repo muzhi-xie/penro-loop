@@ -81,6 +81,55 @@ test('original tool bytes retained, feedback counted once and archive reads bypa
   assert.ok(stats.policy_tau > 10);
 });
 
+test('direct-read, edit/write, and shell aliases align with read-targets while paper-v1 stays frozen', (t) => {
+  const o = session(t);
+  const loop = new PenroLoop({ ...o, preset: 'latest', workspaceLink: true, tokenEstimator: (s) => s.length });
+  const mediumSource = 'const line = 1;\n'.repeat(400); // 6,400t: above bash threshold, below 12K read hard cap
+  const hugeText = 'x'.repeat(20000); // above 12K read hard cap
+
+  // Direct-read aliases (read_file, view_file, Read, grep) stay below the 12K read hard cap instead of bash threshold.
+  for (const toolName of ['read_file', 'view_file', 'read_lines', 'Read', 'grep']) {
+    assert.equal(
+      loop.maybeOffloadToolOutput({ toolName, path: 'src/hook.c', text: mediumSource }),
+      undefined,
+      `${toolName} must not be truncated below DEFAULT_READ_HARD_CAP`,
+    );
+  }
+  // Above 12K, non-archive direct reads still offload cleanly.
+  const offloaded = loop.maybeOffloadToolOutput({ toolName: 'read_file', path: 'src/big.c', text: hugeText })!;
+  assert.ok(offloaded);
+  assert.equal(readFileSync(offloaded.file, 'utf8'), hugeText);
+
+  // Archive rereads via direct-read aliases (absolute path, archive root dir, and real workspace .penro symlink/junction) never re-offload.
+  assert.equal(loop.maybeOffloadToolOutput({ toolName: 'read_file', path: offloaded.file, text: hugeText }), undefined);
+  assert.equal(loop.maybeOffloadToolOutput({ toolName: 'grep', path: o.directory, text: hugeText }), undefined);
+  assert.equal(loop.maybeOffloadToolOutput({ toolName: 'read_file', path: '.penro/tool-out/t01.txt', text: hugeText }), undefined);
+
+  // Edit/write and Penro tool aliases skip offload completely.
+  for (const toolName of ['edit_file', 'write_file', 'replace_file', 'Edit', 'Write', 'penro_find', 'penro_replace']) {
+    assert.equal(loop.maybeOffloadToolOutput({ toolName, text: hugeText }), undefined, `${toolName} must skip offload`);
+  }
+
+  // Shell aliases use readTargets so true archive reads get the 12K cap while search patterns and foreign paths still offload.
+  assert.equal(
+    loop.maybeOffloadToolOutput({ toolName: 'run_command', command: 'sed -n 1,50p .penro/history.txt', text: mediumSource }),
+    undefined,
+  );
+  assert.ok(loop.maybeOffloadToolOutput({ toolName: 'run_command', command: 'cat src/hook.c', text: mediumSource }));
+  assert.ok(loop.maybeOffloadToolOutput({ toolName: 'exec_command', command: 'rg -F ".penro/history.txt" src', text: mediumSource }));
+  assert.ok(loop.maybeOffloadToolOutput({ toolName: 'exec_command', command: 'cat ../other/tool-out/test.log', text: mediumSource }));
+
+  // Frozen paper-v1 preserves exact legacy literal tool matching and archive-path matching.
+  const paperOpts = session(t);
+  const paper = new PenroLoop({ ...paperOpts, preset: 'paper-v1', tokenEstimator: (s) => s.length });
+  assert.equal(paper.maybeOffloadToolOutput({ toolName: 'read', path: 'src/hook.c', text: mediumSource }), undefined);
+  assert.ok(paper.maybeOffloadToolOutput({ toolName: 'read_file', path: 'src/hook.c', text: mediumSource }));
+  assert.ok(
+    paper.maybeOffloadToolOutput({ toolName: 'read', path: paperOpts.directory, text: hugeText }),
+    'paper-v1 keeps strict startsWith(root + sep) archive check',
+  );
+});
+
 test('unwritable Git exclude does not block archive startup', (t) => {
   const o = session(t);
   mkdirSync(join(o.workspace, '.git'));

@@ -1179,3 +1179,280 @@ test('DSH shares core notice classification and open-tail lookup self_id semanti
   assert.equal(lookup.self_id, tailId);
   assert.match(lookup.text, new RegExp(`^self_id: ${tailId}\\n`));
 });
+
+test('DSH forwards cmd for non-frozen archive reads while keeping paper-v1 frozen', async (t) => {
+  const medium = 'line\n'.repeat(1200); // 6,000t: above bash threshold, below 12K read hard cap
+  for (const preset of ['latest', 'paper-v1'] as const) {
+    const { workspace, directory } = tmpSession(t);
+    const { ctx, runPostExecute, emit, emitSync } = createFakeCordis();
+    createDshPlugin({ dshHome: directory, preset, tokenEstimator: (s) => s.length }).apply(ctx);
+    const session = new FakeDshSession(`dsh-cmd-${preset}`, workspace, (s, ev) => emitSync('session/event', s, ev));
+    const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+    await emit('agent/created', { agent, source: 'startup' });
+    const post = await runPostExecute(
+      { name: 'bash', arguments: { cmd: 'cat .penro/history.txt' }, agent },
+      { isError: false, content: [{ type: 'text', text: medium }] },
+    );
+    if (preset === 'latest') {
+      assert.equal(post.content, undefined, 'latest must forward cmd so archive reads keep the 12K cap');
+    } else {
+      assert.match(post.content?.[0]?.text ?? '', /tool-out[\\/]/, 'paper-v1 must keep legacy command-only extraction');
+    }
+  }
+});
+
+test('DSH publishes multi-operation replacements atomically via session.append(batch) with rollback safety and zero hot-path snapshot copies', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, emit, emitSync, runPreStep } = createFakeCordis();
+  let capturedCore: PenroLoop | undefined;
+  createDshPlugin({ dshHome: directory, onCore: (c) => (capturedCore = c) }).apply(ctx);
+
+  const baseSession = new FakeDshSession('dsh-atomic-batch', workspace, (s, ev) => emitSync('session/event', s, ev));
+  let batchCalls = 0;
+  let batchSizes: number[] = [];
+  const batchIds: string[][] = [];
+  let replaceGeneration = 0;
+  let contentGeneration = 0;
+  let snapshotCalls = 0;
+  let failBatchOnce = true;
+  const session: AnyObj = {
+    id: baseSession.id,
+    header: baseSession.header,
+    get seq() {
+      return baseSession.rawEventCount;
+    },
+    get surface() {
+      return { nodes: baseSession.surface.nodes, replaceGeneration, contentGeneration };
+    },
+    requestContext: () => baseSession.requestContext(),
+    requestHeader: () => baseSession.requestHeader(),
+    eventAt: (seq: number) => baseSession.snapshotEvents()[seq],
+    append(typeOrBatch: string | Array<[string, AnyObj, AnyObj]>, data?: AnyObj, opts?: AnyObj) {
+      if (Array.isArray(typeOrBatch)) {
+        batchCalls += 1;
+        batchSizes.push(typeOrBatch.length);
+        batchIds.push(typeOrBatch.map(([, msg]) => msg.id));
+        // True atomic batch simulation: reject before mutating surface or events.
+        if (failBatchOnce) {
+          failBatchOnce = false;
+          throw new Error('Transient atomic batch storage lock');
+        }
+        const events = typeOrBatch.map(([type, d, o]) => baseSession.append(type, d, o));
+        replaceGeneration += 1;
+        contentGeneration += 1;
+        return events;
+      }
+      const ev = baseSession.append(typeOrBatch, data!, opts);
+      contentGeneration += 1;
+      if (opts?.surfaceOp?.op === 'replace') replaceGeneration += 1;
+      return ev;
+    },
+    deriveMessages: () => baseSession.deriveMessages(),
+    readEvents: () => baseSession.readEvents(),
+    snapshotEvents: () => {
+      snapshotCalls += 1;
+      return baseSession.snapshotEvents();
+    },
+  };
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  await emit('agent/created', { agent, source: 'startup' });
+  const baselineSnapshots = snapshotCalls;
+
+  session.append('user/message', userMsg('Turn 1 question'), { surfaceOp: 'append' });
+  session.append('assistant/message', { turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'Turn 1 answer' }]) }, { surfaceOp: 'append' });
+  session.append('user/message', userMsg('Turn 2 question'), { surfaceOp: 'append' });
+  await runPreStep(agent, [], 2, 1);
+  assert.equal(snapshotCalls, baselineSnapshots, 'ordinary pre-step must not copy full snapshotEvents when seq watermark is current');
+
+  const penroTool = tools.get('penro_context')!;
+  const [g1] = capturedCore!.view();
+  const callId = 'pc_atomic_1';
+  const changes = [{ start_id: g1.id, text: 'Condensed Turn 1.' }];
+  session.append(
+    'assistant/message',
+    { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes }) }]) },
+    { surfaceOp: 'append' },
+  );
+  const res = await penroTool.execute({ action: 'replace', changes }, { callId, agent });
+  session.append('tool/result', { turn: 2, step: 1, message: toolResultMsg(callId, res.text) }, { surfaceOp: 'append' });
+
+  const surfaceBefore = [...session.surface.nodes];
+  const historyBefore = capturedCore!.history();
+  // agent/pre-step catches transient surface-lock failures without crashing the turn, prematurely adopting, or partially mutating the surface.
+  await runPreStep(agent, [], 2, 2);
+  assert.equal(batchCalls, 1);
+  assert.deepEqual(session.surface.nodes, surfaceBefore, 'rejected atomic batch must leave zero partial writes on the surface');
+  assert.deepEqual(capturedCore!.history(), historyBefore, 'rejected atomic batch must not prematurely adopt archive commit');
+
+  // Next pre-step retries the exact persisted batch (identical outgoing message IDs) atomically and succeeds.
+  await runPreStep(agent, [], 2, 3);
+  assert.equal(batchCalls, 2);
+  assert.deepEqual(batchSizes, [2, 2]);
+  assert.deepEqual(batchIds[1], batchIds[0], 'retry must reuse persisted message IDs without regenerating');
+  assert.equal(snapshotCalls, baselineSnapshots, 'batch flush must also avoid redundant snapshotEvents copies');
+  const derived = session.deriveMessages();
+  assert.ok(derived.some((m: AnyObj) => /<penro_summary/.test(m.content?.[0]?.text ?? '')));
+  assert.ok(derived.some((m: AnyObj) => /<penro_receipt/.test(m.content?.[0]?.text ?? '')));
+});
+
+test('DSH tracks compaction/prune rewrites (host-faithful and omitted-step) for tool-call pairing and queued commits', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, emit, emitSync, runPreStep } = createFakeCordis();
+  let capturedCore: PenroLoop | undefined;
+  createDshPlugin({ dshHome: directory, onCore: (c) => (capturedCore = c) }).apply(ctx);
+
+  const session = new FakeDshSession('dsh-prune-tracking', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  await emit('agent/created', { agent, source: 'startup' });
+
+  // Turn 1: tool call + result at turn 1, step 1
+  session.append('user/message', userMsg('Inspect log A'), { surfaceOp: 'append' });
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 1, message: assistantMsg([{ type: 'tool-call', id: 'call_p1', name: 'bash', arguments: '{"command":"cat a.log"}' }]) },
+    { surfaceOp: 'append' },
+  );
+  const rawRes1 = toolResultMsg('call_p1', 'huge raw output A');
+  const res1Ev = session.append('tool/result', { turn: 1, step: 1, message: rawRes1 }, { surfaceOp: 'append' });
+
+  // Turn 2: another tool call + result at turn 2, step 1
+  session.append('user/message', userMsg('Inspect log B'), { surfaceOp: 'append' });
+  session.append(
+    'assistant/message',
+    { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: 'call_p2', name: 'bash', arguments: '{"command":"cat b.log"}' }]) },
+    { surfaceOp: 'append' },
+  );
+  const rawRes2 = toolResultMsg('call_p2', 'huge raw output B');
+  const res2Ev = session.append('tool/result', { turn: 2, step: 1, message: rawRes2 }, { surfaceOp: 'append' });
+
+  // Prune Turn 1 before replace (with omitted turn/step metadata, testing stepBySeq inheritance).
+  session.append('compaction/prune', { shadowedSeqs: [res1Ev.seq] });
+  session.append(
+    'tool/result',
+    { message: { ...rawRes1, content: [{ type: 'text', text: '[pruned A]' }] } },
+    { surfaceOp: { op: 'replace', startSeq: res1Ev.seq, endSeq: res1Ev.seq }, sourceEventSeqs: [res1Ev.seq] },
+  );
+  session.append('user/message', userMsg('Now clean up earlier turns'), { surfaceOp: 'append' });
+  await runPreStep(agent, [], 3, 1);
+
+  const penroTool = tools.get('penro_context')!;
+  const nodes = capturedCore!.view();
+  const group1 = nodes.find((n) => JSON.stringify(n.messages ?? '').includes('call_p1'))!;
+  const group2 = nodes.find((n) => JSON.stringify(n.messages ?? '').includes('call_p2'))!;
+  assert.ok(group1 && group2);
+
+  // Stage a replacement covering BOTH Turn 1 (already pruned) and Turn 2 (still unpruned).
+  const callId = 'pc_prune_1';
+  const changes = [{ start_id: group1.id, end_id: group2.id, text: 'Condensed logs A and B.' }];
+  session.append(
+    'assistant/message',
+    { turn: 3, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes }) }]) },
+    { surfaceOp: 'append' },
+  );
+  const res = await penroTool.execute({ action: 'replace', changes }, { callId, agent });
+  session.append('tool/result', { turn: 3, step: 1, message: toolResultMsg(callId, res.text) }, { surfaceOp: 'append' });
+
+  // Host-faithful DSH compaction/prune on Turn 2 AFTER replace is staged (preserving original turn:2, step:1).
+  session.append('compaction/prune', { shadowedSeqs: [res2Ev.seq] });
+  session.append(
+    'tool/result',
+    { turn: 2, step: 1, message: { ...rawRes2, content: [{ type: 'text', text: '[pruned B]' }] } },
+    { surfaceOp: { op: 'replace', startSeq: res2Ev.seq, endSeq: res2Ev.seq }, sourceEventSeqs: [res2Ev.seq] },
+  );
+
+  // Flush must resolve res2Ev.seq -> pruned seq cleanly and replace both tool pairs with zero orphans!
+  await runPreStep(agent, [], 3, 2);
+  const derived = session.deriveMessages();
+  assert.ok(!derived.some((m) => m.role === 'tool' && (m.toolCallId === 'call_p1' || m.toolCallId === 'call_p2')));
+  assert.ok(derived.some((m) => /Condensed logs A and B\./.test(m.content?.[0]?.text ?? '')));
+});
+
+test('DSH replaces image prompts and prior summaries across bootstrap anchors while keeping tiny text-only prompts warm', async (t) => {
+  for (const kind of ['image', 'summary', 'text'] as const) {
+    const { workspace, directory } = tmpSession(t);
+    const { ctx, tools, emit, emitSync, runPreStep } = createFakeCordis();
+    let capturedCore: PenroLoop | undefined;
+    createDshPlugin({ dshHome: directory, onCore: (c) => (capturedCore = c) }).apply(ctx);
+
+    const session = new FakeDshSession(`dsh-bootstrap-${kind}`, workspace, (s, ev) => emitSync('session/event', s, ev));
+    const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+    await emit('agent/created', { agent, source: 'startup' });
+
+    let preAnchorSeq: number;
+    let anchorEv: AnyObj;
+    if (kind === 'image') {
+      preAnchorSeq = session.append(
+        'user/message',
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'image', mediaType: 'image/png', data: 'AAAA'.repeat(200) }],
+          source: { kind: 'user' },
+        },
+        { surfaceOp: 'append' },
+      ).seq;
+      anchorEv = session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: '# AGENTS.md' }], source: { kind: 'agent-instructions', form: 'instructions' } },
+        { surfaceOp: 'append' },
+      );
+    } else if (kind === 'summary') {
+      // Place anchor right after Turn 1 so summarizing Turn 1 leaves a SINGLETON <penro_summary> directly ahead of the anchor.
+      session.append('user/message', userMsg('Early setup note'), { surfaceOp: 'append' });
+      anchorEv = session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: '# AGENTS.md' }], source: { kind: 'agent-instructions', form: 'instructions' } },
+        { surfaceOp: 'append' },
+      );
+      session.append('user/message', userMsg('Keep going'), { surfaceOp: 'append' });
+      await runPreStep(agent, [], 2, 1);
+      const [firstNode] = capturedCore!.view();
+      const c0 = 'pc_seed_summary';
+      const ch0 = [{ start_id: firstNode.id, text: 'Early setup summary.' }];
+      session.append('assistant/message', { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: c0, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes: ch0 }) }]) }, { surfaceOp: 'append' });
+      const r0 = await tools.get('penro_context')!.execute({ action: 'replace', changes: ch0 }, { callId: c0, agent });
+      session.append('tool/result', { turn: 2, step: 1, message: toolResultMsg(c0, r0.text) }, { surfaceOp: 'append' });
+      await runPreStep(agent, [], 2, 2);
+      const summaryMsg = session.deriveMessages().find((m) => /Early setup summary\./.test(m.content?.[0]?.text ?? ''))!;
+      preAnchorSeq = session.snapshotEvents().find((e) => e.data?.id === summaryMsg.id)!.seq;
+      assert.equal(session.surface.nodes[0], preAnchorSeq);
+      assert.equal(session.surface.nodes[1], anchorEv.seq, 'summary must be a singleton directly ahead of the bootstrap anchor');
+    } else {
+      preAnchorSeq = session.append('user/message', userMsg('Tiny intro prompt'), { surfaceOp: 'append' }).seq;
+      anchorEv = session.append(
+        'user/message',
+        { id: randomUUID(), role: 'user', content: [{ type: 'text', text: '# AGENTS.md' }], source: { kind: 'agent-instructions', form: 'instructions' } },
+        { surfaceOp: 'append' },
+      );
+    }
+    // Add a full turn AFTER the bootstrap anchor so a single replace span crosses the anchor (making pre-anchor segment !isLastSeg!).
+    session.append('user/message', userMsg('Work after anchor'), { surfaceOp: 'append' });
+    session.append('assistant/message', { turn: 3, step: 1, message: assistantMsg([{ type: 'text', text: 'Completed post-anchor work.' }]) }, { surfaceOp: 'append' });
+    session.append('user/message', userMsg('Final current request'), { surfaceOp: 'append' });
+    await runPreStep(agent, [], 4, 1);
+
+    const penroTool = tools.get('penro_context')!;
+    const nodes = capturedCore!.view();
+    const startNode = nodes[0];
+    const endNode = nodes.find((n) => JSON.stringify(n.messages ?? '').includes('Completed post-anchor work.'))!;
+    assert.ok(startNode && endNode && startNode.id !== endNode.id);
+
+    const callId = `pc_cross_${kind}`;
+    const changes = [{ start_id: startNode.id, end_id: endNode.id, text: `Condensed ${kind} span across anchor.` }];
+    session.append(
+      'assistant/message',
+      { turn: 4, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes }) }]) },
+      { surfaceOp: 'append' },
+    );
+    const res = await penroTool.execute({ action: 'replace', changes }, { callId, agent });
+    session.append('tool/result', { turn: 4, step: 1, message: toolResultMsg(callId, res.text) }, { surfaceOp: 'append' });
+
+    await runPreStep(agent, [], 4, 2);
+    assert.ok(session.surface.nodes.includes(anchorEv.seq), `${kind}: protected bootstrap anchor must stay intact`);
+    if (kind === 'text') {
+      assert.ok(session.surface.nodes.includes(preAnchorSeq), 'tiny text-only prompt ahead of bootstrap anchor stays warm');
+    } else {
+      assert.ok(!session.surface.nodes.includes(preAnchorSeq), `${kind} ahead of bootstrap anchor must be replaced, not kept forever`);
+    }
+  }
+});

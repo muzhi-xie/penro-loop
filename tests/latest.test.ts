@@ -442,6 +442,21 @@ test('here-strings, tee outputs, other-session offloads, inherited correction pr
     readTargets('read', JSON.stringify({ path: '/repo/.penro/history.txt' }), '/opt/agent/penro-loop/sess-1'),
     ['history.txt'],
   );
+  assert.deepEqual(
+    readTargets('bash', JSON.stringify({ command: 'cat /repo/.penro/tool-out/t01.txt' }), '/opt/agent/penro-loop/sess-1'),
+    ['tool-out/t01.txt'],
+  );
+  assert.deepEqual(
+    readTargets('bash', JSON.stringify({ command: 'rg --context 2 -F ".penro/history.txt" src' }), '/opt/agent/penro-loop/sess-1'),
+    [],
+  );
+  // Case-insensitive host tool names (e.g. Read/Bash/Write/Grep) and split Penro tools stay consistent.
+  assert.deepEqual(readTargets('Read', JSON.stringify({ file_path: '.penro/history.txt' })), ['history.txt']);
+  assert.deepEqual(readTargets('Bash', JSON.stringify({ cmd: 'head -n 20 .penro/tool-out/t01.txt' })), ['tool-out/t01.txt']);
+  assert.deepEqual(readTargets('Write', JSON.stringify({ file_path: '.penro/history.txt' })), []);
+  assert.deepEqual(readTargets('Grep', JSON.stringify({ pattern: '.penro/history.txt', path: 'src' })), []);
+  assert.deepEqual(readTargets('penro_find', JSON.stringify({ queries: ['.penro/history.txt'] })), []);
+  assert.deepEqual(readTargets('penro_replace', JSON.stringify({ changes: [{ start_id: 'r000001', text: '.penro/history.txt' }] })), []);
   // Windows backslash archive reads bypass bash ingress offload on latest while paper-v1 stays unchanged,
   // and non-string custom tool commands never throw.
   const winOffloadLoop = new PenroLoop({ ...session(t), preset: 'latest', tokenEstimator: length });

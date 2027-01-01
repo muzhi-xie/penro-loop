@@ -26,9 +26,9 @@ const MAP_ROW_RE =
   /^([rx]\d+(?:\.\.[rx]\d+)?)  (user|summary|work(?: \(keep\))?|prior-user-msgs \(\d+\))  (\d+\.\dK)(?:  .*)?$/;
 
 export type TailAnchor =
-  | { kind: 'tool_call_id'; value: string }
-  | { kind: 'user_text'; value: string; textParts: string[]; hasNonText: boolean }
-  | { kind: 'user_image_only' };
+  | { kind: 'tool_call_id'; value: string; hasTrailingSystem?: boolean }
+  | { kind: 'user_text'; value: string; textParts: string[]; hasNonText: boolean; hasTrailingSystem?: boolean }
+  | { kind: 'user_image_only'; hasTrailingSystem?: boolean };
 
 export interface PendingInstructionsNotice {
   core: PenroLoop;
@@ -75,12 +75,17 @@ export function usesOpenAIResponsesInstructionsNotice(model?: Host): boolean {
  * belongs to this exact context projection rather than a background/unrelated call.
  */
 export function extractTailAnchor(messages: readonly Host[]): TailAnchor | undefined {
+  let hasTrailingSystem = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (!msg || typeof msg !== 'object') continue;
+    if (msg.role === 'system') {
+      hasTrailingSystem = true;
+      continue;
+    }
     if (msg.role === 'toolResult' && typeof msg.toolCallId === 'string' && msg.toolCallId) {
       const [callId] = msg.toolCallId.split('|');
-      if (callId) return { kind: 'tool_call_id', value: callId };
+      if (callId) return { kind: 'tool_call_id', value: callId, hasTrailingSystem };
     }
     if (msg.role === 'user' || msg.role === 'custom') {
       const text = textBlocks(msg.content).trim();
@@ -89,7 +94,7 @@ export function extractTailAnchor(messages: readonly Host[]): TailAnchor | undef
         ? parts.some((p: Host) => p && typeof p === 'object' && p.type !== 'text')
         : false;
       if (!text) {
-        return hasNonText ? { kind: 'user_image_only' } : undefined;
+        return hasNonText ? { kind: 'user_image_only', hasTrailingSystem } : undefined;
       }
       const textParts = Array.isArray(msg.content)
         ? parts
@@ -97,7 +102,13 @@ export function extractTailAnchor(messages: readonly Host[]): TailAnchor | undef
             .map((p: Host) => p.text.trim())
             .filter(Boolean)
         : [text];
-      return { kind: 'user_text', value: text, textParts: textParts.length ? textParts : [text], hasNonText };
+      return {
+        kind: 'user_text',
+        value: text,
+        textParts: textParts.length ? textParts : [text],
+        hasNonText,
+        hasTrailingSystem,
+      };
     }
   }
   return undefined;
@@ -135,19 +146,36 @@ function isToolOutputItem(row: Host): boolean {
   return row.type === 'function_call_output' || row.type === 'custom_tool_call_output';
 }
 
+// @signpost pi-responses-trailing-metadata
+// Skip trailing Responses control items appended after the last user turn or tool result, and
+// only skip trailing developer/system delta messages when the foreground projection itself ended
+// with a system delta, so unrelated auxiliary prompts cannot steal a pending foreground notice.
+function isTrailingControlItem(item: unknown, allowSystemDelta: boolean): boolean {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const row = item as Host;
+  if (
+    row.type === 'configuration_update' ||
+    row.type === 'additional_tools' ||
+    row.type === 'tool_search_call' ||
+    row.type === 'tool_search_output'
+  ) {
+    return true;
+  }
+  return (
+    allowSystemDelta &&
+    (row.type === undefined || row.type === 'message') &&
+    (row.role === 'developer' || row.role === 'system')
+  );
+}
+
 function inputMatchesAnchor(input: readonly unknown[], anchor: TailAnchor): boolean {
   let end = input.length - 1;
-  while (end >= 0) {
-    const item = input[end];
-    if (item && typeof item === 'object' && !Array.isArray(item) && (item as Host).type === 'configuration_update') {
-      end--;
-      continue;
-    }
-    break;
+  while (end >= 0 && isTrailingControlItem(input[end], Boolean(anchor.hasTrailingSystem))) {
+    end--;
   }
   if (end < 0) return false;
   if (anchor.kind === 'tool_call_id') {
-    // Inspect the contiguous trailing tool-output batch before any trailing configuration_update items.
+    // Inspect the contiguous trailing tool-output batch before any trailing host control items.
     for (let i = end; i >= 0; i--) {
       const item = input[i];
       if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
@@ -157,7 +185,7 @@ function inputMatchesAnchor(input: readonly unknown[], anchor: TailAnchor): bool
     }
     return false;
   }
-  // For user/custom turns, require the last conversation item before trailing configuration_update items to match.
+  // For user/custom turns, require the last conversation item before trailing host control items to match.
   const tail = input[end];
   if (!tail || typeof tail !== 'object' || Array.isArray(tail)) return false;
   const row = tail as Host;
@@ -167,7 +195,12 @@ function inputMatchesAnchor(input: readonly unknown[], anchor: TailAnchor): bool
     const nonPlaceholder = parts.filter((part) => !PI_IMAGE_PLACEHOLDERS.has(part));
     return nonPlaceholder.length === 0 && (inputItemHasImage(row) || parts.length > 0);
   }
-  if (parts.join('\n').trim() === anchor.value) return true;
+  if (
+    parts.join('\n') === anchor.value ||
+    (parts.length === anchor.textParts.length && parts.every((part, idx) => part === anchor.textParts[idx]))
+  ) {
+    return true;
+  }
   if (!anchor.hasNonText) return false;
   // When the original user message included non-text blocks (e.g. images), allow only
   // exact Pi image-omission placeholders alongside the exact original text blocks.
@@ -251,7 +284,9 @@ export function applyOpenAIResponsesNotice(
   activeCore: PenroLoop | undefined,
   currentSessionId: string | undefined,
 ): { applied: boolean; payload?: Host } {
-  if (!pending || pending.injected || pending.core !== activeCore) return { applied: false };
+  if (!pending || pending.injected || pending.core !== activeCore || pending.core.preset === 'paper-v1') {
+    return { applied: false };
+  }
   if (currentSessionId && pending.sessionId && currentSessionId !== pending.sessionId) {
     return { applied: false };
   }
