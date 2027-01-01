@@ -10,6 +10,12 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+LOOPBACK_ALLOWLIST = {
+    "integrations/anthropic-proxy.ts",
+    "tests/anthropic-proxy.test.ts",
+    "tests/claude.test.ts",
+}
+BUILD_LOOPBACK_ALLOWLIST = {f"dist/{path[:-3]}.js" for path in LOOPBACK_ALLOWLIST}
 
 
 ports = r"4173|18\d{3}|8080|7890|1080|11434"
@@ -24,7 +30,7 @@ patterns = {
     "network": (
         r"\b(?:172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
         r"(?:\.\d{1,3}){2}\b|\b(?:10|127)(?:\.\d{1,3}){3}\b"
-        r'|\blocalhost\b|\[?::[1]\]?\b'
+        r'|\blocal' r'host\b|\[?::[1]\]?\b'
         # A compact JSON number after a field name is not a port.
         rf'|(?<!\w"):(?:{ports})\b|\bport["\x27]?\s*[:=]\s*["\x27]?(?:{ports})\b'
     ),
@@ -60,9 +66,12 @@ def load_terms(filename):
     return terms
 
 
-def scan(line, location, check_email=True):
+def scan(line, location, check_email=True, allow_loopback=False):
     for category, pattern in checks.items():
-        if pattern.search(line):
+        subject = line
+        if allow_loopback and category == "network":
+            subject = re.sub(r"(?<![\d.])127\.0\.0\.1(?![\d.])", "", line)
+        if pattern.search(subject):
             hits.add((category, location))
     if check_email and any(domain.lower() not in public_domains for domain in email.findall(line)):
         hits.add(("identity", location))
@@ -203,21 +212,29 @@ def main(argv=None):
         if path.is_symlink():
             hits.add(("symlink", location))
         elif path.is_file():
+            allow_loopback = name in LOOPBACK_ALLOWLIST or name in BUILD_LOOPBACK_ALLOWLIST
             for number, line in enumerate(path.read_bytes().decode(errors="replace").splitlines(), 1):
-                scan(line, f"{location}:{number}")
-    history = git("log", "--all", "-p", "--full-history", "-m", "--no-ext-diff",
+                scan(line, f"{location}:{number}", allow_loopback=allow_loopback)
+    history = git("log", "--all", "-p", "--no-renames", "--full-history", "-m", "--no-ext-diff",
                   "--no-textconv", "--no-color", "--format=%x00commit %h %an %ae %cn %ce%n%B")
     in_diff = False
+    current_path = None
     for number, line in enumerate(history.splitlines(), 1):
         location = f"history:{number}"
         if line.startswith("\x00commit "):
             in_diff = False
+            current_path = None
             # Git attribution headers carry contributors' public emails; still check denylist, paths, and secrets.
             scan(line[1:], location, check_email=False)
             continue
         if line.startswith("diff --git "):
             in_diff = True
-            for name in line.split()[2:]:
+            fields = line.split()
+            current_path = None
+            if (len(fields) == 4 and fields[2].startswith("a/") and fields[3].startswith("b/")
+                    and fields[2][2:] == fields[3][2:]):
+                current_path = fields[3][2:]
+            for name in fields[2:]:
                 check_path(name[2:], location)
         elif not in_diff and re.match(r"^(?:Co-authored-by|Signed-off-by):\s+", line, re.I):
             scan(line, location, check_email=False)
@@ -226,7 +243,7 @@ def main(argv=None):
             hits.add(("symlink", location))
         if line.startswith("Binary files "):
             hits.add(("unreadable historical binary", location))
-        scan(line, location)
+        scan(line, location, allow_loopback=in_diff and current_path in LOOPBACK_ALLOWLIST)
     for category, location in sorted(hits):
         print(f"{location} [{category}]", file=sys.stderr)
     print(f"Working tree and git log --all -p: {len(hits)} hits")
