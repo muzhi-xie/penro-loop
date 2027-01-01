@@ -946,8 +946,13 @@ export function createPiExtension(options: PiOptions = {}) {
       pendingInstructionsNotice = undefined;
       display.noticeKind = noticeKind(transient);
       if (transient) {
+        // @signpost frozen-preset-notice-channel
+        // Keep the frozen baseline preset's notices in the conversation messages list so its prompt shape stays unchanged.
+        // Only active non-frozen presets route prefix-bound OpenAI Responses notices through top-level instructions.
         const tailAnchor =
-          beforeProviderRequestObserved && usesOpenAIResponsesInstructionsNotice(ctx.model)
+          beforeProviderRequestObserved &&
+          core.preset !== 'paper-v1' &&
+          usesOpenAIResponsesInstructionsNotice(ctx.model)
             ? extractTailAnchor(messages)
             : undefined;
         if (tailAnchor) {
